@@ -1,0 +1,20 @@
+{
+  "binarySha256": "21cdaa253e5dfa823d997bc8534bae97e75cce539f6a1468bfc98fc78f9fb672",
+  "checks": [
+    "UI-created project and both recipes appeared immediately in MCP without executing",
+    "UI and MCP each acquired a recipe; UI and MCP showed all three services running; shared process launched once",
+    "MCP retry and reconnect preserved both acquisitions without duplicate processes",
+    "UI released its recipe; shared and worker processes remained running for the agent recipe",
+    "MCP released the final acquisition; UI and MCP showed every service stopped",
+    "Bounded log cursors advanced and inherited fixture secret was absent from UI and MCP logs",
+    "Quit Handy through the native tray menu exited cleanly",
+    "Reopened package retained both recipes, used a new runtime session, and did not restart services"
+  ],
+  "processLaunchCounts": {
+    "API fixture": 1,
+    "Shared fixture": 1,
+    "Worker fixture": 1
+  },
+  "passed": true,
+  "fixtureDirectory": "/tmp/handy-smoke-fafn5u3z"
+}
