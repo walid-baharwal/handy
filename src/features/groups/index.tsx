@@ -3,6 +3,7 @@ import { Empty, Glyph, Modal, PageHeader, Status } from "../../components/ui";
 import {
   aggregateStatus,
   canStop,
+  hasDesktopActivation,
   describeTargets,
   isLive,
   resolveGroup,
@@ -58,19 +59,10 @@ export function GroupsView(
                     props.runtime[id]?.managed,
                   ),
                 );
-                const allRunningExternally =
-                  ids.length > 0 &&
-                  ids.every((id) => {
-                    const entry = props.runtime[id];
-                    return (
-                      isLive(entry?.status) &&
-                      !canStop(
-                        entry?.status,
-                        props.config.commands[id]?.stopCommand,
-                        entry?.managed,
-                      )
-                    );
-                  });
+                const owned = hasDesktopActivation(
+                  { kind: "group", id: group.id },
+                  props.activations,
+                );
                 return (
                   <Fragment key={group.id}>
                     <tr className="table-parent-row recipe-parent-row">
@@ -104,15 +96,13 @@ export function GroupsView(
                             Remove
                           </button>
                         </div>
-                        {active ? (
+                        {owned ? (
                           <button
                             className="stop"
                             onClick={() => props.onStop({ kind: "group", id: group.id })}
                           >
                             Stop
                           </button>
-                        ) : allRunningExternally ? (
-                          <button disabled>Running outside Handy</button>
                         ) : (
                           <button
                             className="primary compact"

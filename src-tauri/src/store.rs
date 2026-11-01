@@ -3,6 +3,46 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Sidecar receipts contain IDs and outcomes only, never execution environments or shell text.
+pub fn write_private_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
+    use std::io::Write;
+    let temporary = path.with_extension("tmp");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temporary)
+        .map_err(|error| error.to_string())?;
+    serde_json::to_writer_pretty(&mut file, value).map_err(|error| error.to_string())?;
+    file.flush().map_err(|error| error.to_string())?;
+    file.sync_all().map_err(|error| error.to_string())?;
+    drop(file);
+    #[cfg(windows)]
+    {
+        // ReplaceFile/MoveFileEx semantics are supplied by the platform helper below.
+        use std::os::windows::ffi::OsStrExt;
+        let source: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
+        let destination: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0x1 | 0x8) } == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+    }
+    #[cfg(not(windows))]
+    fs::rename(&temporary, path).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    fs::File::open(path.parent().unwrap())
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 pub struct LoadOutcome {
     pub config: Config,
     pub warning: Option<String>,

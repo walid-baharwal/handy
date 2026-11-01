@@ -47,6 +47,7 @@ export interface RuntimeEntry {
   commandId: string;
   status: ProcessStatus;
   managed: boolean;
+  health: "unknown" | "healthy" | "unhealthy";
   exitCode?: number;
   startedAt?: number;
 }
@@ -60,10 +61,62 @@ export interface LogEntry {
 }
 
 export interface Snapshot {
+  sessionId: string;
+  revision: number;
+  configRevision: number;
   config: Config;
   runtime: RuntimeEntry[];
-  logs: LogEntry[];
+  activations: Activation[];
+  operations: Operation[];
+  mcp: ConnectionStatus;
   startupWarning?: string;
+}
+
+export interface Actor {
+  kind: "ui" | "mcp";
+  sessionId: string;
+}
+
+export interface Activation {
+  id: string;
+  target: TargetRef;
+  actor: Actor;
+  state: "starting" | "active" | "partial" | "stopped" | "interrupted";
+  serviceIds: string[];
+}
+
+export interface Operation {
+  id: string;
+  requestId: string;
+  runtimeSessionId: string;
+  action: "start" | "stop";
+  target?: TargetRef;
+  activationId?: string;
+  actor: Actor;
+  state: "queued" | "running" | "succeeded" | "partial" | "failed" | "interrupted";
+  serviceIds: string[];
+  results: { commandId: string; outcome: string; status: ProcessStatus; message?: string }[];
+  error?: { code: string; message: string };
+  createdAt: number;
+}
+
+export interface ConnectionStatus {
+  enabled: boolean;
+  connectionFile: string;
+}
+
+export interface LogCursor {
+  sessionId: string;
+  sequence: number;
+}
+
+export interface LogPage {
+  entries: LogEntry[];
+  cursor: LogCursor;
+  earliestSequence: number;
+  hasMore: boolean;
+  gap: boolean;
+  reset: boolean;
 }
 
 export interface CommandSuggestion {

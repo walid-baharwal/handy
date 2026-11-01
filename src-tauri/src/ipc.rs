@@ -1,0 +1,354 @@
+use crate::application::{Actor, HandyApplication};
+use crate::mcp::HandyMcp;
+use fs2::FileExt;
+use interprocess::local_socket::{
+    tokio::{prelude::*, Stream},
+    ListenerOptions,
+};
+use rmcp::{transport::async_rw::AsyncRwTransport, ServiceExt};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+use tokio::time::{timeout, Duration};
+use uuid::Uuid;
+
+pub fn data_directory() -> Result<PathBuf, String> {
+    dirs::data_dir()
+        .map(|path| path.join("app.handy.desktop"))
+        .ok_or_else(|| "Could not locate Handy's application data directory".into())
+}
+
+/// Held for the entire desktop lifetime, before opening either persistence or the runtime.
+pub struct InstanceGuard {
+    _file: File,
+}
+
+impl InstanceGuard {
+    pub fn acquire(directory: &Path) -> Result<Self, String> {
+        fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("instance.lock"))
+            .map_err(|error| error.to_string())?;
+        file.try_lock_exclusive().map_err(|_| {
+            "HANDY_ALREADY_RUNNING: use the existing desktop/tray instance".to_owned()
+        })?;
+        Ok(Self { _file: file })
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Access(Arc<Mutex<Option<String>>>);
+
+impl Access {
+    pub fn authorized(&self, token: &str) -> bool {
+        self.0.lock().unwrap().as_ref().is_some_and(|expected| {
+            let difference = expected
+                .as_bytes()
+                .iter()
+                .zip(token.as_bytes())
+                .fold(0, |acc, (a, b)| acc | (a ^ b));
+            expected.len() == token.len() && difference == 0
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Connection {
+    endpoint: String,
+    token: String,
+    runtime_session_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionStatus {
+    pub enabled: bool,
+    pub connection_file: String,
+}
+
+pub struct LocalEndpoint {
+    pub access: Access,
+    connection_file: PathBuf,
+    endpoint: String,
+    session_id: String,
+    task: JoinHandle<()>,
+}
+
+fn private_directory(path: &Path) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        if metadata.file_type().is_symlink() || metadata.uid() != unsafe { libc::geteuid() } {
+            return Err("Refusing IPC directory not owned by the current user".into());
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .map_err(|error| error.to_string())?;
+    }
+    #[cfg(windows)]
+    {
+        use std::process::{Command, Stdio};
+        let output = Command::new("whoami.exe")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .map_err(|_| "Cannot identify Windows user")?;
+        let output = String::from_utf8_lossy(&output.stdout);
+        let sid = output
+            .split('"')
+            .find(|part| part.starts_with("S-1-"))
+            .ok_or("Cannot identify Windows user SID")?;
+        let status = Command::new("icacls.exe")
+            .arg(path)
+            .args(["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|_| "Cannot restrict IPC permissions")?;
+        if !status.success() {
+            return Err("Cannot restrict IPC permissions".into());
+        }
+    }
+    Ok(())
+}
+
+fn socket_name(endpoint: &str) -> io::Result<interprocess::local_socket::Name<'_>> {
+    #[cfg(unix)]
+    {
+        endpoint.to_fs_name::<interprocess::local_socket::GenericFilePath>()
+    }
+    #[cfg(windows)]
+    {
+        endpoint.to_ns_name::<interprocess::local_socket::GenericNamespaced>()
+    }
+}
+
+fn check_peer(stream: &Stream) -> io::Result<()> {
+    #[cfg(unix)]
+    if stream.peer_creds()?.euid() != Some(unsafe { libc::geteuid() }) {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    Ok(())
+}
+
+impl LocalEndpoint {
+    pub fn start(app: Arc<HandyApplication>, directory: &Path) -> Result<Self, String> {
+        let directory = directory.join("ipc");
+        private_directory(&directory)?;
+        let connection_file = directory.join("connection.json");
+        // Access is disabled on every runtime start; stale credentials never open a new owner.
+        if connection_file.exists() {
+            fs::remove_file(&connection_file).map_err(|error| error.to_string())?;
+        }
+        #[cfg(unix)]
+        let endpoint = directory
+            .join("runtime.sock")
+            .to_str()
+            .ok_or("IPC path must be UTF-8")?
+            .to_owned();
+        #[cfg(windows)]
+        let endpoint = format!("handy-{}", Uuid::new_v4());
+        #[cfg(unix)]
+        if Path::new(&endpoint).exists() {
+            use std::os::unix::fs::FileTypeExt;
+            if !fs::symlink_metadata(&endpoint)
+                .map_err(|error| error.to_string())?
+                .file_type()
+                .is_socket()
+            {
+                return Err("IPC path is occupied by a non-socket file".into());
+            }
+            fs::remove_file(&endpoint).map_err(|error| error.to_string())?;
+        }
+        let options =
+            ListenerOptions::new().name(socket_name(&endpoint).map_err(|error| error.to_string())?);
+        #[cfg(unix)]
+        let options = {
+            use interprocess::os::unix::local_socket::ListenerOptionsExt;
+            options.mode(0o600)
+        };
+        #[cfg(windows)]
+        let options = {
+            use interprocess::os::windows::{
+                local_socket::ListenerOptionsExt, security_descriptor::SecurityDescriptor,
+            };
+            let sddl = widestring::U16CString::from_str("D:P(D;;GA;;;NU)(A;;GA;;;OW)").unwrap();
+            options.security_descriptor(
+                SecurityDescriptor::deserialize(&sddl).map_err(|error| error.to_string())?,
+            )
+        };
+        let listener = options.create_tokio().map_err(|error| error.to_string())?;
+        let access = Access::default();
+        let server_access = access.clone();
+        let session_id = app.changes.session_id.clone();
+        let slots = Arc::new(Semaphore::new(32));
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok(stream) = listener.accept().await else {
+                    break;
+                };
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let app = app.clone();
+                let access = server_access.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = serve_connection(stream, app, access).await;
+                });
+            }
+        });
+        Ok(Self {
+            access,
+            connection_file,
+            endpoint,
+            session_id,
+            task,
+        })
+    }
+
+    pub fn status(&self) -> ConnectionStatus {
+        ConnectionStatus {
+            enabled: self.access.0.lock().unwrap().is_some(),
+            connection_file: self.connection_file.display().to_string(),
+        }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) -> Result<ConnectionStatus, String> {
+        let mut access = self.access.0.lock().unwrap();
+        *access = None;
+        if self.connection_file.exists() {
+            fs::remove_file(&self.connection_file)
+                .map_err(|_| "Could not remove MCP credentials")?;
+        }
+        if enabled {
+            let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            crate::store::write_private_json(
+                &self.connection_file,
+                &Connection {
+                    endpoint: self.endpoint.clone(),
+                    token: token.clone(),
+                    runtime_session_id: self.session_id.clone(),
+                },
+            )?;
+            *access = Some(token);
+        }
+        Ok(ConnectionStatus {
+            enabled,
+            connection_file: self.connection_file.display().to_string(),
+        })
+    }
+}
+
+impl Drop for LocalEndpoint {
+    fn drop(&mut self) {
+        *self.access.0.lock().unwrap() = None;
+        self.task.abort();
+        let _ = fs::remove_file(&self.connection_file);
+    }
+}
+
+async fn serve_connection(
+    stream: Stream,
+    app: Arc<HandyApplication>,
+    access: Access,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    check_peer(&stream)?;
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(reader);
+    let mut token = Vec::new();
+    timeout(
+        Duration::from_secs(5),
+        (&mut reader).take(1025).read_until(b'\n', &mut token),
+    )
+    .await??;
+    if token.len() > 1024 || token.last() != Some(&b'\n') {
+        return Err("Invalid IPC authentication".into());
+    }
+    let token = String::from_utf8(token)?.trim_end().to_owned();
+    if !access.authorized(&token) {
+        writer.write_all(b"DENIED\n").await?;
+        return Err("MCP access denied".into());
+    }
+    writer.write_all(b"OK\n").await?;
+    writer.flush().await?;
+    let handler = HandyMcp {
+        app,
+        actor: Actor::agent(),
+        access,
+        generation: token,
+    };
+    let transport = AsyncRwTransport::new(reader, writer).with_max_line_length(1024 * 1024);
+    let service = handler.serve(transport).await?;
+    service.waiting().await?;
+    Ok(())
+}
+
+/// Opens only an existing endpoint. There is deliberately no application/runtime constructor here.
+pub async fn connect(
+    path: &Path,
+) -> Result<
+    (
+        BufReader<tokio::io::ReadHalf<Stream>>,
+        tokio::io::WriteHalf<Stream>,
+    ),
+    String,
+> {
+    let unavailable = || {
+        "HANDY_UNAVAILABLE: open Handy and enable MCP access in the desktop application".to_owned()
+    };
+    let bytes = fs::read(path).map_err(|_| unavailable())?;
+    let connection: Connection = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+    let stream = timeout(
+        Duration::from_secs(3),
+        Stream::connect(socket_name(&connection.endpoint).map_err(|_| unavailable())?),
+    )
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| unavailable())?;
+    check_peer(&stream).map_err(|_| "MCP_ACCESS_DENIED: endpoint belongs to another user")?;
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(reader);
+    writer
+        .write_all(format!("{}\n", connection.token).as_bytes())
+        .await
+        .map_err(|_| unavailable())?;
+    writer.flush().await.map_err(|_| unavailable())?;
+    let mut response = Vec::new();
+    timeout(
+        Duration::from_secs(3),
+        (&mut reader).take(128).read_until(b'\n', &mut response),
+    )
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| unavailable())?;
+    if response != b"OK\n" {
+        return Err("MCP_ACCESS_DENIED: enable or rotate MCP access in Handy".into());
+    }
+    Ok((reader, writer))
+}
+
+pub async fn bridge(connection: PathBuf) -> Result<(), String> {
+    let (mut reader, mut writer) = connect(&connection).await?;
+    let mut stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    tokio::select! {
+        result = tokio::io::copy(&mut stdin, &mut writer) => { result.map_err(|_| "MCP input forwarding failed")?; }
+        result = tokio::io::copy(&mut reader, &mut stdout) => {
+            let count = result.map_err(|_| "HANDY_UNAVAILABLE: desktop connection was lost; reconnect and read a fresh snapshot")?;
+            if count == 0 { return Err("HANDY_UNAVAILABLE: Handy closed the MCP connection".into()); }
+        }
+    }
+    Ok(())
+}

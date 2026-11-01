@@ -1021,3 +1021,56 @@ input:focus {
     width: 210px;
   }
 }
+
+.runtime-panel {
+  margin: 20px 32px 0;
+  padding: 16px;
+  border: 1px solid var(--border, #d6d6cb);
+  border-radius: 8px;
+}
+.mcp-controls,
+.activation-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.mcp-controls > span {
+  flex: 1;
+  font-size: 13px;
+}
+.connection-path {
+  display: block;
+  margin-top: 8px;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.activation-row {
+  justify-content: space-between;
+  padding-top: 12px;
+  margin-top: 12px;
+  border-top: 1px solid var(--border, #d6d6cb);
+}
+.activation-row small,
+.operation-row small {
+  display: block;
+  font-size: 12px;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+.operation-history {
+  margin-top: 14px;
+}
+.operation-history summary {
+  cursor: pointer;
+}
+.operation-row {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border, #d6d6cb);
+}
+.operation-row > code {
+  display: block;
+  font-size: 11px;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}

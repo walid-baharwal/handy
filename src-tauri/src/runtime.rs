@@ -1,11 +1,12 @@
-use crate::model::{Config, HandyCommand, Project, TargetKind, TargetRef};
-use serde::Serialize;
+use crate::events::Changes;
+use crate::model::{Config, HandyCommand, Project};
+use crate::security::Environment;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tokio::task::JoinSet;
@@ -15,7 +16,7 @@ const LOG_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 const LINE_LIMIT_BYTES: usize = 64 * 1024;
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProcessStatus {
     Stopped,
@@ -32,6 +33,7 @@ pub struct RuntimeEntry {
     pub command_id: String,
     pub status: ProcessStatus,
     pub managed: bool,
+    pub health: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,22 +69,19 @@ struct ProcessControl {
 }
 
 pub struct RuntimeManager {
-    app: Option<AppHandle>,
+    pub changes: Arc<Changes>,
+    pub environment: Arc<Environment>,
     entries: Mutex<HashMap<String, RuntimeEntry>>,
     logs: Mutex<LogBuffer>,
     controls: AsyncMutex<HashMap<String, ProcessControl>>,
-    active_targets: AsyncMutex<HashMap<TargetRef, HashSet<String>>>,
     status_warnings: Mutex<HashSet<String>>,
 }
 
 impl RuntimeManager {
-    pub fn new(app: AppHandle) -> Self {
-        Self::with_app(Some(app))
-    }
-
-    fn with_app(app: Option<AppHandle>) -> Self {
+    pub fn new(changes: Arc<Changes>, environment: Arc<Environment>) -> Self {
         Self {
-            app,
+            changes,
+            environment,
             entries: Mutex::new(HashMap::new()),
             logs: Mutex::new(LogBuffer {
                 entries: VecDeque::new(),
@@ -90,7 +89,6 @@ impl RuntimeManager {
                 next_sequence: 1,
             }),
             controls: AsyncMutex::new(HashMap::new()),
-            active_targets: AsyncMutex::new(HashMap::new()),
             status_warnings: Mutex::new(HashSet::new()),
         }
     }
@@ -107,7 +105,9 @@ impl RuntimeManager {
         let mut buffer = self.logs.lock().unwrap();
         buffer.entries.clear();
         buffer.bytes = 0;
-        buffer.next_sequence
+        let boundary = buffer.next_sequence;
+        self.changes.notify();
+        boundary
     }
 
     pub fn can_stop(&self, command: &HandyCommand) -> bool {
@@ -121,7 +121,11 @@ impl RuntimeManager {
                 entry.status,
                 ProcessStatus::Starting | ProcessStatus::Running | ProcessStatus::Stopping
             ) && (entry.managed || has_stop_command))
-                || (entry.status == ProcessStatus::Completed && has_stop_command)
+                || (matches!(
+                    entry.status,
+                    ProcessStatus::Completed | ProcessStatus::Failed
+                ) && has_stop_command
+                    && entry.managed)
         })
     }
 
@@ -141,30 +145,12 @@ impl RuntimeManager {
             stops.spawn(async move { runtime.stop(&command, &project).await });
         }
         while stops.join_next().await.is_some() {}
-        self.active_targets.lock().await.clear();
         let _ = timeout(Duration::from_secs(4), async {
             while !self.controls.lock().await.is_empty() {
                 sleep(Duration::from_millis(50)).await;
             }
         })
         .await;
-    }
-
-    pub async fn activate(&self, target: TargetRef, commands: HashSet<String>) {
-        self.active_targets.lock().await.insert(target, commands);
-    }
-
-    pub async fn deactivate(&self, target: &TargetRef, commands: HashSet<String>) -> Vec<String> {
-        let mut active = self.active_targets.lock().await;
-        active.remove(target);
-        if target.kind == TargetKind::Command {
-            return commands.into_iter().collect();
-        }
-        let still_needed: HashSet<_> = active.values().flatten().cloned().collect();
-        commands
-            .into_iter()
-            .filter(|id| !still_needed.contains(id))
-            .collect()
     }
 
     pub async fn refresh_statuses(self: &Arc<Self>, config: &Config) {
@@ -181,31 +167,44 @@ impl RuntimeManager {
             let runtime = Arc::clone(self);
             let command = command.clone();
             let project = project.clone();
-            checks.spawn(async move { runtime.refresh_status(&command, &project).await });
+            checks.spawn(async move {
+                let _ = runtime.refresh_status(&command, &project).await;
+            });
         }
         while checks.join_next().await.is_some() {}
     }
 
-    async fn refresh_status(&self, command: &HandyCommand, project: &Project) {
+    async fn refresh_status(
+        &self,
+        command: &HandyCommand,
+        project: &Project,
+    ) -> Result<(), String> {
         if self.controls.lock().await.contains_key(&command.id) {
-            return;
+            return Ok(());
         }
         let Some(status_command) = command.status_command.as_deref() else {
-            return;
+            return Ok(());
         };
         let mut process = shell_command(
+            &self.environment,
             status_command,
             PathBuf::from(&project.base_dir).join(&command.cwd),
         );
-        match timeout(STATUS_TIMEOUT, process.output()).await {
-            Ok(Ok(output)) => {
+        process.stdout(Stdio::null()).stderr(Stdio::null());
+        match timeout(STATUS_TIMEOUT, process.status()).await {
+            Ok(Ok(status)) => {
                 self.status_warnings.lock().unwrap().remove(&command.id);
-                self.set_external_status(command, output.status.success());
+                self.set_external_status(command, status.success());
+                Ok(())
             }
-            Ok(Err(error)) => {
-                self.warn_status_once(command, format!("Status check failed: {error}"))
+            Ok(Err(_)) => {
+                self.warn_status_once(command, "Status check failed".into());
+                Err("STATUS_UNAVAILABLE: status check failed".into())
             }
-            Err(_) => self.warn_status_once(command, "Status check timed out".into()),
+            Err(_) => {
+                self.warn_status_once(command, "Status check timed out".into());
+                Err("STATUS_UNAVAILABLE: status check timed out".into())
+            }
         }
     }
 
@@ -214,6 +213,13 @@ impl RuntimeManager {
         command: HandyCommand,
         project: Project,
     ) -> Result<(), String> {
+        if command
+            .status_command
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            self.refresh_status(&command, &project).await?;
+        }
         {
             let mut entries = self.entries.lock().unwrap();
             if matches!(
@@ -228,6 +234,7 @@ impl RuntimeManager {
                     command_id: command.id.clone(),
                     status: ProcessStatus::Starting,
                     managed: true,
+                    health: "unknown".into(),
                     exit_code: None,
                     started_at: Some(now()),
                 },
@@ -236,7 +243,7 @@ impl RuntimeManager {
         self.emit_runtime();
 
         let cwd = PathBuf::from(&project.base_dir).join(&command.cwd);
-        let mut process = shell_command(&command.command, cwd);
+        let mut process = shell_command(&self.environment, &command.command, cwd);
         let mut child = match process.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -338,7 +345,7 @@ impl RuntimeManager {
         Ok(())
     }
 
-    pub async fn stop(&self, command: &HandyCommand, project: &Project) {
+    pub async fn stop(&self, command: &HandyCommand, project: &Project) -> Result<(), String> {
         let sender = {
             let controls = self.controls.lock().await;
             let sender = controls
@@ -355,24 +362,28 @@ impl RuntimeManager {
             .filter(|value| !value.trim().is_empty());
 
         if sender.is_none() && stop_command.is_none() {
-            return;
+            return Ok(());
         }
         let mut cleanup_succeeded = true;
         if let Some(stop_command) = stop_command {
             self.push_log(
                 &command.id,
                 LogStream::System,
-                format!("Running stop command: {stop_command}"),
+                "Running configured stop command".into(),
             );
             let mut process = shell_command(
+                &self.environment,
                 stop_command,
                 PathBuf::from(&project.base_dir).join(&command.cwd),
             );
-            match timeout(Duration::from_secs(8), process.output()).await {
+            match timeout(
+                Duration::from_secs(8),
+                self.cleanup_output(&command.id, &mut process),
+            )
+            .await
+            {
                 Ok(Ok(output)) => {
-                    self.push_cleanup_output(&command.id, LogStream::Stdout, output.stdout);
-                    self.push_cleanup_output(&command.id, LogStream::Stderr, output.stderr);
-                    if !output.status.success() {
+                    if !output.success() {
                         cleanup_succeeded = false;
                         self.push_log(
                             &command.id,
@@ -402,7 +413,7 @@ impl RuntimeManager {
         if let Some(sender) = sender {
             let _ = sender.send(()).await;
         } else if command.status_command.is_some() {
-            self.refresh_status(command, project).await;
+            self.refresh_status(command, project).await?;
             if cleanup_succeeded {
                 self.push_log(
                     &command.id,
@@ -418,6 +429,64 @@ impl RuntimeManager {
                 "Configured cleanup completed".into(),
             );
         }
+
+        if !cleanup_succeeded {
+            return Err("STOP_FAILED: configured cleanup failed or timed out".into());
+        }
+        timeout(Duration::from_secs(5), async {
+            while self.controls.lock().await.contains_key(&command.id) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|_| "STOP_TIMEOUT: process did not exit".to_string())?;
+        if self.status(&command.id) == Some(ProcessStatus::Running) {
+            return Err("STOP_FAILED: status check still reports a running service".into());
+        }
+        Ok(())
+    }
+
+    async fn cleanup_output(
+        &self,
+        command_id: &str,
+        process: &mut tokio::process::Command,
+    ) -> std::io::Result<ExitStatus> {
+        let mut child = process.spawn()?;
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let out = self.capture_output(command_id, LogStream::Stdout, stdout);
+        let err = self.capture_output(command_id, LogStream::Stderr, stderr);
+        let (status, _, _) = tokio::join!(child.wait(), out, err);
+        status
+    }
+
+    async fn capture_output<R: AsyncRead + Unpin>(&self, id: &str, stream: LogStream, output: R) {
+        bounded_lines(output, |line| self.push_log(id, stream, line)).await;
+    }
+
+    pub fn is_active(&self, id: &str) -> bool {
+        self.entries.lock().unwrap().get(id).is_some_and(|entry| {
+            matches!(
+                entry.status,
+                ProcessStatus::Starting | ProcessStatus::Running | ProcessStatus::Stopping
+            ) || entry.managed
+        })
+    }
+
+    pub fn entry(&self, id: &str) -> RuntimeEntry {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or(RuntimeEntry {
+                command_id: id.into(),
+                health: "unknown".into(),
+                status: ProcessStatus::Stopped,
+                managed: false,
+                exit_code: None,
+                started_at: None,
+            })
     }
 
     fn set_status(
@@ -435,6 +504,7 @@ impl RuntimeManager {
                 command_id: command_id.into(),
                 status,
                 managed,
+                health: "unknown".into(),
                 exit_code,
                 started_at,
             },
@@ -443,7 +513,7 @@ impl RuntimeManager {
         self.emit_runtime();
     }
 
-    fn status(&self, command_id: &str) -> Option<ProcessStatus> {
+    pub fn status(&self, command_id: &str) -> Option<ProcessStatus> {
         self.entries
             .lock()
             .unwrap()
@@ -489,6 +559,7 @@ impl RuntimeManager {
                 command_id: command.id.clone(),
                 status,
                 managed,
+                health: "unknown".into(),
                 exit_code: None,
                 started_at: None,
             },
@@ -519,12 +590,11 @@ impl RuntimeManager {
     }
 
     fn emit_runtime(&self) {
-        if let Some(app) = &self.app {
-            let _ = app.emit("runtime-changed", self.snapshot());
-        }
+        self.changes.notify();
     }
 
-    fn push_log(&self, command_id: &str, stream: LogStream, mut text: String) {
+    fn push_log(&self, command_id: &str, stream: LogStream, text: String) {
+        let mut text = self.environment.redact(&text);
         if text.len() > LINE_LIMIT_BYTES {
             let mut boundary = LINE_LIMIT_BYTES;
             while !text.is_char_boundary(boundary) {
@@ -542,49 +612,123 @@ impl RuntimeManager {
             text,
         };
         buffer.next_sequence += 1;
-        buffer.bytes += entry.text.len();
+        buffer.bytes += entry.text.len() + entry.command_id.len() + 128;
         buffer.entries.push_back(entry.clone());
         while buffer.bytes > LOG_LIMIT_BYTES {
             if let Some(removed) = buffer.entries.pop_front() {
-                buffer.bytes = buffer.bytes.saturating_sub(removed.text.len());
+                buffer.bytes = buffer
+                    .bytes
+                    .saturating_sub(removed.text.len() + removed.command_id.len() + 128);
             }
         }
         drop(buffer);
-        if let Some(app) = &self.app {
-            let _ = app.emit("log-batch", vec![entry]);
-        }
+        self.changes.notify();
     }
 
-    fn push_cleanup_output(&self, command_id: &str, stream: LogStream, output: Vec<u8>) {
-        let text = String::from_utf8_lossy(&output);
-        for line in text.lines().filter(|line| !line.is_empty()) {
-            self.push_log(command_id, stream, line.into());
+    pub fn read_logs(
+        &self,
+        after: u64,
+        command_id: Option<&str>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> (Vec<LogEntry>, u64, u64, bool, bool) {
+        let buffer = self.logs.lock().unwrap();
+        let earliest = buffer
+            .entries
+            .front()
+            .map_or(buffer.next_sequence, |entry| entry.sequence);
+        let gap = after.saturating_add(1) < earliest;
+        let mut next = after.max(earliest.saturating_sub(1));
+        let mut entries = Vec::new();
+        let mut bytes = 0;
+        let mut more = false;
+        for entry in buffer.entries.iter().filter(|entry| entry.sequence > after) {
+            if command_id.is_some_and(|id| id != entry.command_id) {
+                next = entry.sequence;
+                continue;
+            }
+            let mut entry = entry.clone();
+            let mut size = serde_json::to_vec(&entry).unwrap().len();
+            if entries.len() >= max_entries || (!entries.is_empty() && bytes + size > max_bytes) {
+                more = true;
+                break;
+            }
+            // Always make cursor progress, even when a single entry exceeds the response budget.
+            let mut metadata = entry.clone();
+            metadata.text = " [entry truncated for response]".into();
+            if size > max_bytes && serde_json::to_vec(&metadata).unwrap().len() > max_bytes {
+                // Config IDs are unbounded in v1; fail closed rather than overrun a caller's budget.
+                more = true;
+                break;
+            }
+            while size > max_bytes {
+                let mut boundary = entry.text.len() / 2;
+                while !entry.text.is_char_boundary(boundary) {
+                    boundary -= 1;
+                }
+                entry.text.truncate(boundary);
+                entry.text.push_str(" [entry truncated for response]");
+                size = serde_json::to_vec(&entry).unwrap().len();
+            }
+            bytes += size + 1;
+            next = entry.sequence;
+            entries.push(entry);
         }
+
+        (entries, next, earliest, more, gap)
     }
 }
 
-async fn read_output<R>(
+async fn read_output<R: AsyncRead + Unpin>(
     runtime: Arc<RuntimeManager>,
     command_id: String,
     stream: LogStream,
     output: R,
-) where
-    R: AsyncRead + Unpin,
-{
-    let mut lines = BufReader::new(output).lines();
+) {
+    runtime.capture_output(&command_id, stream, output).await;
+}
+
+// Discard oversized lines completely: splitting them could split a secret and defeat redaction.
+async fn bounded_lines<R: AsyncRead + Unpin>(output: R, mut emit: impl FnMut(String)) {
+    let mut reader = BufReader::new(output);
+    let mut pending = Vec::new();
+    let mut discarding = false;
     loop {
-        match lines.next_line().await {
-            Ok(Some(line)) => runtime.push_log(&command_id, stream, line),
-            Ok(None) => break,
-            Err(error) => {
-                runtime.push_log(
-                    &command_id,
-                    LogStream::System,
-                    format!("Log read error: {error}"),
-                );
-                break;
-            }
+        let chunk = match reader.fill_buf().await {
+            Ok(chunk) if !chunk.is_empty() => chunk,
+            _ => break,
+        };
+        let consumed = chunk
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(chunk.len(), |i| i + 1);
+        let newline = chunk[consumed - 1] == b'\n';
+        if pending.len() + consumed > LINE_LIMIT_BYTES {
+            discarding = true;
+            pending.clear();
         }
+        if !discarding {
+            pending.extend_from_slice(&chunk[..consumed]);
+        }
+        reader.consume(consumed);
+        if newline {
+            if discarding {
+                emit("[oversized log line omitted]".into());
+            } else {
+                emit(
+                    String::from_utf8_lossy(&pending)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_owned(),
+                );
+            }
+            pending.clear();
+            discarding = false;
+        }
+    }
+    if discarding {
+        emit("[oversized log line omitted]".into());
+    } else if !pending.is_empty() {
+        emit(String::from_utf8_lossy(&pending).into_owned());
     }
 }
 
@@ -608,7 +752,7 @@ async fn wait_or_stop(
     }
 }
 
-fn shell_command(script: &str, cwd: PathBuf) -> tokio::process::Command {
+fn shell_command(environment: &Environment, script: &str, cwd: PathBuf) -> tokio::process::Command {
     #[cfg(unix)]
     let mut command = {
         use std::os::unix::process::CommandExt;
@@ -617,7 +761,10 @@ fn shell_command(script: &str, cwd: PathBuf) -> tokio::process::Command {
         } else {
             "/bin/sh"
         };
-        let shell = std::env::var_os("SHELL")
+        let shell = environment
+            .values
+            .get(std::ffi::OsStr::new("SHELL"))
+            .cloned()
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| default_shell.into());
         let mut command = std::process::Command::new(shell);
@@ -636,6 +783,8 @@ fn shell_command(script: &str, cwd: PathBuf) -> tokio::process::Command {
     };
 
     command
+        .env_clear()
+        .envs(environment.values.iter())
         .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -824,7 +973,10 @@ mod tests {
 
     #[tokio::test]
     async fn starts_stops_and_captures_both_log_streams() {
-        let runtime = Arc::new(RuntimeManager::with_app(None));
+        let runtime = Arc::new(RuntimeManager::new(
+            Arc::new(Changes::new()),
+            Arc::new(Environment::capture()),
+        ));
         let project = project();
         let command = command("server", output_and_wait(), None);
 
@@ -836,13 +988,16 @@ mod tests {
         wait_for_log(&runtime, "stdout").await;
         wait_for_log(&runtime, "stderr").await;
 
-        runtime.stop(&command, &project).await;
+        runtime.stop(&command, &project).await.unwrap();
         wait_for_status(&runtime, "server", ProcessStatus::Stopped).await;
     }
 
     #[tokio::test]
     async fn detects_external_status_and_skips_duplicate_start() {
-        let runtime = Arc::new(RuntimeManager::with_app(None));
+        let runtime = Arc::new(RuntimeManager::new(
+            Arc::new(Changes::new()),
+            Arc::new(Environment::capture()),
+        ));
         let mut project = project();
         let marker = std::env::temp_dir().join(format!("handy-status-{}", now()));
         let launched = std::env::temp_dir().join(format!("handy-launched-{}", now()));
@@ -874,7 +1029,10 @@ mod tests {
 
     #[tokio::test]
     async fn external_service_is_rechecked_but_not_stopped_on_shutdown() {
-        let runtime = Arc::new(RuntimeManager::with_app(None));
+        let runtime = Arc::new(RuntimeManager::new(
+            Arc::new(Changes::new()),
+            Arc::new(Environment::capture()),
+        ));
         let mut project = project();
         let marker = std::env::temp_dir().join(format!("handy-external-{}", now()));
         std::fs::write(&marker, "running").unwrap();
@@ -904,14 +1062,17 @@ mod tests {
         runtime.shutdown(config).await;
         assert!(marker.exists());
 
-        runtime.stop(&command, &project).await;
+        runtime.stop(&command, &project).await.unwrap();
         assert!(!marker.exists());
         assert_eq!(runtime.status("external"), Some(ProcessStatus::Stopped));
     }
 
     #[tokio::test]
     async fn completed_command_runs_its_configured_cleanup() {
-        let runtime = Arc::new(RuntimeManager::with_app(None));
+        let runtime = Arc::new(RuntimeManager::new(
+            Arc::new(Changes::new()),
+            Arc::new(Environment::capture()),
+        ));
         let project = project();
         let command = command("database", completed_command(), Some(cleanup_output()));
 
@@ -921,7 +1082,7 @@ mod tests {
             .unwrap();
         wait_for_status(&runtime, "database", ProcessStatus::Completed).await;
 
-        runtime.stop(&command, &project).await;
+        runtime.stop(&command, &project).await.unwrap();
         wait_for_status(&runtime, "database", ProcessStatus::Stopped).await;
         wait_for_log(&runtime, "cleanup").await;
         wait_for_log(&runtime, "Configured cleanup completed").await;
@@ -929,7 +1090,10 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_that_ends_a_process_finishes_as_stopped() {
-        let runtime = Arc::new(RuntimeManager::with_app(None));
+        let runtime = Arc::new(RuntimeManager::new(
+            Arc::new(Changes::new()),
+            Arc::new(Environment::capture()),
+        ));
         let project = project();
         let marker = std::env::temp_dir().join(format!("handy-stop-{}", now()));
         let command = command(
@@ -943,7 +1107,7 @@ mod tests {
             .await
             .unwrap();
         wait_for_status(&runtime, "database", ProcessStatus::Running).await;
-        runtime.stop(&command, &project).await;
+        runtime.stop(&command, &project).await.unwrap();
         wait_for_status(&runtime, "database", ProcessStatus::Stopped).await;
 
         let _ = std::fs::remove_file(marker);
@@ -951,7 +1115,8 @@ mod tests {
 
     #[test]
     fn clearing_logs_returns_the_next_sequence() {
-        let runtime = RuntimeManager::with_app(None);
+        let runtime =
+            RuntimeManager::new(Arc::new(Changes::new()), Arc::new(Environment::capture()));
         runtime.push_log("api", LogStream::Stdout, "before".into());
 
         let boundary = runtime.clear_logs();
@@ -962,40 +1127,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recipe_start_and_stop_preserves_shared_command_ownership() {
-        let runtime = Arc::new(RuntimeManager::with_app(None));
-        let project = project();
-        let command = command("api", long_running(), None);
-        let first = TargetRef {
-            kind: TargetKind::Group,
-            id: "first".into(),
-        };
-        let second = TargetRef {
-            kind: TargetKind::Group,
-            id: "second".into(),
-        };
-        let commands = HashSet::from(["api".into()]);
-
-        runtime.activate(first.clone(), commands.clone()).await;
-        runtime
-            .start(command.clone(), project.clone())
-            .await
-            .unwrap();
-        wait_for_status(&runtime, "api", ProcessStatus::Running).await;
-        runtime.activate(second.clone(), commands.clone()).await;
-
-        assert!(runtime
-            .deactivate(&first, commands.clone())
-            .await
-            .is_empty());
-        assert_eq!(runtime.deactivate(&second, commands).await, vec!["api"]);
-        runtime.stop(&command, &project).await;
-        wait_for_status(&runtime, "api", ProcessStatus::Stopped).await;
-    }
-
-    #[tokio::test]
     async fn shutdown_stops_every_running_command() {
-        let runtime = Arc::new(RuntimeManager::with_app(None));
+        let runtime = Arc::new(RuntimeManager::new(
+            Arc::new(Changes::new()),
+            Arc::new(Environment::capture()),
+        ));
         let mut project = project();
         let first = command("api", long_running(), None);
         let second = command("worker", long_running(), None);

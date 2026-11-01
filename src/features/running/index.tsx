@@ -102,7 +102,14 @@ export function RunningView(
                 <span className={`service-light ${status}`} />
                 <div>
                   <strong>{command.name}</strong>
-                  <small>{status}</small>
+                  <small>
+                    {status} · {props.runtime[command.id]?.health ?? "unknown"} health
+                    {status === "running"
+                      ? props.runtime[command.id]?.managed
+                        ? " · Handy owned"
+                        : " · external"
+                      : ""}
+                  </small>
                 </div>
               </button>
             );

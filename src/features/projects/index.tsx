@@ -2,7 +2,13 @@ import { Fragment, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api } from "../../api";
 import { Empty, Glyph, Modal, PageHeader, Status } from "../../components/ui";
-import { aggregateStatus, canStop, isLive, type CommonViewProps } from "../../lib/runtime";
+import {
+  aggregateStatus,
+  canStop,
+  hasDesktopActivation,
+  isLive,
+  type CommonViewProps,
+} from "../../lib/runtime";
 import type { CommandSuggestion, Config, HandyCommand, Project } from "../../types";
 
 export function ProjectsView(
@@ -58,15 +64,10 @@ export function ProjectsView(
                     props.runtime[command.id]?.managed,
                   ),
                 );
-                const allRunningExternally =
-                  commands.length > 0 &&
-                  commands.every((command) => {
-                    const entry = props.runtime[command.id];
-                    return (
-                      isLive(entry?.status) &&
-                      !canStop(entry?.status, command.stopCommand, entry?.managed)
-                    );
-                  });
+                const owned = hasDesktopActivation(
+                  { kind: "project", id: project.id },
+                  props.activations,
+                );
                 return (
                   <Fragment key={project.id}>
                     <tr className={`table-parent-row tone-${index % 4}`}>
@@ -100,15 +101,13 @@ export function ProjectsView(
                             Remove
                           </button>
                         </div>
-                        {canStopStack ? (
+                        {owned ? (
                           <button
                             className="stop"
                             onClick={() => props.onStop({ kind: "project", id: project.id })}
                           >
                             Stop stack
                           </button>
-                        ) : allRunningExternally ? (
-                          <button disabled>Running outside Handy</button>
                         ) : (
                           <button
                             className="primary compact"

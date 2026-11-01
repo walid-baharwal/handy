@@ -1,10 +1,18 @@
-import type { Config, LogEntry, ProcessStatus, RuntimeEntry, TargetRef } from "../types";
+import type {
+  Activation,
+  Config,
+  LogEntry,
+  ProcessStatus,
+  RuntimeEntry,
+  TargetRef,
+} from "../types";
 
 export const LOG_LIMIT_BYTES = 32 * 1024 * 1024;
 const textEncoder = new TextEncoder();
 
 export interface CommonViewProps {
   config: Config;
+  activations: Activation[];
   runtime: Record<string, RuntimeEntry>;
   onRun: (target: TargetRef) => void;
   onStop: (target: TargetRef) => void;
@@ -45,7 +53,8 @@ export function isLive(status?: ProcessStatus) {
 export function canStop(status?: ProcessStatus, stopCommand?: string, managed = false) {
   const hasStopCommand = Boolean(stopCommand?.trim());
   return (
-    (isLive(status) && (managed || hasStopCommand)) || (status === "completed" && hasStopCommand)
+    (isLive(status) && (managed || hasStopCommand)) ||
+    ((status === "completed" || status === "failed") && hasStopCommand && managed)
   );
 }
 
@@ -90,4 +99,23 @@ export function describeTargets(targets: TargetRef[], config: Config) {
     )
     .filter(Boolean)
     .join(" · ");
+}
+
+export function formatError(value: unknown): string {
+  if (value instanceof Error) return value.message;
+  if (value && typeof value === "object" && "message" in value) {
+    const code = "code" in value ? `${String(value.code)}: ` : "";
+    return code + String(value.message);
+  }
+  return String(value);
+}
+
+export function hasDesktopActivation(target: TargetRef, activations: Activation[]): boolean {
+  return activations.some(
+    (activation) =>
+      activation.actor.kind === "ui" &&
+      activation.target.kind === target.kind &&
+      activation.target.id === target.id &&
+      !["stopped", "interrupted"].includes(activation.state),
+  );
 }
