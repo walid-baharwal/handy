@@ -88,7 +88,10 @@ export default function App() {
           if (disposed) return;
           cursor = page.cursor;
           setLogs((current) => {
-            const initial = page.reset || page.gap ? [] : current;
+            const initial =
+              page.reset || page.gap
+                ? []
+                : current.filter((entry) => entry.sequence >= page.earliestSequence);
             const merged = mergeLogs(initial, page.entries);
             const [next, bytes] = appendBoundedLogs([], 0, merged);
             logBytes.current = bytes;

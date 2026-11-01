@@ -324,6 +324,61 @@ async fn concurrent_identical_requests_have_one_activation_and_conflicting_retry
 }
 
 #[tokio::test]
+async fn two_runs_of_the_same_recipe_have_independent_acquisitions_and_one_process() {
+    let fixture = Fixture::new();
+    let first = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, group_target("first")),
+            Actor::agent(),
+        )
+        .unwrap();
+    let second = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, group_target("first")),
+            Actor::agent(),
+        )
+        .unwrap();
+    assert_ne!(first.activation_id, second.activation_id);
+    finished(&fixture.app, &first).await;
+    finished(&fixture.app, &second).await;
+    wait_started(&fixture.directory, "db").await;
+    assert_eq!(
+        std::fs::read_to_string(fixture.directory.join("db.starts"))
+            .unwrap()
+            .matches("started")
+            .count(),
+        1
+    );
+    let released = release(
+        &fixture.app,
+        first.activation_id.as_ref().unwrap(),
+        Actor::agent(),
+    )
+    .await;
+    assert!(released
+        .results
+        .iter()
+        .all(|result| result.outcome == "retained"));
+    assert_eq!(
+        fixture.app.runtime.entry("db").status,
+        ProcessStatus::Running
+    );
+    release(
+        &fixture.app,
+        second.activation_id.as_ref().unwrap(),
+        Actor::agent(),
+    )
+    .await;
+    assert_eq!(
+        fixture.app.runtime.entry("db").status,
+        ProcessStatus::Stopped
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn start_returns_before_slow_checks_and_stop_is_ordered_after_start() {
     let fixture = Fixture::new();
     let snapshot = fixture.app.snapshot();
@@ -518,17 +573,18 @@ async fn unavailable_disabled_and_revoked_connections_do_not_create_a_runtime() 
     endpoint.set_enabled(true).unwrap();
     let client = ().serve(connect(&path).await.unwrap()).await.unwrap();
     endpoint.set_enabled(false).unwrap();
-    let response = client
+    if let Ok(response) = client
         .call_tool(CallToolRequestParams::new("handy_snapshot"))
         .await
-        .unwrap();
-    assert_eq!(response.is_error, Some(true));
-    assert_eq!(
-        response.structured_content.unwrap()["error"]["code"],
-        "ACCESS_REVOKED"
-    );
+    {
+        assert_eq!(response.is_error, Some(true));
+        assert_eq!(
+            response.structured_content.unwrap()["error"]["code"],
+            "ACCESS_REVOKED"
+        );
+    }
     assert!(fixture.app.snapshot().activations.is_empty());
-    client.cancel().await.unwrap();
+    let _ = client.cancel().await;
     drop(endpoint);
     fixture.close().await;
 }
@@ -818,7 +874,7 @@ async fn oversized_log_lines_are_bounded_and_response_truncation_advances_the_cu
 }
 
 #[tokio::test]
-async fn environment_is_captured_privately_and_config_v1_round_trips_without_migration() {
+async fn config_v1_round_trips_without_migration_or_execution_metadata() {
     let fixture = Fixture::new();
     let saved = std::fs::read(fixture.directory.join("config.v1.json")).unwrap();
     let snapshot = fixture.app.snapshot();

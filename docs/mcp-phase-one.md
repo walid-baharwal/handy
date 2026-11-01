@@ -79,7 +79,7 @@ The UI refreshes from an authoritative snapshot after change notifications, reco
 }
 ```
 
-Omit `cursor` for the first page and pass back the returned cursor afterward. Limits are 1–1,000 entries and 1,024–1,048,576 bytes. `hasMore` requests another page, `gap` identifies cleared or evicted history, and `reset` identifies a different runtime session. Oversized input lines are omitted with a marker to keep reading bounded without splitting secrets; large retained entries can be truncated to fit a response. Ordinary stop never removes service data.
+Omit `cursor` for the first page and pass back the returned cursor afterward. Limits are 1–1,000 entries and 1,024–1,048,576 bytes. `hasMore` requests another page, `gap` identifies cleared or evicted history, and `reset` identifies a different runtime session. Oversized input lines are omitted with a marker to keep reading bounded without splitting secrets; large retained entries can be truncated to fit a response. Handy adds no volume or directory removal to stop operations; configured shell cleanup retains its existing behavior.
 
 Run the review checks with:
 
@@ -94,3 +94,5 @@ The core checks require no desktop libraries. CI additionally runs native deskto
 The integration test `ui_and_real_mcp_share_services_and_preserve_two_recipe_owners_after_disconnect` uses a real MCP connection and the same application entry points as the desktop adapter. It starts a desktop recipe containing API and database commands, starts an agent recipe containing worker and the same database, retries the MCP start, and compares both snapshots. It verifies that the database was launched once, disconnecting releases nothing, releasing the desktop recipe stops only its API, and reconnecting can explicitly release the remaining agent activation. Other tests cover concurrent retries, slow operations, partial launch failures, stale edits, restart receipts, external ownership, unchanged v1 persistence, access revocation, credential redaction, oversized lines and log cursors.
 
 For manual review, create those two recipes in Handy, start one from the UI and the other through MCP, inspect the activation panel and `handy_snapshot`, then release each activation in turn. The shared database must remain running until the final owner releases it.
+
+Checkpoint verification passed: 30 Rust core tests, four frontend tests, the frontend production build, Rust and frontend formatting checks, and Linux Tauri compilation. The forwarding executable was also run against an absent connection and returned `HANDY_UNAVAILABLE` with exit status 1. Desktop compilation used native development packages extracted into a temporary directory without installing system packages. A packaged desktop smoke test and execution on macOS and Windows were not performed in this session.

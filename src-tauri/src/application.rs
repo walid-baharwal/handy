@@ -307,6 +307,12 @@ impl HandyApplication {
             .cursor
             .filter(|_| !reset)
             .map_or(0, |cursor| cursor.sequence);
+        if after >= self.runtime.next_log_sequence() {
+            return Err(AppError::new(
+                "INVALID_CURSOR",
+                "The log cursor is ahead of the current runtime",
+            ));
+        }
         let (entries, sequence, earliest_sequence, has_more, gap) = self.runtime.read_logs(
             after,
             request.command_id.as_deref(),

@@ -19,7 +19,12 @@ impl Environment {
         let mut secrets: Vec<_> = values
             .iter()
             .filter(|(key, _)| sensitive_key(&key.to_string_lossy()))
-            .map(|(_, value)| value.to_string_lossy().into_owned())
+            .flat_map(|(_, value)| {
+                let value = value.to_string_lossy().into_owned();
+                let mut parts = vec![value.clone()];
+                parts.extend(value.lines().map(str::to_owned));
+                parts
+            })
             .filter(|value| !value.is_empty())
             .collect();
         secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
@@ -101,5 +106,14 @@ mod tests {
         assert!(!output.contains("abc.def"));
         assert!(!output.contains("user:pass"));
         assert!(output.contains("/bin"));
+    }
+
+    #[test]
+    fn multiline_credentials_are_redacted_when_output_one_line_at_a_time() {
+        let env = Environment::from_values(BTreeMap::from([(
+            "PRIVATE_KEY".into(),
+            "-----BEGIN PRIVATE KEY-----\nprivate-key-body\n-----END PRIVATE KEY-----".into(),
+        )]));
+        assert_eq!(env.redact("private-key-body"), "[redacted]");
     }
 }

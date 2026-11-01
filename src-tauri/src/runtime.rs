@@ -110,6 +110,10 @@ impl RuntimeManager {
         boundary
     }
 
+    pub fn next_log_sequence(&self) -> u64 {
+        self.logs.lock().unwrap().next_sequence
+    }
+
     pub fn can_stop(&self, command: &HandyCommand) -> bool {
         let entry = self.entries.lock().unwrap().get(&command.id).cloned();
         let has_stop_command = command
@@ -191,7 +195,18 @@ impl RuntimeManager {
             PathBuf::from(&project.base_dir).join(&command.cwd),
         );
         process.stdout(Stdio::null()).stderr(Stdio::null());
-        match timeout(STATUS_TIMEOUT, process.status()).await {
+        let mut child = process
+            .spawn()
+            .map_err(|_| "STATUS_UNAVAILABLE: status check could not start".to_string())?;
+        let pid = child.id();
+        let checked = timeout(STATUS_TIMEOUT, child.wait()).await;
+        if checked.is_err() {
+            if let Some(pid) = pid {
+                terminate_tree(pid, true).await;
+            }
+            let _ = child.wait().await;
+        }
+        match checked {
             Ok(Ok(status)) => {
                 self.status_warnings.lock().unwrap().remove(&command.id);
                 self.set_external_status(command, status.success());
@@ -376,13 +391,8 @@ impl RuntimeManager {
                 stop_command,
                 PathBuf::from(&project.base_dir).join(&command.cwd),
             );
-            match timeout(
-                Duration::from_secs(8),
-                self.cleanup_output(&command.id, &mut process),
-            )
-            .await
-            {
-                Ok(Ok(output)) => {
+            match self.cleanup_output(&command.id, &mut process).await {
+                Ok(output) => {
                     if !output.success() {
                         cleanup_succeeded = false;
                         self.push_log(
@@ -392,7 +402,7 @@ impl RuntimeManager {
                         );
                     }
                 }
-                Ok(Err(_)) => {
+                Err(error) if error.kind() != std::io::ErrorKind::TimedOut => {
                     cleanup_succeeded = false;
                     self.push_log(
                         &command.id,
@@ -456,8 +466,22 @@ impl RuntimeManager {
         let stderr = child.stderr.take().unwrap();
         let out = self.capture_output(command_id, LogStream::Stdout, stdout);
         let err = self.capture_output(command_id, LogStream::Stderr, stderr);
-        let (status, _, _) = tokio::join!(child.wait(), out, err);
-        status
+        let pid = child.id();
+        match timeout(Duration::from_secs(8), async {
+            let (status, _, _) = tokio::join!(child.wait(), out, err);
+            status
+        })
+        .await
+        {
+            Ok(status) => status,
+            Err(_) => {
+                if let Some(pid) = pid {
+                    terminate_tree(pid, true).await;
+                }
+                let _ = child.wait().await;
+                Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+            }
+        }
     }
 
     async fn capture_output<R: AsyncRead + Unpin>(&self, id: &str, stream: LogStream, output: R) {

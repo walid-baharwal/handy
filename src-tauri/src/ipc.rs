@@ -286,12 +286,18 @@ async fn serve_connection(
     let handler = HandyMcp {
         app,
         actor: Actor::agent(),
-        access,
-        generation: token,
+        access: access.clone(),
+        generation: token.clone(),
     };
     let transport = AsyncRwTransport::new(reader, writer).with_max_line_length(1024 * 1024);
-    let service = handler.serve(transport).await?;
-    service.waiting().await?;
+    let service = timeout(Duration::from_secs(10), handler.serve(transport)).await??;
+    let cancellation = service.cancellation_token();
+    tokio::select! {
+        result = service.waiting() => { result?; }
+        _ = async {
+            while access.authorized(&token) { tokio::time::sleep(Duration::from_millis(250)).await; }
+        } => { cancellation.cancel(); }
+    }
     Ok(())
 }
 
@@ -346,8 +352,8 @@ pub async fn bridge(connection: PathBuf) -> Result<(), String> {
     tokio::select! {
         result = tokio::io::copy(&mut stdin, &mut writer) => { result.map_err(|_| "MCP input forwarding failed")?; }
         result = tokio::io::copy(&mut reader, &mut stdout) => {
-            let count = result.map_err(|_| "HANDY_UNAVAILABLE: desktop connection was lost; reconnect and read a fresh snapshot")?;
-            if count == 0 { return Err("HANDY_UNAVAILABLE: Handy closed the MCP connection".into()); }
+            result.map_err(|_| "HANDY_UNAVAILABLE: desktop connection was lost; reconnect and read a fresh snapshot")?;
+            return Err("HANDY_UNAVAILABLE: Handy closed the MCP connection; reconnect and read a fresh snapshot".into());
         }
     }
     Ok(())
