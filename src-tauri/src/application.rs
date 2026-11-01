@@ -395,10 +395,13 @@ impl HandyApplication {
                 "Read a fresh snapshot; this request refers to an older Handy runtime",
             ));
         }
-        if data.journal.operations.len() >= JOURNAL_LIMIT {
+        // This is an admission limit for new acquisitions, never a barrier to cleanup.
+        // Release receipts remain durable beyond the limit so retries cannot repeat cleanup
+        // or force us to discard an earlier request's idempotency key.
+        if request.action == Action::Start && data.journal.operations.len() >= JOURNAL_LIMIT {
             return Err(AppError::new(
                 "RECEIPT_CAPACITY",
-                "The operation journal is full; no retry keys were discarded",
+                "The receipt limit prevents new starts; stopping and releasing services remain available, and no retry keys were discarded",
             ));
         }
         let mut journal = data.journal.clone();

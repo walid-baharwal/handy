@@ -379,6 +379,172 @@ async fn two_runs_of_the_same_recipe_have_independent_acquisitions_and_one_proce
 }
 
 #[tokio::test]
+async fn full_receipt_journal_allows_ui_and_mcp_releases_with_durable_idempotent_retries() {
+    let Fixture { directory, app } = Fixture::new();
+    let historical = app
+        .submit(start_request(&app, command_target("api")), Actor::desktop())
+        .unwrap();
+    finished(&app, &historical).await;
+    app.shutdown().await;
+    drop(app);
+
+    // Model a long-lived journal without launching thousands of processes or issuing
+    // thousands of fsyncs. Leave exactly two receipt slots for the two real recipe runs.
+    let journal_path = directory.join("operations.v1.json");
+    let mut journal: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+    let history = journal["operations"].as_object_mut().unwrap();
+    while history.len() < 4094 {
+        let mut entry = historical.clone();
+        entry.id = Uuid::new_v4().to_string();
+        entry.request_id = Uuid::new_v4().to_string();
+        entry.state = "succeeded".into();
+        history.insert(
+            entry.request_id.clone(),
+            serde_json::to_value(entry).unwrap(),
+        );
+    }
+    std::fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+    let fixture = Fixture {
+        app: HandyApplication::open(directory.clone()).unwrap(),
+        directory,
+    };
+    let endpoint = LocalEndpoint::start(fixture.app.clone(), &fixture.directory).unwrap();
+    let status = endpoint.set_enabled(true).unwrap();
+    let client = ()
+        .serve(
+            connect(&PathBuf::from(status.connection_file))
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ui = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, group_target("first")),
+            Actor::desktop(),
+        )
+        .unwrap();
+    finished(&fixture.app, &ui).await;
+    let start_arguments = json!({
+        "requestId": Uuid::new_v4().to_string(),
+        "expectedSessionId": fixture.app.changes.session_id,
+        "target": {"kind": "group", "id": "second"}
+    });
+    let agent: Operation = serde_json::from_value(
+        client
+            .call_tool(
+                CallToolRequestParams::new("handy_start")
+                    .with_arguments(start_arguments.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap(),
+    )
+    .unwrap();
+    finished(&fixture.app, &agent).await;
+    assert_eq!(fixture.app.snapshot().operations.len(), 4096);
+    assert_eq!(
+        fixture
+            .app
+            .submit(
+                start_request(&fixture.app, command_target("api")),
+                Actor::desktop()
+            )
+            .unwrap_err()
+            .code,
+        "RECEIPT_CAPACITY"
+    );
+
+    let ui_stop_key = Uuid::new_v4().to_string();
+    let ui_stop = fixture
+        .app
+        .stop_desktop_target(&group_target("first"), &ui_stop_key)
+        .unwrap()
+        .remove(0);
+    let ui_result = finished(&fixture.app, &ui_stop).await;
+    assert_eq!(ui_result.state, "succeeded");
+    assert!(ui_result
+        .results
+        .iter()
+        .any(|result| result.command_id == "db" && result.outcome == "retained"));
+    assert_eq!(
+        fixture.app.runtime.entry("api").status,
+        ProcessStatus::Stopped
+    );
+    assert_eq!(
+        fixture.app.runtime.entry("db").status,
+        ProcessStatus::Running
+    );
+    assert_eq!(
+        fixture.app.runtime.entry("worker").status,
+        ProcessStatus::Running
+    );
+    assert_eq!(
+        fixture
+            .app
+            .stop_desktop_target(&group_target("first"), &ui_stop_key)
+            .unwrap()[0]
+            .id,
+        ui_stop.id
+    );
+
+    let stop_arguments = json!({
+        "requestId": Uuid::new_v4().to_string(),
+        "expectedSessionId": fixture.app.changes.session_id,
+        "activationId": agent.activation_id
+    });
+    let stop_call = || {
+        CallToolRequestParams::new("handy_stop")
+            .with_arguments(stop_arguments.as_object().unwrap().clone())
+    };
+    let stopped: Operation = serde_json::from_value(
+        client
+            .call_tool(stop_call())
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(finished(&fixture.app, &stopped).await.state, "succeeded");
+    let retry: Operation = serde_json::from_value(
+        client
+            .call_tool(stop_call())
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(retry.id, stopped.id);
+    assert_eq!(
+        fixture.app.runtime.entry("db").status,
+        ProcessStatus::Stopped
+    );
+    assert_eq!(
+        fixture.app.runtime.entry("worker").status,
+        ProcessStatus::Stopped
+    );
+    assert_eq!(fixture.app.snapshot().operations.len(), 4098);
+    assert_eq!(
+        fixture.app.operation(&historical.request_id).unwrap().id,
+        historical.id
+    );
+    let durable: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+    assert_eq!(durable["operations"][&ui_stop_key]["id"], ui_stop.id);
+    assert_eq!(durable["operations"][&stopped.request_id]["id"], stopped.id);
+    assert_eq!(durable["operations"].as_object().unwrap().len(), 4098);
+    client.cancel().await.unwrap();
+    drop(endpoint);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn start_returns_before_slow_checks_and_stop_is_ordered_after_start() {
     let fixture = Fixture::new();
     let snapshot = fixture.app.snapshot();
