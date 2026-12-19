@@ -2,7 +2,7 @@
 
 [Roadmap](../DEVELOPMENT_PLAN.md) · [Phase 2](02-instances.md) · [Verification](verification.md)
 
-**Design target, not installed commands.** At the December baseline, launching Handy opens the desktop and `handy mcp` forwards MCP over standard input/output. The typed commands below ship in phase 2 unless a later phase is named.
+The Phase 2 commands below are available through the running desktop. Commands explicitly assigned to later phases remain design targets. See the [agent guide](../agent-guide.md) for setup and examples.
 
 ## Process and access model
 
