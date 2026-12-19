@@ -2577,7 +2577,6 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     use crate::instance::InstanceKey;
     use crate::lab_isolation::lab_records::LabCreateRequest;
     use crate::lab_isolation::lab_snapshots::VersionReference;
-    use std::os::unix::fs::PermissionsExt;
 
     const OLD: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
     const NEW: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
@@ -2593,14 +2592,9 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     let app = &fixture.app;
     let fake_config = fixture.directory.join("fake-docker-config");
     std::fs::create_dir(&fake_config).unwrap();
-    std::fs::write(fake_config.join("mode"), "ok").unwrap();
-    let fake_docker = fixture.directory.join("docker-fixture");
-    std::fs::write(
-        &fake_docker,
-        include_str!("execution_bindings/docker_lifecycle_fixture.py"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(fake_config.join("mode"), "mixed_lab").unwrap();
+    let fake_docker = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src/execution_bindings/docker_lifecycle_fixture.py");
     let compose_preview = app
         .preview_binding_change(
             crate::bindings::BindingChangeRequest {
@@ -2683,7 +2677,12 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
             &lab.lab_id,
         )
         .unwrap();
-    assert_eq!(finished(app, &first).await.state, "succeeded");
+    let first_receipt = finished(app, &first).await;
+    assert_eq!(
+        first_receipt.state, "succeeded",
+        "{:?}",
+        first_receipt.results
+    );
     let second = app
         .submit_in_lab(
             start_request(app, group_target("first")),

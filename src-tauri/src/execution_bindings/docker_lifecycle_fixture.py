@@ -58,7 +58,7 @@ elif args[:2] == ["container", "run"]:
     labels = dict(args[index].split("=", 1) for index in range(8, marker, 2))
     generation = labels["io.handy.generation"]
     assert args[6] == "handy-" + generation
-    if mode.startswith("portable_"):
+    if mode == "mixed_lab" or mode.startswith("portable_"):
         identity = generation.replace("-", "")
         assert len(identity) == 32 and all(char in "0123456789abcdef" for char in identity)
         container_id = identity * 2
