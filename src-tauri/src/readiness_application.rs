@@ -1419,10 +1419,10 @@ async fn monitor_generation(
             break;
         };
         let probe_result = tokio::select! {
-            sample = tokio::time::timeout(attempt, async {
-                let Ok(_permit) = slots.acquire().await else { return false };
-                probe_once(&app, key, generation, &probe).await
-            }) => sample.unwrap_or(false),
+            sample = bounded_probe(&slots, attempt, probe_once(&app, key, generation, &probe)) => {
+                let Some(sample) = sample else { break };
+                sample
+            }
             _ = probe_ownership_lost(&owner, key, generation, &mut changes) => break,
         };
         if !app.owns_probe_generation(key, generation) {
@@ -1446,6 +1446,15 @@ async fn monitor_generation(
             .readiness_monitors
             .remove(&monitor_key);
     }
+}
+
+async fn bounded_probe(
+    slots: &tokio::sync::Semaphore,
+    attempt: std::time::Duration,
+    probe: impl std::future::Future<Output = bool>,
+) -> Option<bool> {
+    let _permit = slots.acquire().await.ok()?;
+    Some(tokio::time::timeout(attempt, probe).await.unwrap_or(false))
 }
 
 async fn probe_ownership_lost(
@@ -1533,5 +1542,34 @@ mod admission_tests {
         assert!(later.await.is_ok());
         assert!(!app.data.lock().unwrap().readiness_turns.contains_key(&key));
         crate::core_tests::close_profile(app, &directory).await;
+    }
+}
+
+#[cfg(test)]
+mod probe_capacity_tests {
+    use super::bounded_probe;
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+    use tokio::time::{sleep, Duration, Instant};
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_worker_queue_does_not_consume_the_network_attempt_budget() {
+        let slots = Arc::new(Semaphore::new(1));
+        let held = Arc::clone(&slots).acquire_owned().await.unwrap();
+        let release_after = Duration::from_secs(2);
+        let started = Instant::now();
+        let occupier = tokio::spawn(async move {
+            sleep(release_after).await;
+            drop(held);
+        });
+        let result = bounded_probe(&slots, Duration::from_millis(100), async {
+            sleep(Duration::from_millis(20)).await;
+            true
+        })
+        .await;
+        occupier.await.unwrap();
+
+        assert_eq!(result, Some(true));
+        assert!(started.elapsed() >= release_after);
     }
 }
