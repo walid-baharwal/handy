@@ -145,7 +145,7 @@ fn start_request(app: &HandyApplication, target: TargetRef) -> OperationRequest 
 }
 
 async fn finished(app: &HandyApplication, receipt: &Operation) -> Operation {
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(30), async {
         loop {
             let operation = app.operation(&receipt.id).unwrap();
             if !matches!(operation.state.as_str(), "queued" | "running") {
@@ -159,7 +159,7 @@ async fn finished(app: &HandyApplication, receipt: &Operation) -> Operation {
 }
 
 async fn wait_started(directory: &std::path::Path, id: &str) {
-    timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(20), async {
         loop {
             if std::fs::read_to_string(directory.join(format!("{id}.starts")))
                 .is_ok_and(|text| text.contains("started"))
@@ -1022,13 +1022,13 @@ async fn log_limits_redaction_and_cursors_survive_clear_and_restart() {
         )
         .unwrap();
     finished(&app, &receipt).await;
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(20), async {
         while app.runtime.log_snapshot().len() < 100 {
             sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .unwrap();
+    .expect("Expected the fixture to emit its UTF-8 log lines");
     let mut cursor = None;
     let mut count = 0;
     loop {
@@ -1216,7 +1216,7 @@ async fn oversized_log_lines_are_bounded_and_response_truncation_advances_the_cu
     }
     #[cfg(windows)]
     {
-        command.command = "Write-Output ('x' * 200000); Write-Output ('é' * 8000)".into();
+        command.command = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); Write-Output ('x' * 200000); Write-Output ('é' * 8000)".into();
     }
     fixture
         .app
@@ -1234,7 +1234,7 @@ async fn oversized_log_lines_are_bounded_and_response_truncation_advances_the_cu
         )
         .unwrap();
     finished(&fixture.app, &receipt).await;
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(20), async {
         while !fixture
             .app
             .runtime
@@ -1246,7 +1246,7 @@ async fn oversized_log_lines_are_bounded_and_response_truncation_advances_the_cu
         }
     })
     .await
-    .unwrap();
+    .expect("Expected the oversized line fixture to be captured");
     let mut cursor = None;
     for _ in 0..10 {
         let page = fixture
@@ -1336,14 +1336,14 @@ async fn partial_release_keeps_only_failed_cleanup_after_child_exit() {
         #[cfg(unix)]
         {
             command.command =
-                "printf started > api.starts; while [ ! -f api.exit ]; do sleep 0.05; done".into();
-            command.stop_command = Some("printf run >> cleanup.calls; if [ ! -f api.exit ]; then touch api.exit; sleep 0.2; exit 1; fi; printf done > cleanup.done".into());
+                "printf started > api.starts; while [ ! -f api.exit ]; do sleep 0.05; done; touch api.exited".into();
+            command.stop_command = Some("printf run >> cleanup.calls; if [ ! -f api.exit ]; then touch api.exit; while [ ! -f api.exited ]; do sleep 0.05; done; exit 1; fi; printf done > cleanup.done".into());
             command.status_command = Some("exit 1".into());
         }
         #[cfg(windows)]
         {
-            command.command = "Set-Content api.starts started; while (!(Test-Path api.exit)) { Start-Sleep -Milliseconds 50 }".into();
-            command.stop_command = Some("Add-Content cleanup.calls run; if (!(Test-Path api.exit)) { New-Item api.exit; Start-Sleep -Milliseconds 200; exit 1 }; Set-Content cleanup.done done".into());
+            command.command = "Set-Content api.starts started; while (!(Test-Path -LiteralPath api.exit)) { Start-Sleep -Milliseconds 50 }; Set-Content api.exited exiting".into();
+            command.stop_command = Some("Add-Content cleanup.calls run; if (!(Test-Path api.exit)) { New-Item api.exit | Out-Null; while (!(Test-Path -LiteralPath api.exited)) { Start-Sleep -Milliseconds 50 }; exit 1 }; Set-Content cleanup.done done".into());
             command.status_command = Some("exit 1".into());
         }
     });

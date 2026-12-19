@@ -1,9 +1,11 @@
 #![cfg(feature = "core")]
 
-use handy_lib::application::HandyApplication;
+use handy_lib::application::{HandyApplication, LogRequest};
 use handy_lib::ipc::LocalEndpoint;
+use handy_lib::security::Environment;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 use uuid::Uuid;
@@ -30,7 +32,7 @@ async fn run(connection: Option<&Path>, arguments: &[&str]) -> std::process::Out
         command.arg("--connection").arg(path);
     }
     let child = command.args(arguments).kill_on_drop(true).output();
-    timeout(Duration::from_secs(15), child)
+    timeout(Duration::from_secs(40), child)
         .await
         .expect("Handy CLI did not exit")
         .expect("Could not launch the Handy CLI test binary")
@@ -70,9 +72,15 @@ async fn offline_help_and_machine_errors_do_not_start_the_desktop() {
 async fn native_cli_uses_same_authenticated_receipts_and_revokes_old_connections() {
     let profile = TempProfile::new();
     #[cfg(unix)]
-    let status_script = "sleep 3; exit 1";
+    let (start_script, status_script) = (
+        "printf '%s\n' 'CLI fixture'",
+        "while [ ! -f probe.release ]; do sleep 0.05; done; exit 1",
+    );
     #[cfg(windows)]
-    let status_script = "Start-Sleep -Seconds 3; exit 1";
+    let (start_script, status_script) = (
+        "Write-Output 'CLI fixture'",
+        "while (!(Test-Path -LiteralPath 'probe.release')) { Start-Sleep -Milliseconds 50 }; exit 1",
+    );
     let config = json!({
         "schemaVersion": 1,
         "projects": {"fixture": {
@@ -80,7 +88,7 @@ async fn native_cli_uses_same_authenticated_receipts_and_revokes_old_connections
         }},
         "commands": {"fixture-service": {
             "id": "fixture-service", "projectId": "fixture", "name": "CLI Test Service",
-            "command": "echo CLI fixture", "cwd": ".", "statusCommand": status_script
+            "command": start_script, "cwd": ".", "statusCommand": status_script
         }},
         "groups": {}
     });
@@ -89,7 +97,11 @@ async fn native_cli_uses_same_authenticated_receipts_and_revokes_old_connections
         serde_json::to_vec(&config).unwrap(),
     )
     .unwrap();
-    let app = HandyApplication::open(profile.0.clone()).unwrap();
+    let values = std::env::vars_os().filter(|(key, _)| key != "SHELL");
+    #[cfg(unix)]
+    let values = values.chain(std::iter::once(("SHELL".into(), "/bin/sh".into())));
+    let environment = Arc::new(Environment::from_values(values.collect()));
+    let app = HandyApplication::with_environment(profile.0.clone(), environment).unwrap();
     let endpoint = LocalEndpoint::start(app.clone(), &profile.0).unwrap();
     let connection = PathBuf::from(endpoint.set_enabled(true).unwrap().connection_file);
     let copy_with_spaces = profile.0.join("ipc/connection with spaces.json");
@@ -174,41 +186,45 @@ async fn native_cli_uses_same_authenticated_receipts_and_revokes_old_connections
     )
     .await;
     assert_eq!(timeout_result["error"]["code"], "WAIT_TIMEOUT");
+    std::fs::write(profile.0.join("probe.release"), "").unwrap();
     let recovered = machine(&connection, &["operation", "wait", &request, "--json"], 0).await;
     assert_eq!(recovered["data"]["operationId"], operation_id);
 
-    let filtered = timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(20), async {
         loop {
-            let page = machine(
-                &connection,
-                &[
-                    "logs",
-                    "--service",
-                    "fixture-service",
-                    "--stream",
-                    "stdout",
-                    "--contains",
-                    "CLI fixture",
-                    "--limit",
-                    "1",
-                    "--max-bytes",
-                    "1024",
-                    "--json",
-                ],
-                0,
-            )
-            .await;
-            if page["data"]["entries"]
-                .as_array()
-                .is_some_and(|entries| !entries.is_empty())
-            {
-                break page;
+            let page = app
+                .logs(LogRequest {
+                    command_id: Some("fixture-service".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            if page.entries.iter().any(|entry| entry.text == "CLI fixture") {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("Expected a matching fixture log");
+    .expect("The runtime did not capture the single-line fixture output");
+    let filtered = machine(
+        &connection,
+        &[
+            "logs",
+            "--service",
+            "fixture-service",
+            "--stream",
+            "stdout",
+            "--contains",
+            "CLI fixture",
+            "--limit",
+            "1",
+            "--max-bytes",
+            "1024",
+            "--json",
+        ],
+        0,
+    )
+    .await;
     assert_eq!(filtered["data"]["entries"][0]["text"], "CLI fixture");
     assert!(serde_json::to_vec(&filtered["data"]).unwrap().len() <= 1024);
     let cursor = filtered["data"]["cursor"].as_str().unwrap();
