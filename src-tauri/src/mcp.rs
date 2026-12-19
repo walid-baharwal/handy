@@ -414,7 +414,7 @@ mod tests {
             .unwrap();
         assert_ne!(stopped.is_error, Some(true));
         client.cancel().await.unwrap();
-        app.shutdown().await;
-        std::fs::remove_dir_all(directory).unwrap();
+        drop(endpoint);
+        crate::core_tests::close_profile(app, &directory).await;
     }
 }

@@ -70,9 +70,28 @@ impl Fixture {
 
     async fn close(self) {
         let Fixture { directory, app } = self;
-        shutdown_owner(app, &directory).await;
-        std::fs::remove_dir_all(directory).unwrap();
+        close_profile(app, &directory).await;
     }
+}
+
+pub(crate) async fn close_profile(app: Arc<HandyApplication>, directory: &std::path::Path) {
+    shutdown_owner(app, directory).await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match std::fs::remove_dir_all(directory) {
+                Ok(()) => return,
+                #[cfg(windows)]
+                Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
+                    // Process-tree shutdown can finish before Windows releases a
+                    // descendant's last directory or file handle.
+                    sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("Could not remove the fixture profile: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("Windows did not release the fixture profile handles");
 }
 
 async fn shutdown_owner(app: Arc<HandyApplication>, directory: &std::path::Path) {
@@ -1071,7 +1090,7 @@ async fn log_limits_redaction_and_cursors_survive_clear_and_restart() {
         .code,
         "INVALID_LIMIT"
     );
-    app.shutdown().await;
+    close_profile(app, &directory).await;
     fixture.close().await;
 }
 
