@@ -2416,3 +2416,85 @@ async fn readiness_timeout_blocks_only_its_descendants_and_keeps_acquisitions() 
     assert_eq!(acquired, ["db", "worker"]);
     fixture.close().await;
 }
+
+#[tokio::test]
+async fn a_shared_generation_remains_monitored_until_its_final_release() {
+    use crate::dependency_graph::{ReadinessPolicy, ReadinessProbe, ReadinessTiming};
+
+    let fixture = Fixture::new();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let accepts = tokio::spawn(async move {
+        while let Ok((connection, _)) = listener.accept().await {
+            drop(connection);
+        }
+    });
+    apply_readiness_policy(
+        &fixture,
+        "worker",
+        ReadinessPolicy {
+            probe: Some(ReadinessProbe::Tcp {
+                host: address.ip(),
+                port: address.port(),
+            }),
+            timing: ReadinessTiming {
+                deadline_ms: 10_000,
+                attempt_ms: 500,
+                interval_ms: 50,
+            },
+            ..ReadinessPolicy::default()
+        },
+    );
+    let [first, second] = [Actor::desktop(), Actor::agent()].map(|actor| {
+        fixture
+            .app
+            .submit(start_request(&fixture.app, command_target("worker")), actor)
+            .unwrap()
+    });
+    let first = finished(&fixture.app, &first).await;
+    let second = finished(&fixture.app, &second).await;
+    assert_eq!(first.state, "succeeded");
+    assert_eq!(second.state, "succeeded");
+    assert_eq!(
+        first.results[0].generation_id,
+        second.results[0].generation_id
+    );
+    assert_eq!(fixture.app.runtime.entry("worker").health, "healthy");
+
+    let released = release(
+        &fixture.app,
+        first.activation_id.as_deref().unwrap(),
+        Actor::desktop(),
+    )
+    .await;
+    assert_eq!(released.results[0].outcome, "retained");
+    assert_eq!(
+        fixture.app.runtime.entry("worker").status,
+        ProcessStatus::Running
+    );
+
+    accepts.abort();
+    let _ = accepts.await;
+    timeout(Duration::from_secs(15), async {
+        loop {
+            if fixture.app.runtime.entry("worker").health == "unhealthy" {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the retained generation was not monitored");
+
+    let released = release(
+        &fixture.app,
+        second.activation_id.as_deref().unwrap(),
+        Actor::agent(),
+    )
+    .await;
+    assert_eq!(released.results[0].outcome, "stopped");
+    assert_eq!(fixture.app.runtime.entry("worker").health, "unknown");
+    fixture.close().await;
+}

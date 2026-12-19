@@ -29,6 +29,7 @@ const HELP: &str = "Handy local automation\n\
   activations list      Inspect current claims and their initiators\n\
   start                 Acquire a project, recipe or service\n\
   stop                  Release one activation\n\
+  wait                  Observe one activation becoming ready\n\
   operation get ID      Read a receipt by operation or request ID\n\
   operation wait ID     Wait for a terminal receipt\n\
   operations list       Read recent operation history\n\
@@ -60,6 +61,8 @@ enum Command {
     Services,
     Activations,
     Start,
+    LaunchPlan,
+    ActivationReadiness,
     Stop,
     Get,
     Wait,
@@ -179,6 +182,7 @@ impl Command {
             "restart" => Ok(Self::Restart),
             "switch" => Ok(Self::Switch),
             "start" => Ok(Self::Start),
+            "wait" => Ok(Self::ActivationReadiness),
             "stop" => Ok(Self::Stop),
             "logs" => Ok(Self::Logs),
             _ => Err(Failure::arguments(
@@ -278,7 +282,13 @@ impl Command {
                     | "--managed"
                     | "--fields"
             ),
-            Self::Start => matches!(option, "--project" | "--recipe" | "--service"),
+            Self::Start => matches!(
+                option,
+                "--project" | "--recipe" | "--service" | "--lab" | "--dry-run" | "--wait-for"
+            ),
+            Self::ActivationReadiness => {
+                matches!(option, "--activation" | "--for" | "--timeout" | "--lab")
+            }
             Self::Stop => option == "--activation",
             Self::Get => option == "--verbose",
             Self::Wait => matches!(option, "--timeout" | "--verbose"),
@@ -313,6 +323,8 @@ impl Command {
             Self::Services => "handy_list_services",
             Self::Activations => "handy_list_activations",
             Self::Start => "handy_start",
+            Self::LaunchPlan => "handy_launch_plan",
+            Self::ActivationReadiness => "handy_activation_readiness",
             Self::Stop => "handy_stop",
             Self::Get | Self::Wait => "handy_operation",
             Self::Operations => "handy_list_operations",
@@ -392,6 +404,7 @@ struct Options {
     connection: Option<PathBuf>,
     definition_input: Option<JsonInput>,
     wait: Option<Duration>,
+    wait_ready: bool,
     verbose: bool,
 }
 
@@ -528,7 +541,7 @@ fn parse(
     json: bool,
 ) -> Result<Options, Failure> {
     let name = option_value(&mut arguments, "command")?;
-    let command = Command::parse(&name, &mut arguments)?;
+    let mut command = Command::parse(&name, &mut arguments)?;
     let mut request = Map::new();
     if matches!(command, Command::Get | Command::Wait) {
         let id = option_value(&mut arguments, "operation ID")?;
@@ -561,11 +574,13 @@ fn parse(
         }
         let value = match (flag, inline) {
             (
-                "--wait" | "--verbose" | "--stdin" | "--restore" | "--allow-pull" | "--all-labs",
+                "--wait" | "--verbose" | "--stdin" | "--restore" | "--allow-pull" | "--all-labs"
+                | "--dry-run",
                 None,
             ) => "true".into(),
             (
-                "--wait" | "--verbose" | "--stdin" | "--restore" | "--allow-pull" | "--all-labs",
+                "--wait" | "--verbose" | "--stdin" | "--restore" | "--allow-pull" | "--all-labs"
+                | "--dry-run",
                 Some(_),
             ) => {
                 return Err(Failure::arguments(format!("{flag} does not take a value")));
@@ -588,9 +603,36 @@ fn parse(
     }
 
     let verbose = flags.contains_key("--verbose");
-    let wait = command == Command::Wait || flags.contains_key("--wait");
+    let wait_ready = flags.contains_key("--wait-for") || command == Command::ActivationReadiness;
+    if command == Command::Start
+        && flags
+            .get("--wait-for")
+            .is_some_and(|value| value != "ready")
+    {
+        return Err(Failure::arguments("--wait-for accepts ready"));
+    }
+    if command == Command::ActivationReadiness && required(&flags, "--for")? != "ready" {
+        return Err(Failure::arguments("--for accepts ready"));
+    }
+    if command == Command::Start && flags.contains_key("--dry-run") {
+        if flags.keys().any(|flag| {
+            matches!(
+                flag.as_str(),
+                "--wait" | "--wait-for" | "--timeout" | "--session" | "--request-id" | "--verbose"
+            )
+        }) {
+            return Err(Failure::arguments(
+                "--dry-run accepts only a target and optional lab",
+            ));
+        }
+        command = Command::LaunchPlan;
+    }
+    if command == Command::Start && wait_ready && flags.contains_key("--wait") {
+        return Err(Failure::arguments("Use either --wait or --wait-for ready"));
+    }
+    let wait = command == Command::Wait || wait_ready || flags.contains_key("--wait");
     if !wait && flags.contains_key("--timeout") {
-        return Err(Failure::arguments("--timeout requires --wait"));
+        return Err(Failure::arguments("--timeout requires a wait"));
     }
     let wait = if wait {
         Some(
@@ -601,6 +643,27 @@ fn parse(
     } else {
         None
     };
+
+    if matches!(command, Command::Start | Command::LaunchPlan) {
+        let mut targets = [
+            ("--project", "project"),
+            ("--recipe", "group"),
+            ("--service", "command"),
+        ]
+        .into_iter()
+        .filter_map(|(key, kind)| flags.get(key).map(|id| (kind, id)));
+        let Some((kind, id)) = targets.next().filter(|_| targets.next().is_none()) else {
+            return Err(Failure::arguments(
+                "Provide exactly one of --project, --recipe or --service",
+            ));
+        };
+        request.insert("target".into(), json!({"kind": kind, "id": id}));
+    }
+    if command == Command::ActivationReadiness {
+        let id = Uuid::parse_str(required(&flags, "--activation")?)
+            .map_err(|_| Failure::arguments("--activation requires a UUID"))?;
+        request.insert("activationId".into(), json!(id.to_string()));
+    }
 
     let mut definition_input = None;
     if command == Command::DefinitionInspect {
@@ -680,26 +743,12 @@ fn parse(
         if let Some(session) = flags.get("--session") {
             request.insert("expectedSessionId".into(), json!(session));
         }
-        if command == Command::Start {
-            let mut targets = [
-                ("--project", "project"),
-                ("--recipe", "group"),
-                ("--service", "command"),
-            ]
-            .into_iter()
-            .filter_map(|(key, kind)| flags.get(key).map(|id| (kind, id)));
-            let Some((kind, id)) = targets.next().filter(|_| targets.next().is_none()) else {
-                return Err(Failure::arguments(
-                    "Provide exactly one of --project, --recipe or --service",
-                ));
-            };
-            request.insert("target".into(), json!({"kind": kind, "id": id}));
-        } else if command == Command::Stop {
+        if command == Command::Stop {
             let activation = flags
                 .get("--activation")
                 .ok_or_else(|| Failure::arguments("Provide the exact --activation ID"))?;
             request.insert("activationId".into(), json!(activation));
-        } else {
+        } else if command != Command::Start {
             if matches!(command, Command::Restart | Command::Switch) {
                 request.insert("instanceId".into(), json!(required(&flags, "--instance")?));
             }
@@ -835,6 +884,7 @@ fn parse(
         connection,
         definition_input,
         wait,
+        wait_ready,
         verbose,
     })
 }
@@ -846,7 +896,8 @@ fn command_help(name: &str) -> Option<&'static str> {
         "recipes" => "Usage: handy recipes list [--limit N] [--cursor CURSOR] [--json]",
         "services" => "Usage: handy services list [--project ID] [--recipe ID] [--service ID] [--status STATUS] [--health HEALTH] [--managed [true|false]] [--fields FIELD,...] [--limit N] [--cursor CURSOR] [--json]",
         "activations" => "Usage: handy activations list [--limit N] [--cursor CURSOR] [--json]",
-        "start" => "Usage: handy start (--project ID | --recipe ID | --service ID) [--lab ID] [--session ID] [--request-id UUID] [--wait [--timeout DURATION]] [--verbose] [--json]\nJSON writes require both --session and --request-id. Retry with the same key after uncertain delivery.",
+        "start" => "Usage: handy start (--project ID | --recipe ID | --service ID) [--lab ID] [--dry-run] [--session ID] [--request-id UUID] [--wait | --wait-for ready] [--timeout DURATION] [--verbose] [--json]\nDry runs preview the graph without acquiring it. JSON starts require --session and --request-id.",
+        "wait" => "Usage: handy wait --activation ID --for ready [--lab ID] [--timeout DURATION] [--json]\nObserve readiness without changing activation claims.",
         "stop" => "Usage: handy stop --activation ID [--lab ID] [--session ID] [--request-id UUID] [--wait [--timeout DURATION]] [--verbose] [--json]\nJSON writes require both --session and --request-id. Releasing one activation preserves other claims.",
         "operation" => "Usage: handy operation get ID [--verbose] [--json]\n       handy operation wait ID [--timeout DURATION] [--verbose] [--json]\nBoth accept an operation ID or original request UUID. The default wait is 30s.",
         "operations" => "Usage: handy operations list [--state STATE] [--target ID] [--initiator ID] [--limit N] [--cursor CURSOR] [--json]",
@@ -1022,7 +1073,9 @@ impl Failure {
             | "UNSAFE_IDENTIFIER"
             | "INVALID_CURSOR"
             | "LOG_BUDGET_TOO_SMALL"
+            | "DEPENDENCY_GRAPH_INVALID"
             | "UNSUPPORTED_FILTER" => 2,
+            "READINESS_UNDEFINED" => 5,
             "ACCESS_REVOKED"
             | "MCP_ACCESS_DENIED"
             | "HANDY_UNAVAILABLE"
@@ -1041,6 +1094,7 @@ impl Failure {
             | "STALE_REVISION"
             | "CONFIG_CONFLICT"
             | "IDEMPOTENCY_CONFLICT"
+            | "ACTIVATION_INACTIVE"
             | "ACTIVATION_NOT_FOUND"
             | "OPERATION_NOT_FOUND"
             | "TARGET_NOT_FOUND"
@@ -1190,6 +1244,63 @@ async fn wait(
     }
 }
 
+async fn observe_readiness(
+    client: &Client,
+    arguments: Map<String, Value>,
+    mut last: Reply,
+    deadline: Instant,
+) -> Result<Reply, Failure> {
+    loop {
+        let result = match call(
+            client,
+            "handy_activation_readiness",
+            arguments.clone(),
+            Some(deadline),
+        )
+        .await
+        .and_then(Reply::read)
+        {
+            Ok(result) => result,
+            Err(error) => return Err(error.with_reply(last)),
+        };
+        if last.session.is_some() && result.session != last.session {
+            return Err(Failure::new(
+                "SESSION_CHANGED",
+                "Handy restarted during the readiness wait",
+                4,
+            )
+            .with_reply(last));
+        }
+        if last.data.is_null() || last.operation_id().is_none() {
+            last.data = result.data.clone();
+        } else {
+            last.data["readiness"] = result.data["readiness"].clone();
+            last.data["readinessState"] = result.data["state"].clone();
+            if !result.data["operationState"].is_null() {
+                last.data["state"] = result.data["operationState"].clone();
+            }
+        }
+        last.session = result.session;
+        match result.data["state"].as_str() {
+            Some("ready") => return Ok(last),
+            Some("failed") => {
+                let error = &result.data["error"];
+                return Err(Failure::new(
+                    error["code"].as_str().unwrap_or("READINESS_FAILED"),
+                    error["message"]
+                        .as_str()
+                        .unwrap_or("The activation is not ready"),
+                    5,
+                )
+                .with_reply(last));
+            }
+            Some("waiting") => {}
+            _ => return Err(Failure::invalid_response().with_reply(last)),
+        }
+        sleep_until((Instant::now() + WAIT_INTERVAL).min(deadline)).await;
+    }
+}
+
 async fn execute(options: Options) -> Result<Reply, Failure> {
     let Options {
         command,
@@ -1197,6 +1308,7 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
         connection,
         definition_input,
         wait: wait_duration,
+        wait_ready,
         verbose,
     } = options;
     if let Some(input) = definition_input {
@@ -1216,6 +1328,12 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
         return wait(&client, Reply::default(), id, deadline.unwrap(), verbose).await;
     }
 
+    if command == Command::ActivationReadiness {
+        let mut initial = Reply::default();
+        initial.data = json!({"activationId": arguments["activationId"]});
+        return observe_readiness(&client, arguments, initial, deadline.unwrap()).await;
+    }
+    let readiness_lab = arguments.get("labId").cloned();
     let mut recovery = Reply::default();
     if command.writes() || command == Command::ImagePreview {
         if !arguments.contains_key("expectedSessionId") {
@@ -1280,8 +1398,19 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
     }
     let receipt = Reply::receipt(result, verbose).map_err(|error| error.with_reply(recovery))?;
     if let Some(deadline) = deadline {
-        let id = receipt.operation_id().unwrap().to_owned();
-        wait(&client, receipt, id, deadline, verbose).await
+        if wait_ready {
+            let activation = receipt.data["activationId"]
+                .as_str()
+                .ok_or_else(Failure::invalid_response)?;
+            let mut scope = Map::from_iter([("activationId".into(), json!(activation))]);
+            if let Some(lab) = readiness_lab {
+                scope.insert("labId".into(), lab);
+            }
+            observe_readiness(&client, scope, receipt, deadline).await
+        } else {
+            let id = receipt.operation_id().unwrap().to_owned();
+            wait(&client, receipt, id, deadline, verbose).await
+        }
     } else {
         Ok(receipt)
     }

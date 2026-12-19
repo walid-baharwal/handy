@@ -1,3 +1,4 @@
+use crate::model::TargetRef;
 #[path = "automation.rs"]
 mod automation;
 
@@ -111,6 +112,20 @@ struct BindingPreviewArgs {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EndpointArgs {
     endpoint_id: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LaunchPlanArgs {
+    target: TargetRef,
+    lab_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ActivationReadinessArgs {
+    activation_id: String,
+    lab_id: Option<String>,
 }
 
 impl HandyMcp {
@@ -297,6 +312,32 @@ impl HandyMcp {
                         })
                         .await?;
                     typed_result(result)?
+                }
+                "handy_launch_plan" => {
+                    let options: LaunchPlanArgs = typed_input(arguments)?;
+                    let lab = options.lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID);
+                    let graph = self.app.preview_launch_plan(&options.target, lab).map_err(
+                        |mut error| {
+                            if error.code == "DEPENDENCY_GRAPH_INVALID" {
+                                error.message =
+                                    "The proposed start was blocked during dependency preflight"
+                                        .into();
+                            } else {
+                                error.message = self.app.runtime.environment.redact(&error.message);
+                            }
+                            error
+                        },
+                    )?;
+                    let mut result = json!({"sessionId":self.app.changes.session_id,"data":{"labId":lab,"target":options.target,"graph":graph}});
+                    self.app.runtime.environment.project_agent(&mut result);
+                    result
+                }
+                "handy_activation_readiness" => {
+                    let options: ActivationReadinessArgs = typed_input(arguments)?;
+                    let lab = options.lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID);
+                    let mut result = self.app.activation_readiness(&options.activation_id, lab)?;
+                    self.app.runtime.environment.project_agent(&mut result);
+                    result
                 }
                 "handy_definition_inspect" => {
                     let DefinitionInspect { kind, id } = typed_input(arguments)?;
@@ -714,6 +755,8 @@ pub fn tools() -> Vec<Tool> {
         ("handy_list_services", "List the same service definitions and states shown in Handy. Opt into filters and pagination with compact.", services, true),
         ("handy_list_recipes", "List saved groups as recipes. This does not execute them. Use compact for paginated IDs and names.", list, true),
         ("handy_health", "Inspect lifecycle, ownership and health. Legacy status checks establish liveness; health is unknown without a readiness probe. Use compact to return counts.", json!({"type":"object","properties":{"compact":{"type":"boolean"},"labId":{"type":"string"}},"additionalProperties":false}), true),
+        ("handy_launch_plan", "Preview the transitive launch and release order without launching or creating a receipt.", json!({"type":"object","properties":{"target":target,"labId":{"type":"string"}},"required":["target"],"additionalProperties":false}), true),
+        ("handy_activation_readiness", "Read readiness for one exact activation without modifying its claims.", json!({"type":"object","properties":{"activationId":{"type":"string","format":"uuid"},"labId":{"type":"string"}},"required":["activationId"],"additionalProperties":false}), true),
         ("handy_start", "Acquire a new activation and queue startup. Configured commands can have destructive side effects. Returns an operation immediately. Identical requestId retries cannot create another activation.", mutation(true), false),
         ("handy_stop", "Release exactly one activation. Keep services needed by other activations. Returns an operation immediately. Configured cleanup commands can have destructive side effects.", mutation(false), false),
         ("handy_operation", "Query progress by operation ID or original requestId, including after a timeout. Accepted operations outlive connections.", json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}), true),

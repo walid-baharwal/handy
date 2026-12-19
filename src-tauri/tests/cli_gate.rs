@@ -448,3 +448,124 @@ async fn observation_requires_an_approved_endpoint_id_instead_of_a_url() {
     .await;
     assert_eq!(error["error"]["code"], "INVALID_ARGUMENTS");
 }
+
+#[tokio::test]
+async fn cli_previews_readiness_without_admission_and_observes_a_completed_one_shot() {
+    use handy_lib::application::Actor;
+    use handy_lib::definitions::DefinitionApplyRequest;
+    use handy_lib::dependency_graph::ReadinessPolicy;
+
+    let profile = TempProfile::new();
+    let config = json!({
+        "schemaVersion": 1,
+        "projects": {"fixture": {
+            "id": "fixture", "name": "CLI Test", "baseDir": profile.0, "commandIds": ["job", "legacy"]
+        }},
+        "commands": {
+            "job": {"id": "job", "projectId": "fixture", "name": "Job", "command": "exit 0", "cwd": "."},
+            "legacy": {"id": "legacy", "projectId": "fixture", "name": "Legacy", "command": "exit 0", "cwd": "."}
+        },
+        "groups": {}
+    });
+    std::fs::write(
+        profile.0.join("config.v1.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let values = std::env::vars_os().filter(|(key, _)| key != "SHELL");
+    #[cfg(unix)]
+    let values = values.chain(std::iter::once(("SHELL".into(), "/bin/sh".into())));
+    let app = HandyApplication::with_environment(
+        profile.0.clone(),
+        Arc::new(Environment::from_values(values.collect())),
+    )
+    .unwrap();
+    let session = app.changes.session_id.clone();
+    let (_, config_revision) = app.readiness_settings("job").unwrap();
+    let preview = app
+        .preview_readiness_settings(
+            "job",
+            ReadinessPolicy {
+                one_shot: true,
+                ..ReadinessPolicy::default()
+            },
+            config_revision,
+        )
+        .unwrap();
+    app.apply_definition(
+        DefinitionApplyRequest {
+            preview_id: preview.preview_id,
+            request_id: Uuid::new_v4().to_string(),
+            expected_session_id: session.clone(),
+            expected_config_revision: config_revision,
+        },
+        Actor::desktop(),
+    )
+    .unwrap();
+
+    let endpoint = LocalEndpoint::start(app.clone(), &profile.0).unwrap();
+    let connection = PathBuf::from(endpoint.set_enabled(true).unwrap().connection_file);
+    let preview = machine(
+        &connection,
+        &["start", "--service", "job", "--dry-run", "--json"],
+        0,
+    )
+    .await;
+    assert_eq!(preview["data"]["graph"]["startOrder"], json!(["job"]));
+    assert!(app.snapshot().operations.is_empty());
+    assert!(app.snapshot().activations.is_empty());
+
+    let request = Uuid::new_v4().to_string();
+    let ready = machine(
+        &connection,
+        &[
+            "start",
+            "--service",
+            "job",
+            "--wait-for",
+            "ready",
+            "--session",
+            &session,
+            "--request-id",
+            &request,
+            "--json",
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(ready["data"]["readinessState"], "ready");
+    let id = ready["data"]["activationId"].as_str().unwrap();
+    let observed = machine(
+        &connection,
+        &["wait", "--activation", id, "--for", "ready", "--json"],
+        0,
+    )
+    .await;
+    assert_eq!(observed["data"]["state"], "ready");
+    assert_eq!(observed["data"]["readiness"][0]["phase"], "completed");
+
+    let request = Uuid::new_v4().to_string();
+    let legacy = machine(
+        &connection,
+        &[
+            "start",
+            "--service",
+            "legacy",
+            "--wait-for",
+            "ready",
+            "--session",
+            &session,
+            "--request-id",
+            &request,
+            "--json",
+        ],
+        5,
+    )
+    .await;
+    assert_eq!(legacy["error"]["code"], "READINESS_UNDEFINED");
+    assert_eq!(legacy["data"]["requestId"], request);
+    assert!(legacy["data"]["operationId"].is_string());
+
+    drop(endpoint);
+    app.shutdown().await;
+}
