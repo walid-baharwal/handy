@@ -281,6 +281,14 @@ export function ImportPortable({
             <div>
               <strong>Local definitions</strong>
               {[...review.preview.additions, ...review.preview.reused].map((definition) => {
+                if (definition.kind === "binding") {
+                  return (
+                    <div className="operation-row" key={definition.bundleId}>
+                      <strong>{definition.name}</strong>
+                      <small>Local binding</small>
+                    </div>
+                  );
+                }
                 const existing =
                   definition.kind === "service"
                     ? config.commands
