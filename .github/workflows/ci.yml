@@ -58,3 +58,18 @@ jobs:
           name: handy-linux-rpm
           path: src-tauri/target/release/bundle/rpm/*.rpm
           if-no-files-found: error
+      - name: Install packaged smoke dependencies
+        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: sudo apt-get install -y python3-gi gir1.2-atspi-2.0 at-spi2-core xvfb xdotool imagemagick dbus-x11 rpm2cpio cpio
+      - name: Smoke extracted RPM
+        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(src-tauri/target/release/bundle/rpm/*.rpm)
+          [[ ${#packages[@]} -eq 1 ]]
+          scratch=$(mktemp -d "${RUNNER_TEMP}/handy-ci-smoke.XXXXXX")
+          mkdir -p "$scratch/package" "$scratch/home" "$scratch/evidence"
+          rpm2cpio "${packages[0]}" | (cd "$scratch/package" && cpio -idmu --quiet)
+          HOME="$scratch/home" TMPDIR="$scratch" dbus-run-session -- /usr/bin/python3 scripts/smoke-packaged-linux.py "$scratch/package/usr/bin/handy" --evidence "$scratch/evidence"

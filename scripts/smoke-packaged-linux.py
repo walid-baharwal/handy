@@ -346,7 +346,7 @@ def run(args):
             assert secret not in ui_text
             (evidence / (name + ".json")).write_text(json.dumps(snapshot, indent=2) + "\n")
             (evidence / (name + "-ui.txt")).write_text(ui_text + "\n")
-            subprocess.run(["magick", "import", "-display", os.environ["DISPLAY"], "-window", "root", str(evidence / (name + ".png"))],
+            subprocess.run((["magick", "import"] if shutil.which("magick") else ["import"]) + ["-display", os.environ["DISPLAY"], "-window", "root", str(evidence / (name + ".png"))],
                            check=True, stderr=native_log)
             return snapshot
 
@@ -435,7 +435,7 @@ def run(args):
     except Exception:
         if "application" in locals():
             (evidence / "failure-ui.txt").write_text(text(application))
-            subprocess.run(["magick", "import", "-display", os.environ["DISPLAY"], "-window", "root", str(evidence / "failure.png")],
+            subprocess.run((["magick", "import"] if shutil.which("magick") else ["import"]) + ["-display", os.environ["DISPLAY"], "-window", "root", str(evidence / "failure.png")],
                            stderr=native_log)
         raise
     finally:
