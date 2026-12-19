@@ -44,6 +44,7 @@ mod store;
 
 #[cfg(feature = "desktop")]
 mod desktop {
+    use crate::application::LabProcessBindingRequest;
     use crate::application::{
         Action, Actor, AppError, ContainerBinding, HandyApplication, LabCleanupApply,
         LabCleanupRequest, LabCleanupResult, LabRestoreApply, LabRestoreRequest, LogPage,
@@ -621,6 +622,24 @@ mod desktop {
         state.core.apply_lab_restore(request).await
     }
 
+    #[tauri::command]
+    fn get_lab_process_settings(
+        lab_id: String,
+        service_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<serde_json::Value, AppError> {
+        let (binding, manifest_revision) = state.core.lab_process_settings(&lab_id, &service_id)?;
+        Ok(serde_json::json!({ "binding": binding, "manifestRevision": manifest_revision }))
+    }
+
+    #[tauri::command]
+    fn configure_lab_process(
+        request: LabProcessBindingRequest,
+        state: State<'_, AppState>,
+    ) -> Result<(), AppError> {
+        state.core.configure_lab_process(request)
+    }
+
     fn show_main(app: &AppHandle) {
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.show();
@@ -720,6 +739,8 @@ mod desktop {
                 save_lab_snapshot,
                 preview_lab_restore_file,
                 apply_lab_restore,
+                get_lab_process_settings,
+                configure_lab_process,
                 read_logs,
                 get_operation,
                 set_mcp_access,
