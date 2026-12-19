@@ -41,3 +41,6 @@ sha2 = { version = "0.10", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 widestring = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

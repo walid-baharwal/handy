@@ -549,6 +549,8 @@ mod tests {
     #[derive(Default)]
     struct FixtureBackend {
         calls: Mutex<Vec<String>>,
+        db_ready_at: Option<Instant>,
+        db_probe_entered: Option<Arc<tokio::sync::Notify>>,
     }
 
     impl ReadinessBackend for FixtureBackend {
@@ -594,10 +596,17 @@ mod tests {
             _probe: &'a ReadinessProbe,
         ) -> ReadinessTask<'a, Result<bool, NodeFailure>> {
             Box::pin(async move {
-                if node.service_id == "db" {
-                    Err(failure("PROBE_FAILED"))
-                } else {
+                if node.service_id != "db" {
+                    return Ok(true);
+                }
+                if let Some(entered) = &self.db_probe_entered {
+                    entered.notify_one();
+                }
+                if let Some(ready_at) = self.db_ready_at {
+                    time::sleep_until(ready_at).await;
                     Ok(true)
+                } else {
+                    Err(failure("PROBE_FAILED"))
                 }
             })
         }
@@ -639,6 +648,148 @@ mod tests {
             },
             blocked_by_configuration: None,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_database_and_completed_migration_allow_the_diamond_to_launch() {
+        let edge = |service_id: &str, condition| DependencyEdge {
+            service_id: service_id.into(),
+            condition,
+        };
+        let inventory = BTreeMap::from([
+            (
+                "db".into(),
+                node(
+                    "db",
+                    Vec::new(),
+                    Some(ReadinessProbe::Http {
+                        endpoint_id: "fixture".into(),
+                    }),
+                    false,
+                ),
+            ),
+            (
+                "migration".into(),
+                node(
+                    "migration",
+                    vec![edge("db", DependencyCondition::Ready)],
+                    None,
+                    true,
+                ),
+            ),
+            (
+                "api".into(),
+                node(
+                    "api",
+                    vec![
+                        edge("db", DependencyCondition::Ready),
+                        edge("migration", DependencyCondition::Completed),
+                    ],
+                    None,
+                    false,
+                ),
+            ),
+            (
+                "reader".into(),
+                node(
+                    "reader",
+                    vec![edge("db", DependencyCondition::Ready)],
+                    None,
+                    false,
+                ),
+            ),
+            (
+                "front".into(),
+                node(
+                    "front",
+                    vec![
+                        edge("api", DependencyCondition::Started),
+                        edge("reader", DependencyCondition::Started),
+                    ],
+                    None,
+                    false,
+                ),
+            ),
+            ("worker".into(), node("worker", Vec::new(), None, false)),
+        ]);
+        let graph = plan_graph(["front".into(), "worker".into()], &inventory, &[]).unwrap();
+        let delayed = Duration::from_millis(2500);
+        let started = Instant::now();
+        let backend = Arc::new(FixtureBackend {
+            db_ready_at: Some(started + delayed),
+            ..FixtureBackend::default()
+        });
+        let (_sender, cancelled) = watch::channel(false);
+        let mut events = Vec::new();
+        let run = execute(
+            &graph,
+            backend.clone(),
+            cancelled,
+            started + Duration::from_secs(10),
+            |event| {
+                events.push((event.service_id.clone(), event.phase, event.elapsed_ms));
+            },
+        )
+        .await;
+        let position = |id: &str, phase| {
+            events
+                .iter()
+                .position(|event| event.0 == id && event.1 == phase)
+                .unwrap()
+        };
+        let db_ready = position("db", NodePhase::Ready);
+        assert!(events[db_ready].2 >= delayed.as_millis() as u64);
+        assert!(position("worker", NodePhase::Started) < db_ready);
+        assert!(db_ready < position("migration", NodePhase::Starting));
+        assert!(position("migration", NodePhase::Completed) < position("api", NodePhase::Starting));
+        assert!(position("reader", NodePhase::Started) < position("front", NodePhase::Starting));
+        assert!(position("api", NodePhase::Started) < position("front", NodePhase::Starting));
+        assert_eq!(
+            backend
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.as_str() == "start:db")
+                .count(),
+            1
+        );
+        assert_eq!(run.acquired.len(), 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_ends_a_pending_probe_without_erasing_the_launched_claim() {
+        let inventory = BTreeMap::from([(
+            "db".into(),
+            node("db", Vec::new(), Some(ReadinessProbe::Command), false),
+        )]);
+        let graph = plan_graph(["db".into()], &inventory, &[]).unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let backend = Arc::new(FixtureBackend {
+            db_ready_at: Some(Instant::now() + Duration::from_secs(60)),
+            db_probe_entered: Some(entered.clone()),
+            ..FixtureBackend::default()
+        });
+        let (sender, cancelled) = watch::channel(false);
+        tokio::spawn(async move {
+            entered.notified().await;
+            sender.send_replace(true);
+        });
+        let run = execute(
+            &graph,
+            backend.clone(),
+            cancelled,
+            Instant::now() + Duration::from_secs(10),
+            |_| {},
+        )
+        .await;
+        assert_eq!(run.results[0].phase, NodePhase::Cancelled);
+        assert_eq!(
+            run.results[0].cause.as_ref().unwrap().code,
+            "READINESS_CANCELLED"
+        );
+        assert_eq!(run.acquired, BTreeSet::from(["db".into()]));
+        assert_eq!(*backend.calls.lock().unwrap(), ["start:db"]);
     }
 
     #[tokio::test]
