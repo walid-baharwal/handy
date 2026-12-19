@@ -174,8 +174,10 @@ fn status(snapshot: &Snapshot) -> Value {
         .activations
         .iter()
         .filter(|activation| {
-            !activation.service_ids.is_empty()
-                && !matches!(activation.state.as_str(), "stopped" | "interrupted")
+            activation
+                .current_instance_ids
+                .as_ref()
+                .is_some_and(|instances| !instances.is_empty())
         })
         .count();
     wrap(
@@ -583,4 +585,43 @@ fn logs(app: &HandyApplication, arguments: Value) -> Result<Value, AppError> {
         )
     })?;
     Ok(json!({"sessionId":session,"data":data}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::Activation;
+    use crate::model::Config;
+
+    #[test]
+    fn status_counts_only_acquisitions_of_current_generations() {
+        let activation = |id: &str, instances: Vec<String>| {
+            let mut value: Activation = serde_json::from_value(json!({
+                "id": id,
+                "actor": {"kind": "mcp", "sessionId": "actor"},
+                "target": {"kind": "command", "id": "api"},
+                "state": "active",
+                "serviceIds": ["api"],
+                "instanceIds": ["7:defaultapi"],
+            }))
+            .unwrap();
+            value.current_instance_ids = Some(instances);
+            value
+        };
+        let snapshot = Snapshot {
+            session_id: "session".into(),
+            lab_id: DEFAULT_LAB_ID.into(),
+            revision: 1,
+            config_revision: 1,
+            config: Config::empty(),
+            runtime: Vec::new(),
+            activations: vec![
+                activation("stale-claim", Vec::new()),
+                activation("current-claim", vec!["7:defaultapi".into()]),
+            ],
+            operations: Vec::new(),
+            startup_warning: None,
+        };
+        assert_eq!(status(&snapshot)["data"]["activeAcquisitions"], 1);
+    }
 }
