@@ -1,7 +1,9 @@
 #[path = "lab_application.rs"]
 mod lab_application;
 use crate::dependency_graph::{ExecutionGraph, ReadinessPolicy};
-use crate::lab_isolation::{lab_records::LabRecords, lab_resources::CleanupPreview};
+use crate::lab_isolation::{
+    lab_records::LabRecords, lab_resources::CleanupPreview, lab_snapshots::VersionReference,
+};
 use lab_application::{IsolatedAllocation, PendingLabRestore};
 pub use lab_application::{
     LabCleanupApply, LabCleanupRequest, LabCleanupResult, LabProcessBindingRequest,
@@ -338,18 +340,33 @@ impl Data {
         definitions: &'a DefinitionDocument,
         target: Option<&TargetRef>,
         key: &InstanceKey,
-    ) -> Option<&'a str> {
+        desired: Option<&'a VersionReference>,
+    ) -> Option<(&'a str, Option<WorktreeEvidence>)> {
+        if let Some(binding) = self.binding_overrides.get(key) {
+            return Some((binding, None));
+        }
+        if let Some(VersionReference::Worktree {
+            binding_id,
+            revision,
+            dirty,
+        }) = desired
+        {
+            return Some((
+                binding_id,
+                Some(WorktreeEvidence {
+                    binding_id: binding_id.clone(),
+                    revision: revision.clone(),
+                    dirty: *dirty,
+                }),
+            ));
+        }
         let service = &definitions.definitions.services[key.command_id()];
-        self.binding_overrides
-            .get(key)
-            .or_else(|| {
-                target
-                    .filter(|target| target.kind == TargetKind::Group)
-                    .and_then(|target| definitions.local.bindings.recipes.get(&target.id))
-                    .and_then(|bindings| bindings.get(&service.root_slot))
-            })
+        target
+            .filter(|target| target.kind == TargetKind::Group)
+            .and_then(|target| definitions.local.bindings.recipes.get(&target.id))
+            .and_then(|bindings| bindings.get(&service.root_slot))
             .or_else(|| definitions.local.bindings.services.get(key.command_id()))
-            .map(String::as_str)
+            .map(|binding| (binding.as_str(), None))
     }
 
     fn operation_by_request(&self, key: &str) -> Result<Option<Operation>, AppError> {
@@ -1169,11 +1186,18 @@ impl HandyApplication {
                         "The target contains no services",
                     ));
                 }
+                let desired = data.lab_start_selections(lab_id)?;
                 for id in &ids {
                     let service = &data.definitions.definitions.services[id];
                     let key = InstanceKey::new(lab_id, id);
-                    let selected_worktree =
-                        data.selected_standard_worktree(&data.definitions, Some(target), &key);
+                    let selected_worktree = data
+                        .selected_standard_worktree(
+                            &data.definitions,
+                            Some(target),
+                            &key,
+                            desired.get(id),
+                        )
+                        .map(|(binding, _)| binding);
                     let imported = data.definitions.local.portable_services.contains_key(id);
                     if imported && graph.is_some() {
                         // Readiness planning checked the exact scope, including isolated lab bindings.
@@ -1485,49 +1509,56 @@ impl HandyApplication {
         }
         let mut worktrees = std::collections::HashMap::new();
         if operation.action == Action::Start {
-            let (revision, selected) = {
-                let data = self.data.lock().unwrap();
-                let selected = operation
-                    .service_ids
-                    .iter()
-                    .filter_map(|id| {
-                        if data.definitions.local.containers.contains_key(id) {
-                            return None;
-                        }
+            let prepared = async {
+                let (revision, selected) = {
+                    let data = self.data.lock().unwrap();
+                    let desired = data.lab_start_selections(&operation.lab_id)?;
+                    let selected = operation
+                        .service_ids
+                        .iter()
+                        .filter_map(|id| {
+                            if data.definitions.local.containers.contains_key(id) {
+                                return None;
+                            }
+                            let key = InstanceKey::new(&operation.lab_id, id);
+                            data.selected_standard_worktree(
+                                &data.definitions,
+                                operation.target.as_ref(),
+                                &key,
+                                desired.get(id),
+                            )
+                            .map(|(binding, evidence)| (id.clone(), binding.to_owned(), evidence))
+                        })
+                        .collect::<Vec<_>>();
+                    for (id, binding, _) in &selected {
                         let key = InstanceKey::new(&operation.lab_id, id);
-                        data.selected_standard_worktree(
-                            &data.definitions,
-                            operation.target.as_ref(),
-                            &key,
-                        )
-                        .map(|binding| (id.clone(), binding.to_owned()))
-                    })
-                    .collect::<Vec<_>>();
-                (data.config_revision, selected)
-            };
-            for (id, binding) in selected {
-                match self
-                    .prepare_binding(&id, &binding, revision, &operation.id, None)
-                    .await
-                {
-                    Ok(settings) => {
-                        worktrees.insert(id, (settings, revision));
+                        let (worktree, _, _) = Self::worktree_inputs(&data, id, binding)?;
+                        self.ensure_replacement_worktree_root(&data, &key, &worktree)?;
                     }
-                    Err(error) => {
-                        operation.state = "failed".into();
-                        operation.error = Some(error);
-                        let mut data = self.data.lock().unwrap();
-                        if let Some(activation) = operation
-                            .activation_id
-                            .as_ref()
-                            .and_then(|id| data.activations.get_mut(id))
-                        {
-                            activation.state = "stopped".into();
-                        }
-                        self.checkpoint(&mut data, &operation);
-                        return;
-                    }
+                    (data.config_revision, selected)
+                };
+                for (id, binding, evidence) in selected {
+                    let settings = self
+                        .prepare_binding(&id, &binding, revision, &operation.id, evidence.as_ref())
+                        .await?;
+                    worktrees.insert(id, (settings, revision));
                 }
+                Ok::<_, AppError>(())
+            }
+            .await;
+            if let Err(error) = prepared {
+                operation.state = "failed".into();
+                operation.error = Some(error);
+                let mut data = self.data.lock().unwrap();
+                if let Some(activation) = operation
+                    .activation_id
+                    .as_ref()
+                    .and_then(|id| data.activations.get_mut(id))
+                {
+                    activation.state = "stopped".into();
+                }
+                self.checkpoint(&mut data, &operation);
+                return;
             }
         }
         let release_graph = if operation.action == Action::Stop {
@@ -1584,9 +1615,17 @@ impl HandyApplication {
                         Err(error) => Err(error.message),
                     }
                 } else if let Some((settings, revision)) = worktrees.remove(id) {
-                    self.runtime
-                        .start_with_settings(&instance, settings, revision, false)
+                    match self
+                        .revalidate_worktree_launch(&instance, &settings, revision, &operation.id)
                         .await
+                    {
+                        Ok(()) => {
+                            self.runtime
+                                .start_with_settings(&instance, settings, revision, false)
+                                .await
+                        }
+                        Err(error) => Err(format!("{}: {}", error.code, error.message)),
+                    }
                 } else {
                     self.runtime
                         .start_instance(&instance, command.clone(), project.clone())
@@ -2170,6 +2209,7 @@ impl HandyApplication {
         }
         let view = candidate.view(false);
         let previous = next.local.bindings.worktrees.insert(id.clone(), candidate);
+        self.ensure_lab_worktree_retargets(&data, &next)?;
         let mut preview =
             self.create_definition_preview(&mut data, next, Vec::new(), &Actor::desktop())?;
         let mut before = previous.map_or(Value::Null, |binding| json!(binding.view(false)));
@@ -2514,6 +2554,36 @@ impl HandyApplication {
             binding.root.clone(),
             environment,
         ))
+    }
+
+    async fn revalidate_worktree_launch(
+        &self,
+        key: &InstanceKey,
+        settings: &LaunchSettings,
+        revision: u64,
+        generation: &str,
+    ) -> Result<(), AppError> {
+        let changed = || binding_error("BINDING_CHANGED", "The worktree changed after preflight");
+        let evidence = settings.worktree_evidence().ok_or_else(changed)?;
+        {
+            let data = self.data.lock().unwrap();
+            let (binding, _, _) =
+                Self::worktree_inputs(&data, key.command_id(), &evidence.binding_id)?;
+            self.ensure_replacement_worktree_root(&data, key, &binding)?;
+        }
+        let current = self
+            .prepare_binding(
+                key.command_id(),
+                &evidence.binding_id,
+                revision,
+                generation,
+                Some(evidence),
+            )
+            .await?;
+        if !settings.matches(&current.with_one_shot(settings.one_shot())) {
+            return Err(changed());
+        }
+        Ok(())
     }
 
     async fn execute_binding_operation(
@@ -3092,6 +3162,7 @@ impl HandyApplication {
             }
         }
         self.require_edit_safe(&data, &next)?;
+        self.ensure_lab_worktree_retargets(&data, &next)?;
         let result = DefinitionApplied {
             request_id: request.request_id.clone(),
             preview_id: request.preview_id.clone(),
