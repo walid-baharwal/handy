@@ -164,6 +164,19 @@ impl Catalog<'_> {
     }
 
     fn service(&mut self, id: &str) -> Result<PortableService, AppError> {
+        if self
+            .document
+            .local
+            .containers
+            .get(id)
+            .is_some_and(|binding| binding.compose.is_some())
+        {
+            return Err(AppError::new(
+                "PORTABLE_COMPOSE_UNSUPPORTED",
+                "This recipe includes a machine-local Compose source that the portable format cannot represent",
+            ));
+        }
+
         let document = self.document;
         let service = document
             .definitions

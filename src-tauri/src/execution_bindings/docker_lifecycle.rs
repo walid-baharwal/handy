@@ -226,9 +226,21 @@ impl<'a> DockerLifecycle<'a> {
         pull_requested: bool,
         cache: &SelectorCache<'_>,
     ) -> Result<PreparedImage, LifecycleError> {
-        let mut image = self
-            .prepare(plan.selection(pull_requested), cache, &[])
-            .await?;
+        self.prepare_compose_selection(plan, plan.selection(pull_requested), cache, &[])
+            .await
+    }
+
+    pub(crate) async fn prepare_compose_selection(
+        &self,
+        plan: &ComposePlan,
+        selection: ImageSelection<'_>,
+        cache: &SelectorCache<'_>,
+        builds: &[ExactLocalBuild<'_>],
+    ) -> Result<PreparedImage, LifecycleError> {
+        let mut image = self.prepare(selection, cache, builds).await?;
+        if image.platform != plan.platform() {
+            return Err(LifecycleError::IdentityMismatch);
+        }
         image.compose = Some(ComposeIdentity {
             project: plan.project_name().into(),
             service: plan.service_id().into(),

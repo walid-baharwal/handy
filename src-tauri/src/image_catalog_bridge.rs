@@ -1,4 +1,7 @@
 use super::*;
+use crate::execution_bindings::compose::{
+    inspect_compose_json, ComposeError, ComposeInputs, ComposePlan,
+};
 use crate::execution_bindings::docker_images::{DockerImage, LocalDockerImages, SelectorCache};
 use crate::execution_bindings::docker_lifecycle::{DockerLifecycle, PreparedImage};
 use crate::execution_bindings::image_catalog_app::{
@@ -6,6 +9,7 @@ use crate::execution_bindings::image_catalog_app::{
     ImageCatalogError, ImageCatalogRequest, ImageCatalogScope, ImageEvidence, ImagePreviewRequest,
     ImageSwitchIntent, ImageSwitchRequest, ImageVersionPreview, ImageVersionRecord,
 };
+use crate::execution_bindings::image_source::ImageSelection;
 use crate::execution_bindings::image_source::{BuildInputs, ExactLocalBuild};
 use crate::execution_bindings::registry_discovery::{
     self, ImageDiscoverRequest, ImageDiscoveryPage, RegistryError, RegistrySource,
@@ -20,10 +24,45 @@ pub struct ContainerBinding {
     pub docker_config: PathBuf,
     pub docker_context: String,
     pub artifact: ImageArtifactRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose: Option<ComposeSourceBinding>,
     #[serde(default)]
     pub candidates: Vec<ImageCandidateRecord>,
     #[serde(default)]
     pub list_local_images: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ComposeSourceBinding {
+    pub worktree_binding_id: String,
+    pub compose_path: PathBuf,
+    pub service_id: String,
+}
+
+impl ComposeSourceBinding {
+    fn valid(&self) -> bool {
+        use std::path::{Component, Path};
+        let safe = |id: &str| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        };
+        safe(&self.worktree_binding_id)
+            && safe(&self.service_id)
+            && !self.compose_path.as_os_str().is_empty()
+            && self.compose_path.as_os_str().len() <= 1024
+            && self
+                .compose_path
+                .components()
+                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+            && Path::new(&self.compose_path)
+                .extension()
+                .and_then(std::ffi::OsStr::to_str)
+                == Some("json")
+    }
 }
 
 impl ContainerBinding {
@@ -33,6 +72,10 @@ impl ContainerBinding {
             && !self.docker_context.is_empty()
             && self.docker_context.len() <= 64
             && self.artifact.valid()
+            && self
+                .compose
+                .as_ref()
+                .is_none_or(ComposeSourceBinding::valid)
             && self.candidates.len() <= 200
     }
 }
@@ -181,6 +224,118 @@ pub(super) fn clear_scoped_image_override(data: &mut Data, lab_id: &str, service
 
 fn instance(scope: &ImageCatalogScope) -> InstanceKey {
     InstanceKey::new(&scope.lab_id, &scope.service_id)
+}
+
+fn compose_error(error: ComposeError) -> AppError {
+    use ComposeError::*;
+    let (code, message) = match error {
+        PathNotApproved => (
+            "COMPOSE_SOURCE_NOT_APPROVED",
+            "Select a Compose JSON file inside the approved worktree",
+        ),
+        ServiceMissing => (
+            "COMPOSE_SERVICE_MISSING",
+            "The selected Compose service is missing",
+        ),
+        ImageNotPinned => (
+            "COMPOSE_IMAGE_NOT_PINNED",
+            "Pin the selected Compose service to an exact digest or immutable local image ID",
+        ),
+        DependencyNotSelected | DependencyOrderingUnavailable => (
+            "COMPOSE_DEPENDENCY_UNSUPPORTED",
+            "Declare dependencies in Handy and omit depends_on from this isolated Compose service",
+        ),
+        _ => (
+            "COMPOSE_CONFIGURATION_UNSUPPORTED",
+            "Use self-contained Compose JSON with an immutable image and network_mode set to none",
+        ),
+    };
+    AppError::new(code, message)
+}
+
+fn compose_plan(
+    data: &Data,
+    scope: &ImageCatalogScope,
+    binding: &ContainerBinding,
+) -> Result<Option<ComposePlan>, AppError> {
+    let Some(compose) = &binding.compose else {
+        return Ok(None);
+    };
+    let service = data
+        .definitions
+        .definitions
+        .services
+        .get(&scope.service_id)
+        .ok_or_else(|| AppError::new("TARGET_NOT_FOUND", "The service is unavailable"))?;
+    let worktree = data
+        .definitions
+        .local
+        .bindings
+        .worktrees
+        .get(&compose.worktree_binding_id)
+        .filter(|binding| binding.slot == service.root_slot)
+        .ok_or_else(|| compose_error(ComposeError::PathNotApproved))?;
+    let approved = data
+        .definitions
+        .local
+        .approved_roots
+        .get(&worktree.slot)
+        .ok_or_else(|| compose_error(ComposeError::PathNotApproved))?;
+    let canonical = worktree
+        .root
+        .canonicalize()
+        .map_err(|_| compose_error(ComposeError::PathNotApproved))?;
+    if !canonical.starts_with(approved) {
+        return Err(compose_error(ComposeError::PathNotApproved));
+    }
+    let platform = binding.artifact.project().platform;
+    let mut fingerprint = Sha256::new();
+    for input in [
+        scope.lab_id.as_bytes(),
+        compose.worktree_binding_id.as_bytes(),
+        compose.compose_path.as_os_str().as_encoded_bytes(),
+    ] {
+        fingerprint.update(input.len().to_be_bytes());
+        fingerprint.update(input);
+    }
+    let hash = format!("{:x}", fingerprint.finalize());
+    let project = format!("handy-{}", &hash[..32]);
+    let plan = inspect_compose_json(ComposeInputs {
+        approved_root: &canonical,
+        compose_path: &compose.compose_path,
+        project_name: &project,
+        service_id: &compose.service_id,
+        explicit_services: &[&compose.service_id],
+        selected_platform: &platform,
+    })
+    .map_err(compose_error)?;
+    let matches = match (plan.selection(false), &binding.artifact) {
+        (
+            ImageSelection::Published {
+                repository, digest, ..
+            },
+            ImageArtifactRef::Published {
+                repository: expected_repository,
+                digest: expected_digest,
+                ..
+            },
+        ) => repository == expected_repository && digest == expected_digest,
+        (
+            ImageSelection::Local { image_id, .. },
+            ImageArtifactRef::Local {
+                image_id: expected_image,
+                ..
+            },
+        ) => image_id == expected_image,
+        _ => false,
+    };
+    if !matches {
+        return Err(AppError::new(
+            "COMPOSE_IMAGE_CHANGED",
+            "The selected Compose service no longer matches the approved base image",
+        ));
+    }
+    Ok(Some(plan))
 }
 
 fn configured_candidate(artifact: &ImageArtifactRef) -> ImageCandidateRecord {
@@ -352,6 +507,7 @@ impl HandyApplication {
         let (binding, artifact) = {
             let data = self.data.lock().unwrap();
             let binding = scope_binding(&data, &request.scope)?;
+            let compose = compose_plan(&data, &request.scope, &binding)?;
             let key = instance(&request.scope);
             self.sole_binding_owner(&data, &key)?;
             self.require_verified_image_instance(&key)?;
@@ -361,6 +517,15 @@ impl HandyApplication {
                 .catalog
                 .candidate_artifact(&request, &versions(&data, &request.scope))
                 .map_err(image_error)?;
+            if compose
+                .as_ref()
+                .is_some_and(|plan| plan.platform() != artifact.project().platform)
+            {
+                return Err(AppError::new(
+                    "COMPOSE_PLATFORM_CONFLICT",
+                    "The candidate must match the approved Compose service platform",
+                ));
+            }
             (binding, artifact)
         };
         let engine = self.local_container_engine(&binding).await?;
@@ -571,6 +736,7 @@ impl HandyApplication {
         artifact: &ImageArtifactRef,
         pull: bool,
     ) -> Result<(Arc<LocalDockerImages>, PreparedImage), AppError> {
+        let compose = compose_plan(&self.data.lock().unwrap(), scope, binding)?;
         let engine = self.local_container_engine(binding).await?;
         let observed = observe_image(&engine, artifact).await?;
         let cache = SelectorCache::new(&observed);
@@ -584,15 +750,25 @@ impl HandyApplication {
             .cloned()
             .unwrap_or_default();
         let builds = matching_builds(&records, artifact);
-        let prepared = DockerLifecycle::new(&engine)
-            .prepare(artifact.selection(pull), &cache, &builds)
-            .await
-            .map_err(|_| {
-                AppError::new(
-                    "IMAGE_UNAVAILABLE",
-                    "The selected immutable image could not be verified locally",
-                )
-            })?;
+        let lifecycle = DockerLifecycle::new(&engine);
+        let prepared = match &compose {
+            Some(plan) => {
+                lifecycle
+                    .prepare_compose_selection(plan, artifact.selection(pull), &cache, &builds)
+                    .await
+            }
+            None => {
+                lifecycle
+                    .prepare(artifact.selection(pull), &cache, &builds)
+                    .await
+            }
+        }
+        .map_err(|_| {
+            AppError::new(
+                "IMAGE_UNAVAILABLE",
+                "The selected immutable image could not be verified locally",
+            )
+        })?;
         Ok((engine, prepared))
     }
 
@@ -720,6 +896,13 @@ impl HandyApplication {
         } else {
             next.local.containers.remove(service_id);
             next.local.registry_sources.remove(service_id);
+        }
+        if let Some(binding) = next.local.containers.get(service_id) {
+            let scope = ImageCatalogScope {
+                lab_id: DEFAULT_LAB_ID.into(),
+                service_id: service_id.into(),
+            };
+            compose_plan(&data, &scope, binding)?;
         }
         self.require_edit_safe(&data, &next)?;
         next.revision = next.revision.saturating_add(1);

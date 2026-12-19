@@ -41,7 +41,7 @@ use crate::runtime::{
     LaunchSettings, LogEntry, ProcessStatus, RuntimeEntry, RuntimeManager, StartDisposition,
 };
 use crate::security::Environment;
-pub use image_catalog_bridge::ContainerBinding;
+pub use image_catalog_bridge::{ComposeSourceBinding, ContainerBinding};
 use image_catalog_bridge::{DurableBuildIntent, DurableImageIntent, ImageOperations};
 pub use readiness_application::LaunchPlanView;
 use serde::{Deserialize, Serialize};

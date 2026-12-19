@@ -16,6 +16,7 @@ export interface ContainerBinding {
   artifact: ConfiguredArtifact;
   candidates: unknown[];
   listLocalImages: boolean;
+  compose?: { worktreeBindingId: string; composePath: string; serviceId: string } | null;
 }
 
 export interface RegistrySource {

@@ -59,6 +59,7 @@ impl DockerFixture {
         app.save_container_binding(
             service,
             Some(ContainerBinding {
+                compose: None,
                 docker_executable: self.executable.clone(),
                 docker_config: self.root.clone(),
                 docker_context: "fixture".into(),
