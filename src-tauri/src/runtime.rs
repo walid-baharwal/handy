@@ -1,9 +1,10 @@
+use crate::definitions::{Program, RuntimeDefinition};
 use crate::events::Changes;
 use crate::instance::{InstanceKey, DEFAULT_LAB_ID};
 use crate::model::{Config, HandyCommand, Project};
 use crate::security::Environment;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -93,11 +94,18 @@ struct LaunchRecord {
     settings: Arc<LaunchSettings>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum Invocation {
+    Shell(String),
+    Program(Program),
+}
+
+#[derive(Clone)]
 struct LaunchSettings {
     cwd: PathBuf,
-    command: String,
-    stop_script: Option<String>,
-    status_script: Option<String>,
+    command: Invocation,
+    stop_script: Option<Invocation>,
+    status_script: Option<Invocation>,
     environment: Arc<Environment>,
 }
 
@@ -105,24 +113,58 @@ impl LaunchSettings {
     fn resolve(command: &HandyCommand, project: &Project, environment: &Arc<Environment>) -> Self {
         Self {
             cwd: command_directory(command, project),
-            command: command.command.clone(),
-            stop_script: configured(command.stop_command.as_deref()).map(str::to_owned),
-            status_script: configured(command.status_command.as_deref()).map(str::to_owned),
+            command: Invocation::Shell(command.command.clone()),
+            stop_script: configured(command.stop_command.as_deref())
+                .map(|script| Invocation::Shell(script.into())),
+            status_script: configured(command.status_command.as_deref())
+                .map(|script| Invocation::Shell(script.into())),
             environment: Arc::clone(environment),
         }
     }
 
-    fn matches(
-        &self,
+    fn from_definition(
         command: &HandyCommand,
         project: &Project,
-        environment: &Environment,
-    ) -> bool {
-        self.cwd == command_directory(command, project)
-            && self.command == command.command
-            && self.stop_script.as_deref() == configured(command.stop_command.as_deref())
-            && self.status_script.as_deref() == configured(command.status_command.as_deref())
-            && self.environment.values == environment.values
+        environment: &Arc<Environment>,
+        definition: Option<RuntimeDefinition>,
+    ) -> Result<Self, String> {
+        match definition {
+            None | Some(RuntimeDefinition::Legacy) => {
+                Ok(Self::resolve(command, project, environment))
+            }
+            Some(RuntimeDefinition::Blocked(code)) => Err(format!(
+                "{code}: this service requires desktop review or local bindings"
+            )),
+            Some(RuntimeDefinition::ReviewedLegacy {
+                root,
+                approved_root,
+                cwd,
+            }) => {
+                let mut legacy = Self::resolve(command, project, environment);
+                legacy.cwd = RuntimeDefinition::working_directory(&root, &approved_root, &cwd)?;
+                Ok(legacy)
+            }
+            Some(RuntimeDefinition::Process {
+                root,
+                approved_root,
+                cwd,
+                execution,
+            }) => Ok(Self {
+                cwd: RuntimeDefinition::working_directory(&root, &approved_root, &cwd)?,
+                command: Invocation::Program(execution.start),
+                stop_script: execution.cleanup.map(Invocation::Program),
+                status_script: execution.status.map(Invocation::Program),
+                environment: Arc::clone(environment),
+            }),
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.cwd == other.cwd
+            && self.command == other.command
+            && self.stop_script == other.stop_script
+            && self.status_script == other.status_script
+            && self.environment.values == other.environment.values
     }
 }
 
@@ -144,6 +186,7 @@ struct RuntimeState {
     probes: HashMap<InstanceKey, u64>,
     next_probe: u64,
     config_revision: u64,
+    definitions: BTreeMap<String, RuntimeDefinition>,
 }
 
 impl RuntimeState {
@@ -202,6 +245,7 @@ impl RuntimeManager {
                 next_probe: 1,
                 status_warnings: HashSet::new(),
                 config_revision: 1,
+                definitions: BTreeMap::new(),
             }),
             logs: Mutex::new(LogBuffer {
                 entries: VecDeque::new(),
@@ -285,7 +329,17 @@ impl RuntimeManager {
 
     // Configuration edits invalidate any observation in flight before publishing their revision.
     pub fn configuration_changed(&self, revision: u64, invalidated: &[String]) {
+        self.configuration_with_definitions(revision, invalidated, BTreeMap::new());
+    }
+
+    pub(crate) fn configuration_with_definitions(
+        &self,
+        revision: u64,
+        invalidated: &[String],
+        definitions: BTreeMap<String, RuntimeDefinition>,
+    ) {
         let mut state = self.state.lock().unwrap();
+        state.definitions = definitions;
         state.config_revision = revision;
         let active: HashSet<_> = state
             .launches
@@ -306,7 +360,7 @@ impl RuntimeManager {
     }
 
     pub async fn refresh_statuses(self: &Arc<Self>, config: &Config, revision: u64) {
-        let (known_probes, frozen_probes) = {
+        let known_probes = {
             let state = self.state.lock().unwrap();
             let known = state
                 .entries
@@ -314,13 +368,7 @@ impl RuntimeManager {
                 .filter(|key| key.lab_id() != DEFAULT_LAB_ID)
                 .cloned()
                 .collect::<Vec<_>>();
-            let frozen = state
-                .launches
-                .iter()
-                .filter(|(_, launch)| launch.settings.status_script.is_some())
-                .map(|(key, _)| key.clone())
-                .collect::<HashSet<_>>();
-            (known, frozen)
+            known
         };
         let defaults = config
             .commands
@@ -331,11 +379,6 @@ impl RuntimeManager {
             let Some(command) = config.commands.get(key.command_id()) else {
                 continue;
             };
-            if configured(command.status_command.as_deref()).is_none()
-                && !frozen_probes.contains(&key)
-            {
-                continue;
-            }
             let Some(project) = config.projects.get(&command.project_id) else {
                 continue;
             };
@@ -353,10 +396,10 @@ impl RuntimeManager {
 
     async fn check_status(
         environment: &Environment,
-        script: &str,
+        script: &Invocation,
         cwd: PathBuf,
     ) -> Result<bool, &'static str> {
-        let mut process = shell_command(environment, script, cwd);
+        let mut process = invocation_command(environment, script, cwd);
         process.stdout(Stdio::null()).stderr(Stdio::null());
         let mut child = process
             .spawn()
@@ -382,7 +425,7 @@ impl RuntimeManager {
         project: &Project,
         revision: u64,
     ) -> Result<(), String> {
-        let (launch, probe) = {
+        let (launch, probe, definition) = {
             let mut state = self.state.lock().unwrap();
             let launch = state.launches.get(key).cloned();
             if (launch.is_none() && state.config_revision != revision)
@@ -393,25 +436,32 @@ impl RuntimeManager {
             }
             let probe = state.next_probe;
             state.next_probe += 1;
-            (launch, probe)
+            (
+                launch,
+                probe,
+                state.definitions.get(key.command_id()).cloned(),
+            )
         };
         let generation = launch.as_ref().map(|launch| launch.generation);
-        let (script, cwd, environment) = match &launch {
-            Some(launch) => (
-                launch.settings.status_script.as_deref(),
-                launch.settings.cwd.clone(),
-                &launch.settings.environment,
-            ),
-            None => (
-                configured(command.status_command.as_deref()),
-                command_directory(command, project),
+        let current;
+        let settings = if let Some(launch) = &launch {
+            launch.settings.as_ref()
+        } else {
+            current = match LaunchSettings::from_definition(
+                command,
+                project,
                 &self.environment,
-            ),
+                definition,
+            ) {
+                Ok(settings) => settings,
+                Err(_) => return Ok(()),
+            };
+            &current
         };
-        let Some(script) = script else {
+        let Some(script) = &settings.status_script else {
             return Ok(());
         };
-        let result = Self::check_status(environment, script, cwd).await;
+        let result = Self::check_status(&settings.environment, script, settings.cwd.clone()).await;
         let mut state = self.state.lock().unwrap();
         if (generation.is_none() && state.config_revision != revision)
             || state.probes.get(key).is_some_and(|latest| *latest > probe)
@@ -473,7 +523,15 @@ impl RuntimeManager {
         command: HandyCommand,
         project: Project,
     ) -> Result<StartDisposition, String> {
-        let revision = self.state.lock().unwrap().config_revision;
+        let (revision, definition) = {
+            let state = self.state.lock().unwrap();
+            (
+                state.config_revision,
+                state.definitions.get(key.command_id()).cloned(),
+            )
+        };
+        let settings =
+            LaunchSettings::from_definition(&command, &project, &self.environment, definition)?;
         self.refresh_status(key, &command, &project, revision)
             .await?;
         let mut state = self.state.lock().unwrap();
@@ -484,10 +542,7 @@ impl RuntimeManager {
             );
         }
         if let Some(launch) = state.launches.get(key) {
-            if !launch
-                .settings
-                .matches(&command, &project, &self.environment)
-            {
+            if !launch.settings.matches(&settings) {
                 return Err(
                     "INSTANCE_CONFLICT: the running instance uses different launch settings".into(),
                 );
@@ -528,14 +583,10 @@ impl RuntimeManager {
             return Ok(StartDisposition::Observed);
         }
 
-        let settings = Arc::new(LaunchSettings::resolve(
-            &command,
-            &project,
-            &self.environment,
-        ));
+        let settings = Arc::new(settings);
         state.invalidate_probes(key);
         state.status_warnings.remove(key);
-        let mut process = shell_command(
+        let mut process = invocation_command(
             &settings.environment,
             &settings.command,
             settings.cwd.clone(),
@@ -741,14 +792,30 @@ impl RuntimeManager {
         project: &Project,
         explicit_desktop: bool,
     ) -> Result<bool, String> {
-        self.release_key(key, explicit_desktop.then_some((command, project)))
-            .await
+        let desktop = if explicit_desktop {
+            let definition = self
+                .state
+                .lock()
+                .unwrap()
+                .definitions
+                .get(key.command_id())
+                .cloned();
+            Some(LaunchSettings::from_definition(
+                command,
+                project,
+                &self.environment,
+                definition,
+            )?)
+        } else {
+            None
+        };
+        self.release_key(key, desktop).await
     }
 
     async fn release_key(
         &self,
         key: &InstanceKey,
-        desktop: Option<(&HandyCommand, &Project)>,
+        desktop: Option<LaunchSettings>,
     ) -> Result<bool, String> {
         let (control, cleanup, generation) = {
             let mut state = self.state.lock().unwrap();
@@ -761,10 +828,9 @@ impl RuntimeManager {
                     .get(key)
                     .is_some_and(|entry| entry.status == ProcessStatus::Running && !entry.managed)
             {
-                if let Some((command, project)) = desktop {
-                    if configured(command.stop_command.as_deref()).is_some() {
-                        let settings =
-                            Arc::new(LaunchSettings::resolve(command, project, &self.environment));
+                if let Some(settings) = &desktop {
+                    if settings.stop_script.is_some() {
+                        let settings = Arc::new(settings.clone());
                         state.cleanup.insert(
                             key.clone(),
                             Cleanup {
@@ -799,7 +865,7 @@ impl RuntimeManager {
             if let Some(script) = cleanup
                 .settings
                 .stop_script
-                .as_deref()
+                .as_ref()
                 .filter(|_| !cleanup.script_completed)
             {
                 self.push_log(
@@ -808,7 +874,7 @@ impl RuntimeManager {
                     LogStream::System,
                     "Running configured stop command".into(),
                 );
-                let mut process = shell_command(
+                let mut process = invocation_command(
                     &cleanup.settings.environment,
                     script,
                     cleanup.settings.cwd.clone(),
@@ -1270,36 +1336,53 @@ async fn stop_child(child: &mut tokio::process::Child, pid: u32) -> std::io::Res
     }
 }
 
-fn shell_command(environment: &Environment, script: &str, cwd: PathBuf) -> tokio::process::Command {
+fn invocation_command(
+    environment: &Environment,
+    invocation: &Invocation,
+    cwd: PathBuf,
+) -> tokio::process::Command {
+    let mut command = match invocation {
+        Invocation::Program(program) => {
+            let mut command = std::process::Command::new(&program.executable);
+            command.args(&program.args);
+            command
+        }
+        Invocation::Shell(script) => {
+            #[cfg(unix)]
+            {
+                let default_shell = if cfg!(target_os = "macos") {
+                    "/bin/zsh"
+                } else {
+                    "/bin/sh"
+                };
+                let shell = environment
+                    .values
+                    .get(std::ffi::OsStr::new("SHELL"))
+                    .cloned()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| default_shell.into());
+                let mut command = std::process::Command::new(shell);
+                command.args(["-lc", script]);
+                command
+            }
+            #[cfg(windows)]
+            {
+                let mut command = std::process::Command::new("powershell.exe");
+                command.args(["-NoLogo", "-NoProfile", "-Command", script]);
+                command
+            }
+        }
+    };
     #[cfg(unix)]
-    let mut command = {
+    {
         use std::os::unix::process::CommandExt;
-        let default_shell = if cfg!(target_os = "macos") {
-            "/bin/zsh"
-        } else {
-            "/bin/sh"
-        };
-        let shell = environment
-            .values
-            .get(std::ffi::OsStr::new("SHELL"))
-            .cloned()
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| default_shell.into());
-        let mut command = std::process::Command::new(shell);
-        command.args(["-lc", script]).process_group(0);
-        command
-    };
-
+        command.process_group(0);
+    }
     #[cfg(windows)]
-    let mut command = {
+    {
         use std::os::windows::process::CommandExt;
-        let mut command = std::process::Command::new("powershell.exe");
-        command
-            .args(["-NoLogo", "-NoProfile", "-Command", script])
-            .creation_flags(0x0000_0200);
-        command
-    };
-
+        command.creation_flags(0x0000_0200);
+    }
     command
         .env_clear()
         .envs(environment.values.iter())

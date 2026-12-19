@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { NavButton } from "./components/ui";
+import { TrustReview } from "./features/definitions/trust";
 import { GroupEditor, GroupsView } from "./features/groups";
 import { ProjectEditor, ProjectsView } from "./features/projects";
 import { RunningView } from "./features/running";
@@ -15,6 +16,7 @@ import type {
   ProcessStatus,
   Project,
   RuntimeEntry,
+  StructuredExecution,
   LogCursor,
   TargetRef,
 } from "./types";
@@ -30,11 +32,16 @@ function operationInProgress(operation: Operation) {
 
 export default function App() {
   const [view, setView] = useState<View>("projects");
-  const [config, setConfig] = useState<Config>(emptyConfig);
+  const [storedConfig, setConfig] = useState<Config>(emptyConfig);
+  const [desktopExecutions, setDesktopExecutions] = useState<Record<string, StructuredExecution>>(
+    {},
+  );
   const [runtime, setRuntime] = useState<RuntimeEntry[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [projectEditor, setProjectEditor] = useState<Project | "new" | null>(null);
   const [groupEditor, setGroupEditor] = useState<Group | "new" | null>(null);
+  const [trustReview, setTrustReview] = useState<string | null>(null);
+  const [pendingTrust, setPendingTrust] = useState<ReadonlySet<string>>(new Set());
   const [selectedLog, setSelectedLog] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -82,6 +89,8 @@ export default function App() {
         setSessionId(snapshot.sessionId);
         setConfigRevision(snapshot.configRevision);
         setConfig(snapshot.config);
+        setDesktopExecutions(snapshot.desktopExecutions ?? {});
+        setPendingTrust(new Set(snapshot.pendingTrustServiceIds));
         setRuntime(snapshot.runtime);
         setActivations(snapshot.activations);
         setOperations(
@@ -148,6 +157,15 @@ export default function App() {
     };
   }, []);
 
+  const config = useMemo(() => {
+    const commands = { ...storedConfig.commands };
+    for (const [serviceId, execution] of Object.entries(desktopExecutions)) {
+      if (Object.hasOwn(commands, serviceId)) {
+        commands[serviceId] = { ...commands[serviceId], execution };
+      }
+    }
+    return { ...storedConfig, commands };
+  }, [storedConfig, desktopExecutions]);
   const runtimeByInstance = useMemo(
     () => new Map(runtime.map((entry) => [entry.instanceId, entry])),
     [runtime],
@@ -285,6 +303,29 @@ export default function App() {
               )}
             </div>
             {mcp.enabled && (
+              <div className="activation-row">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={mcp.definitionEditsEnabled === true}
+                  disabled={mcpBusy}
+                  onClick={async () => {
+                    setMcpBusy(true);
+                    try {
+                      setMcp(await api.setDefinitionEdits(!mcp.definitionEditsEnabled));
+                    } catch (cause) {
+                      showError(cause);
+                    } finally {
+                      setMcpBusy(false);
+                    }
+                  }}
+                >
+                  Allow definition edits
+                </button>
+                <small>{mcp.definitionEditsEnabled ? "Allowed until restart" : "Off"}</small>
+              </div>
+            )}
+            {mcp.enabled && (
               <code className="connection-path">Connection file: {mcp.connectionFile}</code>
             )}
             {activations
@@ -401,6 +442,8 @@ export default function App() {
             onDelete={removeProject}
             onRun={run}
             onStop={stop}
+            pendingTrust={pendingTrust}
+            onReviewTrust={setTrustReview}
             onLogs={(id) => {
               setSelectedLog(id);
               setView("running");
@@ -458,10 +501,10 @@ export default function App() {
           value={projectEditor === "new" ? undefined : projectEditor}
           config={config}
           onClose={() => setProjectEditor(null)}
-          onSave={async (project, commands) => {
-            setConfig(await api.saveProject(project, commands, editorRevision));
-            setProjectEditor(null);
-          }}
+          initialRevision={editorRevision}
+          configRevision={configRevision}
+          sessionId={sessionId}
+          onApplied={() => setProjectEditor(null)}
           onError={showError}
         />
       )}
@@ -470,11 +513,19 @@ export default function App() {
           value={groupEditor === "new" ? undefined : groupEditor}
           config={config}
           onClose={() => setGroupEditor(null)}
-          onSave={async (group) => {
-            setConfig(await api.saveGroup(group, editorRevision));
-            setGroupEditor(null);
-          }}
-          onError={showError}
+          initialRevision={editorRevision}
+          configRevision={configRevision}
+          sessionId={sessionId}
+          onApplied={() => setGroupEditor(null)}
+        />
+      )}
+      {trustReview && (
+        <TrustReview
+          serviceId={trustReview}
+          serviceName={config.commands[trustReview]?.name ?? trustReview}
+          sessionId={sessionId}
+          configRevision={configRevision}
+          onClose={() => setTrustReview(null)}
         />
       )}
     </div>

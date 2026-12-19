@@ -12,6 +12,17 @@ export interface Project {
   commandIds: string[];
 }
 
+export interface ProcessInvocation {
+  executable: string;
+  args: string[];
+}
+
+export interface StructuredExecution {
+  start: ProcessInvocation;
+  status?: ProcessInvocation | null;
+  cleanup?: ProcessInvocation | null;
+}
+
 export interface HandyCommand {
   id: string;
   projectId: string;
@@ -20,6 +31,7 @@ export interface HandyCommand {
   cwd: string;
   stopCommand?: string;
   statusCommand?: string;
+  execution?: StructuredExecution;
 }
 
 export interface Group {
@@ -78,6 +90,8 @@ export interface CompactSnapshot {
   operations: Operation[];
   mcp: ConnectionStatus;
   startupWarning?: string;
+  pendingTrustServiceIds?: string[];
+  desktopExecutions?: Record<string, StructuredExecution>;
 }
 
 export interface Actor {
@@ -122,6 +136,37 @@ export interface Operation {
 export interface ConnectionStatus {
   enabled: boolean;
   connectionFile: string;
+  definitionEditsEnabled?: boolean;
+}
+
+export interface DefinitionPreview {
+  previewId: string;
+  sessionId: string;
+  configRevision: number;
+  diff: { field: string; before?: unknown; after?: unknown }[];
+  missingBindings: string[];
+  affectedActiveInstances: string[];
+  trustChanges: { serviceId: string; executionRevision: number; approved: boolean }[];
+  expiresAt: number;
+}
+
+export interface DefinitionApplyRequest {
+  previewId: string;
+  expectedSessionId: string;
+  expectedConfigRevision: number;
+  requestId: string;
+}
+
+export interface DefinitionTrustReview {
+  serviceId: string;
+  sessionId: string;
+  configRevision: number;
+  executionRevision: number;
+  approved: boolean;
+  execution:
+    | ({ kind: "process" } & StructuredExecution)
+    | { kind: "legacy"; start: string; status?: string | null; cleanup?: string | null };
+  workingDirectory: string;
 }
 
 export interface LogCursor {

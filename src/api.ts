@@ -4,6 +4,9 @@ import type {
   CommandSuggestion,
   CompactSnapshot,
   Config,
+  DefinitionApplyRequest,
+  DefinitionPreview,
+  DefinitionTrustReview,
   Group,
   HandyCommand,
   LogCursor,
@@ -17,12 +20,25 @@ import type {
 export const api = {
   compactSnapshot: () => invoke<CompactSnapshot>("get_snapshot"),
   detect: (baseDir: string) => invoke<CommandSuggestion[]>("detect_commands", { baseDir }),
-  saveProject: (project: Project, commands: HandyCommand[], expectedRevision: number) =>
-    invoke<Config>("save_project", { project, commands, expectedRevision }),
   deleteProject: (id: string, expectedRevision: number) =>
     invoke<Config>("delete_project", { id, expectedRevision }),
-  saveGroup: (group: Group, expectedRevision: number) =>
-    invoke<Config>("save_group", { group, expectedRevision }),
+  previewProject: (project: Project, commands: HandyCommand[], expectedConfigRevision: number) =>
+    invoke<DefinitionPreview>("preview_desktop_project", {
+      project,
+      commands,
+      expectedConfigRevision,
+    }),
+  previewRecipe: (recipe: Group, expectedConfigRevision: number) =>
+    invoke<DefinitionPreview>("preview_desktop_recipe", { recipe, expectedConfigRevision }),
+  applyDefinition: (request: DefinitionApplyRequest) => invoke("apply_definition", { request }),
+  reviewDefinitionTrust: (serviceId: string) =>
+    invoke<DefinitionTrustReview>("review_definition_trust", { serviceId }),
+  approveDefinitionTrust: (review: DefinitionTrustReview) =>
+    invoke("approve_definition_trust", {
+      serviceId: review.serviceId,
+      expectedConfigRevision: review.configRevision,
+      executionRevision: review.executionRevision,
+    }),
   deleteGroup: (id: string, expectedRevision: number) =>
     invoke<Config>("delete_group", { id, expectedRevision }),
   start: (target: TargetRef, expectedSessionId: string) =>
@@ -35,6 +51,8 @@ export const api = {
   logs: (cursor?: LogCursor) =>
     invoke<LogPage>("read_logs", { request: { cursor, maxEntries: 200, maxBytes: 262144 } }),
   setMcpAccess: (enabled: boolean) => invoke<ConnectionStatus>("set_mcp_access", { enabled }),
+  setDefinitionEdits: (enabled: boolean) =>
+    invoke<ConnectionStatus>("set_definition_edits", { enabled }),
   clearLogs: () => invoke<number>("clear_logs"),
   onChange: (handler: () => void): Promise<UnlistenFn> => listen("application-changed", handler),
 };

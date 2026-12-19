@@ -1,6 +1,10 @@
+#[cfg(test)]
 use crate::model::Config;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
+#[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Sidecar receipts contain IDs and outcomes only, never execution environments or shell text.
@@ -71,15 +75,18 @@ pub(crate) fn sync_parent(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub struct LoadOutcome {
     pub config: Config,
     pub warning: Option<String>,
 }
 
+#[cfg(test)]
 pub struct ConfigStore {
     path: PathBuf,
 }
 
+#[cfg(test)]
 impl ConfigStore {
     pub fn new(app_data_dir: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&app_data_dir).map_err(|error| error.to_string())?;
