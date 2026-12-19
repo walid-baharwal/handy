@@ -1265,7 +1265,7 @@ impl HandyApplication {
         dependencies: &[crate::dependency_graph::DependencyEdge],
     ) -> Result<BTreeMap<OsString, OsString>, String> {
         use crate::lab_isolation::dependency_ports::{
-            bind_dependency_ports, ExpectedProvider, ProviderPorts,
+            bind_dependency_ports, EndpointBindingError, ExpectedProvider, ProviderPorts,
         };
         if declaration.dependency_ports.is_empty() {
             return Ok(BTreeMap::new());
@@ -1324,16 +1324,19 @@ impl HandyApplication {
                     })
             },
         )
-        .map_err(|error| format!("LAB_DEPENDENCY_PORT_UNAVAILABLE: {error:?}"))?;
+        .map_err(|error| match error {
+            EndpointBindingError::TransportUnverified => {
+                "LAB_DEPENDENCY_PORT_UNVERIFIED: only TCP dependency endpoints can be verified"
+                    .into()
+            }
+            _ => format!("LAB_DEPENDENCY_PORT_UNAVAILABLE: {error:?}"),
+        })?;
         for mapping in &declaration.dependency_ports {
             let (_, generation, allocations) = &providers[&mapping.service_id];
             let selected = allocations
                 .iter()
                 .find(|allocation| allocation.name == mapping.port_name)
                 .ok_or("LAB_DEPENDENCY_PORT_UNAVAILABLE: missing declared allocation")?;
-            if selected.transport != crate::lab_isolation::port_leases::Transport::Tcp {
-                continue;
-            }
             let address = match selected.address {
                 std::net::IpAddr::V4(address) if address.is_unspecified() => {
                     std::net::Ipv4Addr::LOCALHOST.into()
@@ -1422,9 +1425,6 @@ impl HandyApplication {
         key: &InstanceKey,
         binding: &WorktreeBinding,
     ) -> Result<(), AppError> {
-        if !data.is_isolated_lab(key.lab_id()) {
-            return Ok(());
-        }
         let root = binding
             .root
             .canonicalize()
@@ -1574,6 +1574,84 @@ mod configuration_tests {
                 .unwrap(),
             Some(binding),
         );
+        crate::core_tests::close_profile(app, &directory).await;
+    }
+
+    #[tokio::test]
+    async fn restored_worktree_claims_conflict_in_both_lab_orders() {
+        use crate::lab_isolation::lab_snapshots::RestoreChange;
+
+        let directory = std::env::temp_dir().join(format!("h-{}", Uuid::new_v4().simple()));
+        let app = HandyApplication::open(directory.clone()).unwrap();
+        let lab = app
+            .create_lab(LabCreateRequest {
+                name: "Isolation fixture".into(),
+                expected_session_id: app.changes.session_id.clone(),
+                request_id: Uuid::new_v4().to_string(),
+            })
+            .unwrap();
+        let nested = directory.join("nested-worktree");
+        std::fs::create_dir(&nested).unwrap();
+        let parent = WorktreeBinding {
+            id: "parent".into(),
+            name: "Parent".into(),
+            slot: "slot".into(),
+            root: directory.clone(),
+            git: directory.join("unused"),
+            expected_head: None,
+            environment: Vec::new(),
+        };
+        let child = WorktreeBinding {
+            id: "child".into(),
+            root: nested,
+            ..parent.clone()
+        };
+        {
+            let mut data = app.data.lock().unwrap();
+            data.definitions
+                .local
+                .bindings
+                .worktrees
+                .insert(parent.id.clone(), parent.clone());
+            data.definitions
+                .local
+                .bindings
+                .worktrees
+                .insert(child.id.clone(), child.clone());
+            for (claimed_lab, existing, incoming_lab, incoming) in [
+                (lab.lab_id.as_str(), &child, DEFAULT_LAB_ID, &parent),
+                (DEFAULT_LAB_ID, &parent, lab.lab_id.as_str(), &child),
+            ] {
+                data.lab_records
+                    .apply_desired_restore(&RestoreIntent {
+                        lab_id: claimed_lab.into(),
+                        expected_config_revision: data.config_revision,
+                        expected_manifest_revision: data
+                            .lab_records
+                            .manifest(claimed_lab)
+                            .unwrap()
+                            .revision,
+                        changes: vec![RestoreChange {
+                            service_id: "service".into(),
+                            current: None,
+                            selected: VersionReference::Worktree {
+                                binding_id: existing.id.clone(),
+                                revision: "a".repeat(40),
+                                dirty: false,
+                            },
+                        }],
+                    })
+                    .unwrap();
+                let error = app
+                    .ensure_worktree_root_available(
+                        &data,
+                        &InstanceKey::new(incoming_lab, "service"),
+                        incoming,
+                    )
+                    .unwrap_err();
+                assert_eq!(error.code, "LAB_RESOURCE_CONFLICT");
+            }
+        }
         crate::core_tests::close_profile(app, &directory).await;
     }
 }

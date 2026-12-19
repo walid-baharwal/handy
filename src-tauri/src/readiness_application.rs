@@ -9,7 +9,14 @@ use crate::readiness_scheduler::{
 };
 use tokio::time::Instant as TokioInstant;
 
-pub(super) type ProbeWatch = tokio::sync::watch::Receiver<Option<bool>>;
+pub(super) type ProbeWatch = tokio::sync::watch::Receiver<Option<(u64, bool)>>;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ProbeState {
+    Active(u64),
+    Paused,
+    Ended,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -754,24 +761,27 @@ impl HandyApplication {
         receiver
     }
 
-    fn owns_probe_generation(&self, key: &InstanceKey, generation: &str) -> bool {
-        let data = self.data.lock().unwrap();
-        if data.closing
-            || !data.activations.values().any(|activation| {
-                activation.lab_id == key.lab_id()
-                    && activation.owns()
-                    && activation
-                        .acquired_generations
-                        .get(key.command_id())
-                        .is_some_and(|held| held == generation)
-            })
-        {
-            return false;
-        }
+    fn probe_state(&self, data: &Data, key: &InstanceKey, generation: &str) -> ProbeState {
+        let held = data.activations.values().any(|activation| {
+            activation.lab_id == key.lab_id()
+                && activation.owns()
+                && activation
+                    .acquired_generations
+                    .get(key.command_id())
+                    .is_some_and(|held| held == generation)
+        });
         let runtime = self.runtime.entry_instance(key);
-        runtime.managed
-            && runtime.generation_id.as_deref() == Some(generation)
-            && runtime.status == ProcessStatus::Running
+        if !held
+            || !runtime.managed
+            || runtime.generation_id.as_deref() != Some(generation)
+            || runtime.status != ProcessStatus::Running
+        {
+            ProbeState::Ended
+        } else if data.closing {
+            ProbeState::Paused
+        } else {
+            ProbeState::Active(data.readiness_probe_epoch)
+        }
     }
 
     pub(super) async fn execute_readiness(
@@ -1366,14 +1376,15 @@ impl ReadinessBackend for ApplicationReadiness {
                     .map_err(|_| failure("READINESS_CANCELLED"))?;
                 return Ok(probe_once(&self.app, &key, generation, probe).await);
             }
+            let epoch = self.app.data.lock().unwrap().readiness_probe_epoch;
             let mut samples =
                 self.app
                     .generation_probe(&key, generation, probe, node.policy.timing);
             let sample = samples
-                .wait_for(Option::is_some)
+                .wait_for(|sample| sample.is_some_and(|(observed, _)| observed == epoch))
                 .await
                 .map_err(|_| failure("GENERATION_SUPERSEDED"))?;
-            Ok((*sample).unwrap_or(false))
+            Ok(sample.is_some_and(|(_, ready)| ready))
         })
     }
 
@@ -1462,38 +1473,52 @@ async fn monitor_generation(
     timing: dependency_graph::ReadinessTiming,
     slots: Arc<tokio::sync::Semaphore>,
     mut changes: tokio::sync::broadcast::Receiver<crate::events::Change>,
-    sender: tokio::sync::watch::Sender<Option<bool>>,
+    sender: tokio::sync::watch::Sender<Option<(u64, bool)>>,
 ) {
     let (key, generation) = &monitor_key;
     let attempt = std::time::Duration::from_millis(timing.attempt_ms);
     let interval = std::time::Duration::from_millis(timing.interval_ms);
     let mut previously_healthy = false;
     loop {
-        let Some(app) = owner
-            .upgrade()
-            .filter(|app| app.owns_probe_generation(key, generation))
-        else {
-            break;
+        let Some(app) = owner.upgrade() else { break };
+        let state = app.probe_state(&app.data.lock().unwrap(), key, generation);
+        let epoch = match state {
+            ProbeState::Ended => break,
+            ProbeState::Paused => {
+                drop(app);
+                if matches!(
+                    changes.recv().await,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed)
+                ) {
+                    break;
+                }
+                continue;
+            }
+            ProbeState::Active(epoch) => epoch,
         };
-        let probe_result = tokio::select! {
+        let sample = tokio::select! {
             sample = bounded_probe(&slots, attempt, probe_once(&app, key, generation, &probe)) => {
                 let Some(sample) = sample else { break };
                 sample
             }
-            _ = probe_ownership_lost(&owner, key, generation, &mut changes) => break,
+            _ = probe_state_changed(&owner, key, generation, epoch, &mut changes) => continue,
         };
-        if !app.owns_probe_generation(key, generation) {
-            break;
+        {
+            // Publish only while the epoch and ownership are still current.
+            let data = app.data.lock().unwrap();
+            if app.probe_state(&data, key, generation) != ProbeState::Active(epoch) {
+                continue;
+            }
+            if sample || previously_healthy {
+                app.runtime.mark_probe_health(key, generation, sample);
+            }
+            previously_healthy |= sample;
+            sender.send_replace(Some((epoch, sample)));
         }
-        if probe_result || previously_healthy {
-            app.runtime.mark_probe_health(key, generation, probe_result);
-        }
-        previously_healthy |= probe_result;
-        sender.send_replace(Some(probe_result));
         drop(app);
         tokio::select! {
             _ = tokio::time::sleep(interval) => {},
-            _ = probe_ownership_lost(&owner, key, generation, &mut changes) => break,
+            _ = probe_state_changed(&owner, key, generation, epoch, &mut changes) => {},
         }
     }
     if let Some(app) = owner.upgrade() {
@@ -1514,17 +1539,17 @@ async fn bounded_probe(
     Some(tokio::time::timeout(attempt, probe).await.unwrap_or(false))
 }
 
-async fn probe_ownership_lost(
+async fn probe_state_changed(
     owner: &std::sync::Weak<HandyApplication>,
     key: &InstanceKey,
     generation: &str,
+    epoch: u64,
     changes: &mut tokio::sync::broadcast::Receiver<crate::events::Change>,
 ) {
     loop {
-        if !owner
-            .upgrade()
-            .is_some_and(|app| app.owns_probe_generation(key, generation))
-        {
+        if !owner.upgrade().is_some_and(|app| {
+            app.probe_state(&app.data.lock().unwrap(), key, generation) == ProbeState::Active(epoch)
+        }) {
             return;
         }
         if matches!(

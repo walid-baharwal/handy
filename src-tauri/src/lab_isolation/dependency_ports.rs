@@ -19,6 +19,7 @@ pub enum EndpointBindingError {
     DependencyNotDeclared,
     GenerationSuperseded,
     EndpointUnavailable,
+    TransportUnverified,
     DuplicateVariable,
 }
 
@@ -62,6 +63,9 @@ pub fn bind_dependency_ports<'a>(
             .ok_or(EndpointBindingError::EndpointUnavailable)?;
         if port.host_port == 0 || ports.next().is_some() {
             return Err(EndpointBindingError::EndpointUnavailable);
+        }
+        if port.transport != Transport::Tcp {
+            return Err(EndpointBindingError::TransportUnverified);
         }
         for (key, value) in [
             (
@@ -174,6 +178,16 @@ mod tests {
             })),
             Err(EndpointBindingError::GenerationSuperseded)
         );
+        ports[0].transport = Transport::Udp;
+        assert_eq!(
+            bind_dependency_ports("lab-a", &mappings, &expected, |_| Some(ProviderPorts {
+                instance_id: "a-db",
+                generation_id: "generation-2",
+                allocations: &ports,
+            })),
+            Err(EndpointBindingError::TransportUnverified)
+        );
+        ports[0].transport = Transport::Tcp;
         ports[0].lab_id = "lab-b".into();
         assert_eq!(
             bind_dependency_ports("lab-a", &mappings, &expected, |_| Some(ProviderPorts {

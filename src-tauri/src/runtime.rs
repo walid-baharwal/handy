@@ -657,21 +657,29 @@ impl RuntimeManager {
     }
 
     pub(crate) fn mark_probe_health(&self, key: &InstanceKey, generation: &str, healthy: bool) {
-        self.update_probe_health(key, generation, healthy, false);
+        self.update_probe_health(
+            key,
+            generation,
+            if healthy { "healthy" } else { "unhealthy" },
+            false,
+        );
+    }
+
+    pub(crate) fn reset_probe_health(&self, key: &InstanceKey, generation: &str) {
+        self.update_probe_health(key, generation, "unknown", false);
     }
 
     pub(crate) fn mark_first_probe_failure(&self, key: &InstanceKey, generation: &str) {
-        self.update_probe_health(key, generation, false, true);
+        self.update_probe_health(key, generation, "unhealthy", true);
     }
 
     fn update_probe_health(
         &self,
         key: &InstanceKey,
         generation: &str,
-        healthy: bool,
+        health: &str,
         only_unknown: bool,
     ) {
-        let health = if healthy { "healthy" } else { "unhealthy" };
         let mut state = self.state.lock().unwrap();
         if let Some(entry) = state.entries.get_mut(key).filter(|entry| {
             entry.generation_id.as_deref() == Some(generation)
