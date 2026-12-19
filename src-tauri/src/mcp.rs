@@ -1,4 +1,10 @@
-use crate::application::{Actor, AppError, HandyApplication, LogRequest, OperationRequest};
+#[path = "automation.rs"]
+mod automation;
+
+use crate::application::{
+    Actor, AppError, HandyApplication, LogRequest, OperationRequest, Snapshot,
+};
+use crate::instance::DEFAULT_LAB_ID;
 use rmcp::{
     model::*,
     service::{RequestContext, RoleServer},
@@ -16,6 +22,14 @@ pub struct HandyMcp {
 }
 
 impl HandyMcp {
+    fn project_snapshot(&self, snapshot: Snapshot) -> Result<Value, AppError> {
+        let mut snapshot = serde_json::to_value(snapshot).map_err(|_| {
+            AppError::new("INTERNAL_ERROR", "Could not encode the runtime snapshot")
+        })?;
+        self.app.runtime.environment.project_agent(&mut snapshot);
+        Ok(snapshot)
+    }
+
     pub fn invoke(&self, name: &str, arguments: Value) -> Result<Value, AppError> {
         if !self.access.authorized(&self.generation) {
             return Err(AppError::new(
@@ -23,50 +37,103 @@ impl HandyMcp {
                 "MCP access was disabled or rotated in Handy",
             ));
         }
-        let result = match name {
-            "handy_snapshot" | "handy_effective_config" => self.app.agent_snapshot(),
-            "handy_list_projects" => {
-                json!({"sessionId": self.app.changes.session_id, "projects": self.app.agent_snapshot()["config"]["projects"]})
+        let compact = arguments.get("compact").map_or(Ok(false), |value| {
+            value
+                .as_bool()
+                .ok_or_else(|| AppError::new("INVALID_ARGUMENTS", "compact must be a boolean"))
+        })?;
+        let result = if matches!(name, "handy_list_activations" | "handy_list_operations")
+            || compact
+                && matches!(
+                    name,
+                    "handy_snapshot"
+                        | "handy_health"
+                        | "handy_list_projects"
+                        | "handy_list_recipes"
+                        | "handy_list_services"
+                        | "handy_logs"
+                ) {
+            let mut value = automation::read(&self.app, name, arguments)?;
+            if name != "handy_logs" {
+                self.app.runtime.environment.project_agent(&mut value);
             }
-            "handy_list_recipes" => {
-                json!({"sessionId": self.app.changes.session_id, "recipes": self.app.agent_snapshot()["config"]["groups"]})
+            value
+        } else {
+            if matches!(
+                name,
+                "handy_health"
+                    | "handy_list_projects"
+                    | "handy_list_recipes"
+                    | "handy_list_services"
+            ) && arguments
+                .as_object()
+                .is_some_and(|args| args.keys().any(|key| key != "compact"))
+            {
+                return Err(AppError::new(
+                    "INVALID_ARGUMENTS",
+                    "Filters and pagination require compact: true",
+                ));
             }
-            "handy_list_services" | "handy_health" => {
-                let snapshot = self.app.agent_snapshot();
-                json!({"sessionId": snapshot["sessionId"], "revision": snapshot["revision"], "services": snapshot["config"]["commands"], "runtime": snapshot["runtime"], "activations": snapshot["activations"]})
+            match name {
+                "handy_snapshot" | "handy_effective_config" => {
+                    self.project_snapshot(self.app.checked_snapshot()?)?
+                }
+                "handy_list_projects" => {
+                    json!({"sessionId": self.app.changes.session_id, "projects": self.project_snapshot(self.app.legacy_inventory_snapshot()?)?["config"]["projects"]})
+                }
+                "handy_list_recipes" => {
+                    json!({"sessionId": self.app.changes.session_id, "recipes": self.project_snapshot(self.app.legacy_inventory_snapshot()?)?["config"]["groups"]})
+                }
+                "handy_list_services" | "handy_health" => {
+                    let snapshot = self.project_snapshot(self.app.legacy_inventory_snapshot()?)?;
+                    json!({"sessionId": snapshot["sessionId"], "revision": snapshot["revision"], "services": snapshot["config"]["commands"], "runtime": snapshot["runtime"], "activations": snapshot["activations"]})
+                }
+                "handy_start" | "handy_stop" => {
+                    let mut arguments = arguments;
+                    let object = arguments
+                        .as_object_mut()
+                        .ok_or_else(|| AppError::new("INVALID_ARGUMENTS", "Expected an object"))?;
+                    object.insert(
+                        "action".into(),
+                        json!(if name == "handy_start" {
+                            "start"
+                        } else {
+                            "stop"
+                        }),
+                    );
+                    let lab =
+                        object
+                            .remove("labId")
+                            .map_or(Ok(DEFAULT_LAB_ID.into()), |value| {
+                                value.as_str().map(str::to_owned).ok_or_else(|| {
+                                    AppError::new("INVALID_ARGUMENTS", "labId must be a string")
+                                })
+                            })?;
+                    let request: OperationRequest = serde_json::from_value(arguments).map_err(|_| AppError::new("INVALID_ARGUMENTS", "Provide requestId, expectedSessionId and target for start or activationId for stop"))?;
+                    serde_json::to_value(self.app.submit_in_lab(
+                        request,
+                        self.actor.clone(),
+                        &lab,
+                    )?)
+                    .unwrap()
+                }
+                "handy_operation" => {
+                    let id = arguments.get("id").and_then(Value::as_str).ok_or_else(|| {
+                        AppError::new(
+                            "INVALID_ARGUMENTS",
+                            "id must be an operation ID or request key",
+                        )
+                    })?;
+                    serde_json::to_value(self.app.operation(id)?).unwrap()
+                }
+                "handy_logs" => {
+                    let request: LogRequest = serde_json::from_value(arguments).map_err(|_| {
+                        AppError::new("INVALID_ARGUMENTS", "Invalid log cursor or limits")
+                    })?;
+                    serde_json::to_value(self.app.logs(request)?).unwrap()
+                }
+                _ => return Err(AppError::new("TOOL_NOT_FOUND", "Unknown Handy tool")),
             }
-            "handy_start" | "handy_stop" => {
-                let mut arguments = arguments;
-                let object = arguments
-                    .as_object_mut()
-                    .ok_or_else(|| AppError::new("INVALID_ARGUMENTS", "Expected an object"))?;
-                object.insert(
-                    "action".into(),
-                    json!(if name == "handy_start" {
-                        "start"
-                    } else {
-                        "stop"
-                    }),
-                );
-                let request: OperationRequest = serde_json::from_value(arguments).map_err(|_| AppError::new("INVALID_ARGUMENTS", "Provide requestId, expectedSessionId and target for start or activationId for stop"))?;
-                serde_json::to_value(self.app.submit(request, self.actor.clone())?).unwrap()
-            }
-            "handy_operation" => {
-                let id = arguments.get("id").and_then(Value::as_str).ok_or_else(|| {
-                    AppError::new(
-                        "INVALID_ARGUMENTS",
-                        "id must be an operation ID or request key",
-                    )
-                })?;
-                serde_json::to_value(self.app.operation(id)?).unwrap()
-            }
-            "handy_logs" => {
-                let request: LogRequest = serde_json::from_value(arguments).map_err(|_| {
-                    AppError::new("INVALID_ARGUMENTS", "Invalid log cursor or limits")
-                })?;
-                serde_json::to_value(self.app.logs(request)?).unwrap()
-            }
-            _ => return Err(AppError::new("TOOL_NOT_FOUND", "Unknown Handy tool")),
         };
         if !crate::security::safe_agent_routes(&result) {
             return Err(AppError::new("UNSAFE_IDENTIFIER", "A saved identifier cannot be exposed to automation. Repair it in Handy before using MCP."));
@@ -86,21 +153,39 @@ pub fn tools() -> Vec<Tool> {
         json!({"type":"object","properties":{
         "requestId":{"type":"string","format":"uuid","description":"Stable UUID for this action; reuse on timeout or reconnect"},
         "expectedSessionId":{"type":"string","description":"sessionId from the current authoritative snapshot"},
+            "labId":{"type":"string","default":"default"},
         if is_start {"target"} else {"activationId"}: if is_start {target.clone()} else {json!({"type":"string"})}
     },"required":["requestId","expectedSessionId",if is_start {"target"} else {"activationId"}],"additionalProperties":false})
     };
+    let list = json!({"type":"object","properties":{
+        "compact":{"type":"boolean"},"labId":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200},"cursor":{"type":"string"}
+    },"additionalProperties":false});
+    let mut services = list.clone();
+    services["properties"].as_object_mut().unwrap().extend(json!({
+        "projectId":{"type":"string"}, "recipeId":{"type":"string"}, "serviceId":{"type":"string"},
+        "status":{"type":"string"}, "health":{"type":"string"}, "managed":{"type":"boolean"},
+        "fields":{"type":"array","items":{"type":"string"}}
+    }).as_object().unwrap().clone());
+    let history = json!({"type":"object","properties":{
+        "labId":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200},"cursor":{"type":"string"},
+        "state":{"type":"string"},"target":{"type":"string"},"initiator":{"type":"string"}
+    },"additionalProperties":false});
     [
-        ("handy_snapshot", "Fresh authoritative state, activations and operations. Read after reconnect or an event gap. Shell text and secrets are withheld.", empty.clone(), true),
+        ("handy_list_activations", "List active or unresolved acquisition claims.", list.clone(), true),
+        ("handy_list_operations", "Read a filtered page of durable operation receipts.", history, true),
+        ("handy_snapshot", "Fresh authoritative state, activations and operations. Read after reconnect or an event gap. Shell text and secrets are withheld. Use compact for recent activity.", json!({"type":"object","properties":{"compact":{"type":"boolean"},"labId":{"type":"string"}},"additionalProperties":false}), true),
         ("handy_effective_config", "Inspect the current configuration and runtime. Inherited environment values and legacy shell text are withheld.", empty.clone(), true),
-        ("handy_list_projects", "List saved projects from Handy's shared configuration.", empty.clone(), true),
-        ("handy_list_services", "List the same service definitions and states shown in Handy.", empty.clone(), true),
-        ("handy_list_recipes", "List saved groups as recipes. This does not execute them.", empty.clone(), true),
-        ("handy_health", "Inspect lifecycle, ownership and health. Legacy status checks establish liveness; health is unknown without a readiness probe.", empty.clone(), true),
+        ("handy_list_projects", "List saved projects from Handy's shared configuration. Use compact for paginated IDs and names.", list.clone(), true),
+        ("handy_list_services", "List the same service definitions and states shown in Handy. Opt into filters and pagination with compact.", services, true),
+        ("handy_list_recipes", "List saved groups as recipes. This does not execute them. Use compact for paginated IDs and names.", list, true),
+        ("handy_health", "Inspect lifecycle, ownership and health. Legacy status checks establish liveness; health is unknown without a readiness probe. Use compact to return counts.", json!({"type":"object","properties":{"compact":{"type":"boolean"},"labId":{"type":"string"}},"additionalProperties":false}), true),
         ("handy_start", "Acquire a new activation and queue startup. Configured commands can have destructive side effects. Returns an operation immediately. Identical requestId retries cannot create another activation.", mutation(true), false),
         ("handy_stop", "Release exactly one activation. Keep services needed by other activations. Returns an operation immediately. Configured cleanup commands can have destructive side effects.", mutation(false), false),
         ("handy_operation", "Query progress by operation ID or original requestId, including after a timeout. Accepted operations outlive connections.", json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}), true),
         ("handy_logs", "Read redacted bounded logs with a session cursor. gap/reset signals clearing, eviction or restart. Oversized entries are truncated to fit the byte budget.", json!({"type":"object","properties":{
-            "cursor":{"type":"object","properties":{"sessionId":{"type":"string"},"sequence":{"type":"integer","minimum":0}},"required":["sessionId","sequence"],"additionalProperties":false},
+            "cursor":{"anyOf":[{"type":"string"},{"type":"object","properties":{"sessionId":{"type":"string"},"sequence":{"type":"integer","minimum":0}},"required":["sessionId","sequence"],"additionalProperties":false}]},
+            "compact":{"type":"boolean"},"labId":{"type":"string"},"stream":{"type":"string","enum":["stdout","stderr","system"]},
+            "since":{"type":"string"},"contains":{"type":"string"},
             "commandId":{"type":"string"},"maxEntries":{"type":"integer","minimum":1,"maximum":1000},"maxBytes":{"type":"integer","minimum":1024,"maximum":1048576}
         },"additionalProperties":false}), true),
     ].into_iter().map(|(name, description, schema, read_only)| {
@@ -136,8 +221,21 @@ impl ServerHandler for HandyMcp {
             &request.name,
             Value::Object(request.arguments.unwrap_or_default()),
         );
+        // The SDK includes both structured content and a text copy. Count that
+        // wire result before transport so oversized history fails explicitly.
+        let result = result.and_then(|value| {
+            let result = CallToolResult::structured(value);
+            const FRAME_LIMIT: usize = 16 * 1024 * 1024 - 4096;
+            if serde_json::to_vec(&result).unwrap().len() > FRAME_LIMIT {
+                return Err(AppError::new(
+                    "RESPONSE_TOO_LARGE",
+                    "Use a compact view or paged history to retrieve this result",
+                ));
+            }
+            Ok(result)
+        });
         let result = match result {
-            Ok(value) => CallToolResult::structured(value),
+            Ok(result) => result,
             Err(mut error) => {
                 error.message = self.app.runtime.environment.redact(&error.message);
                 let mut result = CallToolResult::structured(json!({"error":error}));

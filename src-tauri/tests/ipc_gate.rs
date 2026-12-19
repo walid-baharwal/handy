@@ -90,3 +90,38 @@ async fn rotated_credentials_are_revoked_and_reopening_disables_access() {
     drop(endpoint);
     reopened.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn long_profile_paths_use_a_private_short_socket_and_clean_it_up() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let profile = TempProfile::new();
+    let directory = profile.0.join("long profile ".repeat(12));
+    let app = HandyApplication::open(directory.clone()).unwrap();
+    let endpoint = LocalEndpoint::start(app.clone(), &directory).unwrap();
+    let connection_file = PathBuf::from(endpoint.set_enabled(true).unwrap().connection_file);
+    assert_eq!(connection_file, directory.join("ipc/connection.json"));
+    let connection: serde_json::Value =
+        serde_json::from_slice(&fs::read(&connection_file).unwrap()).unwrap();
+    let socket = PathBuf::from(connection["endpoint"].as_str().unwrap());
+    let socket_dir = socket.parent().unwrap();
+    assert!(!socket.starts_with(&directory));
+
+    let socket_metadata = fs::metadata(&socket).unwrap();
+    let directory_metadata = fs::metadata(socket_dir).unwrap();
+    let file_metadata = fs::metadata(&connection_file).unwrap();
+    assert!(socket_metadata.file_type().is_socket());
+    assert_eq!(directory_metadata.mode() & 0o777, 0o700);
+    assert_eq!(socket_metadata.mode() & 0o777, 0o600);
+    assert_eq!(file_metadata.mode() & 0o077, 0);
+    assert_eq!(socket_metadata.uid(), file_metadata.uid());
+    assert_eq!(directory_metadata.uid(), file_metadata.uid());
+    assert!(connect(&connection_file).await.is_ok());
+
+    drop(endpoint);
+    assert!(!socket.exists());
+    assert!(!socket_dir.exists());
+    assert!(!connection_file.exists());
+    app.shutdown().await;
+}

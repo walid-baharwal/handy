@@ -1,0 +1,927 @@
+//! Native client for the desktop-owned automation endpoint.
+
+use crate::ipc;
+use rmcp::model::CallToolRequestParams;
+use rmcp::service::{RoleClient, RunningService, ServiceError};
+use rmcp::ServiceExt;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use tokio::time::{sleep_until, timeout_at, Duration, Instant};
+use uuid::Uuid;
+
+const SETUP_LIMIT: Duration = Duration::from_secs(10);
+const CALL_LIMIT: Duration = Duration::from_secs(30);
+const DEFAULT_WAIT: Duration = Duration::from_secs(30);
+const WAIT_INTERVAL: Duration = Duration::from_millis(150);
+
+const HELP: &str = "Handy local automation\n\
+\nUsage: handy [--connection PATH] COMMAND [OPTIONS]\n\
+\nCommands:\n\
+  status                Report session, health and service counts\n\
+  projects list         List project IDs and names\n\
+  recipes list          List recipe IDs and names\n\
+  services list         Filter services by project, recipe, ID, status or health\n\
+  activations list      Inspect current claims and their initiators\n\
+  start                 Acquire a project, recipe or service\n\
+  stop                  Release one activation\n\
+  operation get ID      Read a receipt by operation or request ID\n\
+  operation wait ID     Wait for a terminal receipt\n\
+  operations list       Read recent operation history\n\
+  logs                  Read a filtered, bounded log page\n\
+  mcp                   Forward MCP over standard input and output\n\
+\nHandy must be open with local automation enabled. Help and version work offline.\n\
+Use --json for a single JSON result. Run handy COMMAND --help for options.\n\
+Example: handy services list --status failed --fields id,name,status --json\n\
+\nExit codes: 0 success, 1 other failure, 2 arguments, 3 unavailable/access,\n\
+4 missing or conflicting request, 5 terminal operation failure, 6 wait deadline.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    Status,
+    Projects,
+    Recipes,
+    Services,
+    Activations,
+    Start,
+    Stop,
+    Get,
+    Wait,
+    Operations,
+    Logs,
+}
+
+impl Command {
+    fn parse(name: &str, arguments: &mut impl Iterator<Item = OsString>) -> Result<Self, Failure> {
+        let subcommand = |arguments: &mut dyn Iterator<Item = OsString>, expected: &str| {
+            if arguments.next().as_deref() == Some(expected.as_ref()) {
+                Ok(())
+            } else {
+                Err(Failure::arguments(format!(
+                    "Usage: handy {name} {expected}"
+                )))
+            }
+        };
+        match name {
+            "status" => Ok(Self::Status),
+            "projects" => {
+                subcommand(arguments, "list")?;
+                Ok(Self::Projects)
+            }
+            "recipes" => {
+                subcommand(arguments, "list")?;
+                Ok(Self::Recipes)
+            }
+            "services" => {
+                subcommand(arguments, "list")?;
+                Ok(Self::Services)
+            }
+            "activations" => {
+                subcommand(arguments, "list")?;
+                Ok(Self::Activations)
+            }
+            "operations" => {
+                subcommand(arguments, "list")?;
+                Ok(Self::Operations)
+            }
+            "operation" => match arguments.next().as_deref().and_then(|arg| arg.to_str()) {
+                Some("get") => Ok(Self::Get),
+                Some("wait") => Ok(Self::Wait),
+                _ => Err(Failure::arguments("Usage: handy operation get|wait ID")),
+            },
+            "start" => Ok(Self::Start),
+            "stop" => Ok(Self::Stop),
+            "logs" => Ok(Self::Logs),
+            _ => Err(Failure::arguments(
+                "Unknown Handy command. Run handy --help.",
+            )),
+        }
+    }
+
+    fn allowed(self, option: &str) -> bool {
+        if matches!(option, "--limit" | "--cursor") {
+            return matches!(
+                self,
+                Self::Projects
+                    | Self::Recipes
+                    | Self::Services
+                    | Self::Activations
+                    | Self::Operations
+                    | Self::Logs
+            );
+        }
+        match self {
+            Self::Services => matches!(
+                option,
+                "--project"
+                    | "--recipe"
+                    | "--service"
+                    | "--status"
+                    | "--health"
+                    | "--managed"
+                    | "--fields"
+            ),
+            Self::Start => matches!(
+                option,
+                "--project"
+                    | "--recipe"
+                    | "--service"
+                    | "--request-id"
+                    | "--session"
+                    | "--wait"
+                    | "--timeout"
+                    | "--verbose"
+            ),
+            Self::Stop => matches!(
+                option,
+                "--activation"
+                    | "--request-id"
+                    | "--session"
+                    | "--wait"
+                    | "--timeout"
+                    | "--verbose"
+            ),
+            Self::Get => option == "--verbose",
+            Self::Wait => matches!(option, "--timeout" | "--verbose"),
+            Self::Operations => matches!(option, "--state" | "--target" | "--initiator"),
+            Self::Logs => matches!(
+                option,
+                "--service" | "--stream" | "--since" | "--contains" | "--max-bytes"
+            ),
+            _ => false,
+        }
+    }
+
+    fn tool(self) -> &'static str {
+        match self {
+            Self::Status => "handy_health",
+            Self::Projects => "handy_list_projects",
+            Self::Recipes => "handy_list_recipes",
+            Self::Services => "handy_list_services",
+            Self::Activations => "handy_list_activations",
+            Self::Start => "handy_start",
+            Self::Stop => "handy_stop",
+            Self::Get | Self::Wait => "handy_operation",
+            Self::Operations => "handy_list_operations",
+            Self::Logs => "handy_logs",
+        }
+    }
+
+    fn writes(self) -> bool {
+        matches!(self, Self::Start | Self::Stop)
+    }
+}
+
+struct Options {
+    command: Command,
+    arguments: Map<String, Value>,
+    connection: Option<PathBuf>,
+    wait: Option<Duration>,
+    verbose: bool,
+}
+
+fn option_value(
+    arguments: &mut impl Iterator<Item = OsString>,
+    name: &str,
+) -> Result<String, Failure> {
+    match arguments.next().and_then(|value| value.into_string().ok()) {
+        Some(value) if !value.is_empty() && !value.starts_with("--") => Ok(value),
+        _ => Err(Failure::arguments(format!("{name} requires a value"))),
+    }
+}
+
+fn duration(value: &str) -> Result<Duration, Failure> {
+    let (quantity, scale) = if let Some(value) = value.strip_suffix("ms") {
+        (value, 1)
+    } else if let Some(value) = value.strip_suffix('s') {
+        (value, 1_000)
+    } else if let Some(value) = value.strip_suffix('m') {
+        (value, 60_000)
+    } else if let Some(value) = value.strip_suffix('h') {
+        (value, 3_600_000)
+    } else {
+        (value, 1_000)
+    };
+    quantity
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| number.checked_mul(scale))
+        .filter(|millis| *millis > 0)
+        .map(Duration::from_millis)
+        .filter(|duration| Instant::now().checked_add(*duration).is_some())
+        .ok_or_else(|| Failure::arguments("Timeout must be a positive duration, such as 30s"))
+}
+
+fn integer(
+    flags: &BTreeMap<String, String>,
+    name: &str,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64, Failure> {
+    match flags.get(name) {
+        None => Ok(default),
+        Some(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|value| (min..=max).contains(value))
+            .ok_or_else(|| Failure::arguments(format!("{name} must be between {min} and {max}"))),
+    }
+}
+
+fn parse(
+    mut arguments: impl Iterator<Item = OsString>,
+    connection: Option<PathBuf>,
+    json: bool,
+) -> Result<Options, Failure> {
+    let name = option_value(&mut arguments, "command")?;
+    let command = Command::parse(&name, &mut arguments)?;
+    let mut request = Map::new();
+    if matches!(command, Command::Get | Command::Wait) {
+        let id = option_value(&mut arguments, "operation ID")?;
+        request.insert("id".into(), Value::String(id));
+    }
+    let mut arguments = arguments.peekable();
+    let mut flags = BTreeMap::new();
+    while let Some(argument) = arguments.next() {
+        let argument = argument.to_str().unwrap_or_default();
+        let (flag, inline) = argument
+            .split_once('=')
+            .map_or((argument, None), |(flag, value)| (flag, Some(value)));
+        if !command.allowed(flag) {
+            return Err(Failure::arguments(format!(
+                "Unsupported option for {name}. Run handy {name} --help."
+            )));
+        }
+        let value = match (flag, inline) {
+            ("--wait" | "--verbose", None) => "true".into(),
+            ("--wait" | "--verbose", Some(_)) => {
+                return Err(Failure::arguments(format!("{flag} does not take a value")));
+            }
+            ("--contains", Some(value)) => value.to_owned(),
+            (_, Some(value)) if !value.is_empty() => value.to_owned(),
+            (_, Some(_)) => return Err(Failure::arguments(format!("{flag} requires a value"))),
+            ("--managed", None)
+                if arguments
+                    .peek()
+                    .is_none_or(|arg| arg.to_string_lossy().starts_with("--")) =>
+            {
+                "true".into()
+            }
+            _ => option_value(&mut arguments, flag)?,
+        };
+        if flags.insert(flag.to_owned(), value).is_some() {
+            return Err(Failure::arguments(format!("{flag} may only appear once")));
+        }
+    }
+
+    let verbose = flags.contains_key("--verbose");
+    let wait = command == Command::Wait || flags.contains_key("--wait");
+    if !wait && flags.contains_key("--timeout") {
+        return Err(Failure::arguments("--timeout requires --wait"));
+    }
+    let wait = if wait {
+        Some(
+            flags
+                .get("--timeout")
+                .map_or(Ok(DEFAULT_WAIT), |value| duration(value))?,
+        )
+    } else {
+        None
+    };
+
+    if command.writes() {
+        if json && (!flags.contains_key("--request-id") || !flags.contains_key("--session")) {
+            return Err(Failure::arguments(
+                "JSON mutations require --request-id UUID and --session ID",
+            ));
+        }
+        let request_id = match flags.get("--request-id") {
+            Some(value) => Uuid::parse_str(value)
+                .map_err(|_| Failure::arguments("--request-id must be a UUID"))?,
+            None => Uuid::new_v4(),
+        };
+        request.insert("requestId".into(), json!(request_id.to_string()));
+        if let Some(session) = flags.get("--session") {
+            request.insert("expectedSessionId".into(), json!(session));
+        }
+        if command == Command::Start {
+            let mut targets = [
+                ("--project", "project"),
+                ("--recipe", "group"),
+                ("--service", "command"),
+            ]
+            .into_iter()
+            .filter_map(|(key, kind)| flags.get(key).map(|id| (kind, id)));
+            let Some((kind, id)) = targets.next().filter(|_| targets.next().is_none()) else {
+                return Err(Failure::arguments(
+                    "Provide exactly one of --project, --recipe or --service",
+                ));
+            };
+            request.insert("target".into(), json!({"kind": kind, "id": id}));
+        } else {
+            let activation = flags
+                .get("--activation")
+                .ok_or_else(|| Failure::arguments("Provide the exact --activation ID"))?;
+            request.insert("activationId".into(), json!(activation));
+        }
+    } else {
+        match command {
+            Command::Status
+            | Command::Projects
+            | Command::Recipes
+            | Command::Services
+            | Command::Logs => {
+                request.insert("compact".into(), Value::Bool(true));
+            }
+            _ => {}
+        }
+        if matches!(
+            command,
+            Command::Projects
+                | Command::Recipes
+                | Command::Services
+                | Command::Activations
+                | Command::Operations
+        ) {
+            request.insert(
+                "limit".into(),
+                json!(integer(&flags, "--limit", 50, 1, 200)?),
+            );
+        } else if command == Command::Logs {
+            request.insert(
+                "maxEntries".into(),
+                json!(integer(&flags, "--limit", 50, 1, 1_000)?),
+            );
+            request.insert(
+                "maxBytes".into(),
+                json!(integer(&flags, "--max-bytes", 16_384, 1_024, 1_048_576)?),
+            );
+        }
+        let service_key = if command == Command::Logs {
+            "commandId"
+        } else {
+            "serviceId"
+        };
+        for (flag, key) in [
+            ("--project", "projectId"),
+            ("--recipe", "recipeId"),
+            ("--service", service_key),
+            ("--status", "status"),
+            ("--health", "health"),
+            ("--state", "state"),
+            ("--target", "target"),
+            ("--initiator", "initiator"),
+            ("--cursor", "cursor"),
+            ("--since", "since"),
+            ("--contains", "contains"),
+            ("--stream", "stream"),
+        ] {
+            if let Some(value) = flags.get(flag) {
+                request.insert(key.into(), json!(value));
+            }
+        }
+        if let Some(value) = flags.get("--managed") {
+            let managed = value
+                .parse::<bool>()
+                .map_err(|_| Failure::arguments("--managed accepts true or false"))?;
+            request.insert("managed".into(), Value::Bool(managed));
+        }
+        if let Some(value) = flags.get("--fields") {
+            let fields: Vec<_> = value.split(',').collect();
+            if fields.iter().any(|field| {
+                !matches!(
+                    *field,
+                    "id" | "instanceId"
+                        | "commandId"
+                        | "name"
+                        | "projectId"
+                        | "status"
+                        | "health"
+                        | "ownership"
+                        | "managed"
+                )
+            }) {
+                return Err(Failure::arguments(
+                    "--fields contains an unsupported service field",
+                ));
+            }
+            request.insert("fields".into(), json!(fields));
+        }
+        if flags
+            .get("--stream")
+            .is_some_and(|stream| !matches!(stream.as_str(), "stdout" | "stderr" | "system"))
+        {
+            return Err(Failure::arguments(
+                "--stream must be stdout, stderr or system",
+            ));
+        }
+    }
+    Ok(Options {
+        command,
+        arguments: request,
+        connection,
+        wait,
+        verbose,
+    })
+}
+
+fn command_help(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "status" => "Usage: handy status [--json]\nReport session, revisions, service counts and active acquisitions.",
+        "projects" => "Usage: handy projects list [--limit N] [--cursor CURSOR] [--json]",
+        "recipes" => "Usage: handy recipes list [--limit N] [--cursor CURSOR] [--json]",
+        "services" => "Usage: handy services list [--project ID] [--recipe ID] [--service ID] [--status STATUS] [--health HEALTH] [--managed [true|false]] [--fields FIELD,...] [--limit N] [--cursor CURSOR] [--json]",
+        "activations" => "Usage: handy activations list [--limit N] [--cursor CURSOR] [--json]",
+        "start" => "Usage: handy start (--project ID | --recipe ID | --service ID) [--session ID] [--request-id UUID] [--wait [--timeout DURATION]] [--verbose] [--json]\nJSON writes require both --session and --request-id. Retry with the same key after uncertain delivery.",
+        "stop" => "Usage: handy stop --activation ID [--session ID] [--request-id UUID] [--wait [--timeout DURATION]] [--verbose] [--json]\nJSON writes require both --session and --request-id. Releasing one activation preserves other claims.",
+        "operation" => "Usage: handy operation get ID [--verbose] [--json]\n       handy operation wait ID [--timeout DURATION] [--verbose] [--json]\nBoth accept an operation ID or original request UUID. The default wait is 30s.",
+        "operations" => "Usage: handy operations list [--state STATE] [--target ID] [--initiator ID] [--limit N] [--cursor CURSOR] [--json]",
+        "logs" => "Usage: handy logs [--service ID] [--stream stdout|stderr|system] [--since TIME] [--contains TEXT] [--limit N] [--max-bytes N] [--cursor CURSOR] [--json]\nDefaults: 50 entries and 16 KiB. Limits: 1–1,000 entries and 1 KiB–1 MiB. Since accepts RFC 3339 or relative time, such as 5m. Use --contains=TEXT when TEXT starts with a dash.",
+        "mcp" => "Usage: handy mcp [--connection PATH]\nConnect an MCP client over standard input and output.",
+        _ => return None,
+    })
+}
+
+#[derive(Debug, Default)]
+struct Reply {
+    session: Option<String>,
+    revision: Option<u64>,
+    data: Value,
+}
+
+impl Reply {
+    fn read(value: Value) -> Result<Self, Failure> {
+        let Value::Object(mut value) = value else {
+            return Err(Failure::invalid_response());
+        };
+        let session = value
+            .remove("sessionId")
+            .and_then(|value| value.as_str().map(str::to_owned));
+        let revision = value.remove("revision").and_then(|value| value.as_u64());
+        let data = value.remove("data").unwrap_or(Value::Object(value));
+        Ok(Self {
+            session,
+            revision,
+            data,
+        })
+    }
+
+    fn receipt(value: Value, verbose: bool) -> Result<Self, Failure> {
+        let mut reply = Self::read(value)?;
+        let object = reply
+            .data
+            .as_object_mut()
+            .ok_or_else(Failure::invalid_response)?;
+        let id = object
+            .remove("id")
+            .or_else(|| object.remove("operationId"))
+            .filter(Value::is_string)
+            .ok_or_else(Failure::invalid_response)?;
+        object.insert("operationId".into(), id);
+        if !matches!(
+            object.get("state").and_then(Value::as_str),
+            Some("queued" | "running" | "succeeded" | "failed" | "partial" | "interrupted")
+        ) {
+            return Err(Failure::invalid_response());
+        }
+        if reply.session.is_none() {
+            reply.session = object
+                .get("runtimeSessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        object.remove("originalIntent");
+        if !verbose
+            && matches!(
+                object["state"].as_str(),
+                Some("failed" | "partial" | "interrupted")
+            )
+        {
+            if let Some(results) = object.get_mut("results").and_then(Value::as_array_mut) {
+                results.retain(|result| {
+                    matches!(result["outcome"].as_str(), Some("failed" | "blocked"))
+                });
+            }
+        }
+        Ok(reply)
+    }
+
+    fn operation_id(&self) -> Option<&str> {
+        self.data["operationId"].as_str()
+    }
+
+    fn pending(&self) -> bool {
+        matches!(self.data["state"].as_str(), Some("queued" | "running"))
+    }
+
+    fn object(self, ok: bool) -> Map<String, Value> {
+        let mut envelope = Map::from_iter([("version".into(), json!(1)), ("ok".into(), json!(ok))]);
+        if let Some(session) = self.session {
+            envelope.insert("sessionId".into(), json!(session));
+        }
+        if let Some(revision) = self.revision {
+            envelope.insert("revision".into(), json!(revision));
+        }
+        if !self.data.is_null() {
+            envelope.insert("data".into(), self.data);
+        }
+        envelope
+    }
+}
+
+#[derive(Debug)]
+struct Failure {
+    code: String,
+    message: String,
+    exit: i32,
+    reply: Reply,
+}
+
+impl Failure {
+    fn new(code: &str, message: impl Into<String>, exit: i32) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            exit,
+            reply: Reply::default(),
+        }
+    }
+
+    fn arguments(message: impl Into<String>) -> Self {
+        Self::new("INVALID_ARGUMENTS", message, 2)
+    }
+
+    fn invalid_response() -> Self {
+        Self::new(
+            "INVALID_RESPONSE",
+            "Handy returned an invalid or unsupported response",
+            1,
+        )
+    }
+
+    fn disconnected() -> Self {
+        Self::new("HANDY_UNAVAILABLE", "Handy is unavailable or the connection closed; reconnect and inspect the original request", 3)
+    }
+
+    fn wait_timeout() -> Self {
+        Self::new(
+            "WAIT_TIMEOUT",
+            "The wait deadline expired; any accepted operation can still be running",
+            6,
+        )
+    }
+
+    fn tool(error: &Value) -> Self {
+        let Some(code) = error["code"].as_str() else {
+            return Self::invalid_response();
+        };
+        let Some(message) = error["message"].as_str() else {
+            return Self::invalid_response();
+        };
+        let exit = match code {
+            "INVALID_ARGUMENTS"
+            | "VALIDATION_ERROR"
+            | "INVALID_LIMIT"
+            | "INVALID_ACTIVATION_ID"
+            | "INVALID_REQUEST_ID"
+            | "INVALID_FILTER"
+            | "INVALID_LAB"
+            | "EMPTY_TARGET"
+            | "INVALID_SESSION_ID"
+            | "UNSAFE_IDENTIFIER"
+            | "INVALID_CURSOR"
+            | "LOG_BUDGET_TOO_SMALL"
+            | "UNSUPPORTED_FILTER" => 2,
+            "ACCESS_REVOKED"
+            | "MCP_ACCESS_DENIED"
+            | "HANDY_UNAVAILABLE"
+            | "RUNTIME_UNAVAILABLE" => 3,
+            "STALE_SESSION"
+            | "SESSION_CHANGED"
+            | "STALE_REVISION"
+            | "CONFIG_CONFLICT"
+            | "IDEMPOTENCY_CONFLICT"
+            | "ACTIVATION_NOT_FOUND"
+            | "OPERATION_NOT_FOUND"
+            | "TARGET_NOT_FOUND"
+            | "LAB_NOT_FOUND"
+            | "NOT_FOUND"
+            | "AMBIGUOUS_BINDING" => 4,
+            "WAIT_TIMEOUT" => 6,
+            _ => 1,
+        };
+        Self::new(code, message, exit)
+    }
+
+    fn with_reply(mut self, reply: Reply) -> Self {
+        self.reply = reply;
+        self
+    }
+}
+
+type Client = RunningService<RoleClient, ()>;
+
+async fn connect(path: PathBuf, deadline: Option<Instant>) -> Result<Client, Failure> {
+    let limit = deadline.map_or(Instant::now() + SETUP_LIMIT, |deadline| {
+        deadline.min(Instant::now() + SETUP_LIMIT)
+    });
+    match timeout_at(limit, async {
+        let transport = ipc::connect(&path).await.map_err(|message| {
+            if message.starts_with("MCP_ACCESS_DENIED") {
+                Failure::new(
+                    "MCP_ACCESS_DENIED",
+                    "Local automation access was denied; review access in Handy",
+                    3,
+                )
+            } else {
+                Failure::disconnected()
+            }
+        })?;
+        ().serve(transport)
+            .await
+            .map_err(|_| Failure::disconnected())
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
+            Err(Failure::wait_timeout())
+        }
+        Err(_) => Err(Failure::disconnected()),
+    }
+}
+
+async fn call(
+    client: &Client,
+    tool: &str,
+    args: Map<String, Value>,
+    deadline: Option<Instant>,
+) -> Result<Value, Failure> {
+    let now = Instant::now();
+    if deadline.is_some_and(|deadline| now >= deadline) {
+        return Err(Failure::wait_timeout());
+    }
+    let limit = deadline.map_or(now + CALL_LIMIT, |deadline| deadline.min(now + CALL_LIMIT));
+    let request = CallToolRequestParams::new(tool.to_owned()).with_arguments(args);
+    match timeout_at(limit, client.call_tool(request)).await {
+        Ok(Ok(response)) => {
+            let value = response
+                .structured_content
+                .clone()
+                .ok_or_else(Failure::invalid_response)?;
+            if response.is_error == Some(true) {
+                Err(Failure::tool(&value["error"]))
+            } else {
+                Ok(value)
+            }
+        }
+        Ok(Err(
+            ServiceError::TransportSend(_)
+            | ServiceError::TransportClosed
+            | ServiceError::Cancelled { .. },
+        )) => Err(Failure::disconnected()),
+        Ok(Err(_)) => Err(Failure::invalid_response()),
+        Err(_) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
+            Err(Failure::wait_timeout())
+        }
+        Err(_) => Err(Failure::new(
+            "REQUEST_TIMEOUT",
+            "Handy did not reply; inspect the original request before retrying",
+            3,
+        )),
+    }
+}
+
+async fn wait(
+    client: &Client,
+    mut last: Reply,
+    id: String,
+    deadline: Instant,
+    verbose: bool,
+) -> Result<Reply, Failure> {
+    while last.data.is_null() || last.pending() {
+        if !last.data.is_null() {
+            sleep_until((Instant::now() + WAIT_INTERVAL).min(deadline)).await;
+        }
+        let next = call(
+            client,
+            "handy_operation",
+            Map::from_iter([("id".into(), json!(id))]),
+            Some(deadline),
+        )
+        .await
+        .and_then(|value| Reply::receipt(value, verbose));
+        match next {
+            Ok(reply) => last = reply,
+            Err(error) => return Err(error.with_reply(last)),
+        }
+    }
+    if last.data["state"] == "succeeded" {
+        Ok(last)
+    } else {
+        let error = &last.data["error"];
+        let code = error["code"].as_str().unwrap_or("OPERATION_FAILED");
+        let message = error["message"]
+            .as_str()
+            .unwrap_or("The operation did not succeed");
+        Err(Failure::new(code, message, 5).with_reply(last))
+    }
+}
+
+async fn execute(options: Options) -> Result<Reply, Failure> {
+    let Options {
+        command,
+        mut arguments,
+        connection,
+        wait: wait_duration,
+        verbose,
+    } = options;
+    let deadline = wait_duration.map(|duration| Instant::now() + duration);
+    let connection = match connection {
+        Some(path) => path,
+        None => ipc::data_directory()
+            .map_err(|_| Failure::disconnected())?
+            .join("ipc/connection.json"),
+    };
+    let client = connect(connection, deadline).await?;
+
+    if command == Command::Wait {
+        let id = arguments["id"].as_str().unwrap().to_owned();
+        return wait(&client, Reply::default(), id, deadline.unwrap(), verbose).await;
+    }
+
+    let mut recovery = Reply::default();
+    if command.writes() {
+        if !arguments.contains_key("expectedSessionId") {
+            let status = call(
+                &client,
+                "handy_health",
+                Map::from_iter([("compact".into(), Value::Bool(true))]),
+                deadline,
+            )
+            .await?;
+            let session = Reply::read(status)?
+                .session
+                .ok_or_else(Failure::invalid_response)?;
+            arguments.insert("expectedSessionId".into(), json!(session));
+        }
+        recovery.session = arguments["expectedSessionId"].as_str().map(str::to_owned);
+        recovery.data = json!({"requestId": arguments["requestId"]});
+        if let Some(activation) = arguments.get("activationId") {
+            recovery.data["activationId"] = activation.clone();
+        }
+    }
+
+    let result = match call(&client, command.tool(), arguments, deadline).await {
+        Ok(result) => result,
+        Err(error)
+            if command.writes()
+                && (matches!(error.exit, 3 | 6)
+                    || error.code == "RECEIPT_DURABILITY_UNCERTAIN") =>
+        {
+            return Err(error.with_reply(recovery))
+        }
+        Err(error) => return Err(error),
+    };
+    if !(command.writes() || command == Command::Get) {
+        let reply = Reply::read(result)?;
+        if command == Command::Status
+            && (reply.session.is_none()
+                || reply.revision.is_none()
+                || !reply.data["configRevision"].is_u64())
+        {
+            return Err(Failure::invalid_response());
+        }
+        return Ok(reply);
+    }
+    let receipt = Reply::receipt(result, verbose).map_err(|error| error.with_reply(recovery))?;
+    if let Some(deadline) = deadline {
+        let id = receipt.operation_id().unwrap().to_owned();
+        wait(&client, receipt, id, deadline, verbose).await
+    } else {
+        Ok(receipt)
+    }
+}
+
+fn output(result: Result<Reply, Failure>, machine: bool) -> i32 {
+    match result {
+        Ok(reply) => {
+            if machine {
+                println!("{}", Value::Object(reply.object(true)));
+            } else if let Some(text) = reply.data.as_str() {
+                println!("{text}");
+            } else {
+                println!("{}", reply.data);
+            }
+            0
+        }
+        Err(failure) => {
+            let Failure {
+                code,
+                message,
+                exit,
+                reply,
+            } = failure;
+            if machine {
+                let mut object = reply.object(false);
+                object.insert("error".into(), json!({"code": code, "message": message}));
+                println!("{}", Value::Object(object));
+            } else {
+                eprintln!("{code}: {message}");
+                if let Some(session) = reply.session {
+                    eprintln!("Session {session}");
+                }
+                if !reply.data.is_null() {
+                    eprintln!("{}", reply.data);
+                }
+            }
+            exit
+        }
+    }
+}
+
+/// Returns the exit code for a CLI invocation. GUI launches and the legacy MCP
+/// bridge remain with the existing native entry point.
+pub fn run(args: impl IntoIterator<Item = OsString>) -> Option<i32> {
+    let args: Vec<_> = args.into_iter().collect();
+    if args.is_empty()
+        || cfg!(target_os = "macos")
+            && args.len() == 1
+            && args[0].to_string_lossy().starts_with("-psn_")
+        || args.first().is_some_and(|arg| arg == "mcp")
+            && !args.iter().any(|arg| arg == "--help" || arg == "-h")
+    {
+        return None;
+    }
+
+    let machine = args.iter().any(|arg| arg == "--json");
+    let mut command_args = Vec::new();
+    let mut args = args.into_iter();
+    let mut connection = None;
+    while let Some(arg) = args.next() {
+        if arg == "--json" {
+            continue;
+        }
+        if arg == "--connection" {
+            let path = args
+                .next()
+                .filter(|path| !path.is_empty() && !path.to_string_lossy().starts_with("--"));
+            if connection.is_some() || path.is_none() {
+                return Some(output(
+                    Err(Failure::arguments("Provide one --connection PATH")),
+                    machine,
+                ));
+            }
+            connection = path.map(PathBuf::from);
+        } else {
+            command_args.push(arg);
+        }
+    }
+    let first = command_args
+        .first()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    if command_args.len() == 1 && matches!(first, "--version" | "-V") {
+        return Some(output(
+            Ok(Reply {
+                data: json!(concat!("Handy ", env!("CARGO_PKG_VERSION"))),
+                ..Reply::default()
+            }),
+            machine,
+        ));
+    }
+    if command_args
+        .iter()
+        .any(|arg| arg == "--help" || arg == "-h")
+    {
+        let text = if matches!(first, "--help" | "-h") {
+            Some(HELP)
+        } else {
+            command_help(first)
+        };
+        return Some(output(
+            text.map(|text| Reply {
+                data: json!(text),
+                ..Reply::default()
+            })
+            .ok_or_else(|| Failure::arguments("Unknown Handy command. Run handy --help.")),
+            machine,
+        ));
+    }
+    let result = parse(command_args.into_iter(), connection, machine).and_then(|options| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| {
+                Failure::new(
+                    "RUNTIME_ERROR",
+                    "Could not initialize the automation client",
+                    1,
+                )
+            })?;
+        runtime.block_on(execute(options))
+    });
+    Some(output(result, machine))
+}

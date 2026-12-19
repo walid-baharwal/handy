@@ -1,10 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendBoundedLogs, canStop, hasDesktopActivation, mergeLogs } from "../src/lib/runtime.ts";
-import type { Activation, LogEntry } from "../src/types.ts";
+import {
+  appendBoundedLogs,
+  canStop,
+  DEFAULT_LAB_ID,
+  defaultRuntimeEntry,
+  hasDesktopActivation,
+  instanceId,
+  mergeLogs,
+} from "../src/lib/runtime.ts";
+import type { Activation, LogEntry, RuntimeEntry } from "../src/types.ts";
 
 function log(sequence: number, text: string): LogEntry {
-  return { sequence, timestamp: 0, commandId: "test", stream: "stdout", text };
+  return {
+    sequence,
+    timestamp: 0,
+    commandId: "test",
+    instanceId: instanceId(DEFAULT_LAB_ID, "test"),
+    labId: DEFAULT_LAB_ID,
+    stream: "stdout",
+    text,
+  };
 }
 
 test("bounded logs keep the newest complete UTF-8 entries", () => {
@@ -34,6 +50,30 @@ test("external services require a stop command", () => {
   assert.equal(canStop("running", undefined, true), true);
 });
 
+test("command status uses its default lab instance even when another lab reports it", () => {
+  const defaultEntry: RuntimeEntry = {
+    commandId: "db",
+    instanceId: "7:defaultdb",
+    labId: DEFAULT_LAB_ID,
+    status: "stopped",
+    managed: false,
+    cleanupPending: false,
+    health: "unknown",
+  };
+  const otherEntry: RuntimeEntry = {
+    ...defaultEntry,
+    instanceId: "4:répdb",
+    labId: "rép",
+    status: "running",
+    managed: true,
+  };
+  assert.equal(instanceId(otherEntry.labId, otherEntry.commandId), otherEntry.instanceId);
+  const runtime = new Map([[otherEntry.instanceId, otherEntry]]);
+  assert.equal(defaultRuntimeEntry(runtime, "db"), undefined);
+  runtime.set(defaultEntry.instanceId, defaultEntry);
+  assert.equal(defaultRuntimeEntry(runtime, "db"), defaultEntry);
+});
+
 test("recipe controls use acquisitions instead of borrowing another recipe's running state", () => {
   const target = { kind: "group", id: "recipe" } as const;
   const agent: Activation = {
@@ -52,5 +92,6 @@ test("recipe controls use acquisitions instead of borrowing another recipe's run
   assert.equal(hasDesktopActivation(target, [agent, desktop]), true);
   assert.equal(hasDesktopActivation(target, [agent, { ...desktop, state: "stopped" }]), false);
   assert.equal(hasDesktopActivation(target, [{ ...desktop, state: "interrupted" }]), false);
+  assert.equal(hasDesktopActivation(target, [{ ...desktop, labId: "other" }]), false);
   assert.equal(hasDesktopActivation({ kind: "group", id: "other" }, [desktop]), false);
 });

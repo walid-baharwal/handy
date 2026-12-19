@@ -69,9 +69,28 @@ impl Fixture {
     }
 
     async fn close(self) {
-        self.app.shutdown().await;
-        std::fs::remove_dir_all(self.directory).unwrap();
+        let Fixture { directory, app } = self;
+        shutdown_owner(app, &directory).await;
+        std::fs::remove_dir_all(directory).unwrap();
     }
+}
+
+async fn shutdown_owner(app: Arc<HandyApplication>, directory: &std::path::Path) {
+    app.shutdown().await;
+    drop(app);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match InstanceGuard::acquire(directory) {
+                Ok(_owner) => return,
+                Err(error) if error.contains("HANDY_ALREADY_RUNNING") => {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("Could not reacquire fixture profile ownership: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("fixture owner did not close its receipt database");
 }
 
 #[cfg(unix)]
@@ -165,7 +184,40 @@ async fn ui_and_real_mcp_share_services_and_preserve_two_recipe_owners_after_dis
         )
         .await
         .unwrap();
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 10);
+    let tools = client.list_all_tools().await.unwrap();
+    for name in [
+        "handy_snapshot",
+        "handy_effective_config",
+        "handy_list_projects",
+        "handy_list_recipes",
+        "handy_list_services",
+        "handy_health",
+        "handy_start",
+        "handy_stop",
+        "handy_operation",
+        "handy_logs",
+        "handy_list_activations",
+        "handy_list_operations",
+    ] {
+        assert!(
+            tools.iter().any(|tool| tool.name == name),
+            "missing MCP tool {name}"
+        );
+    }
+    for (name, arguments) in [
+        ("handy_start", ["requestId", "expectedSessionId", "target"]),
+        (
+            "handy_stop",
+            ["requestId", "expectedSessionId", "activationId"],
+        ),
+    ] {
+        let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+        let required = tool.input_schema["required"].as_array().unwrap();
+        assert_eq!(required.len(), arguments.len());
+        for argument in arguments {
+            assert!(required.contains(&json!(argument)));
+        }
+    }
 
     // The desktop adapter submits directly to the shared layer.
     let ui = fixture
@@ -208,10 +260,14 @@ async fn ui_and_real_mcp_share_services_and_preserve_two_recipe_owners_after_dis
         snapshot["runtime"],
         serde_json::to_value(&fixture.app.snapshot().runtime).unwrap()
     );
-    assert_eq!(
-        snapshot["activations"],
-        serde_json::to_value(&fixture.app.snapshot().activations).unwrap()
-    );
+    let mut projected_activations =
+        serde_json::to_value(&fixture.app.snapshot().activations).unwrap();
+    fixture
+        .app
+        .runtime
+        .environment
+        .project_agent(&mut projected_activations);
+    assert_eq!(snapshot["activations"], projected_activations);
     wait_started(&fixture.directory, "db").await;
     assert_eq!(
         std::fs::read_to_string(fixture.directory.join("db.starts"))
@@ -386,33 +442,51 @@ async fn two_runs_of_the_same_recipe_have_independent_acquisitions_and_one_proce
     fixture.close().await;
 }
 
+fn legacy_snapshot(app: &HandyApplication) -> serde_json::Value {
+    let snapshot = app.snapshot();
+    let operations: BTreeMap<_, _> = snapshot
+        .operations
+        .into_iter()
+        .map(|operation| (operation.request_id.clone(), operation))
+        .collect();
+    let activations: BTreeMap<_, _> = snapshot
+        .activations
+        .into_iter()
+        .map(|activation| (activation.id.clone(), activation))
+        .collect();
+    json!({"operations": operations, "activations": activations})
+}
+
+fn install_legacy_snapshot(directory: &std::path::Path, journal: &serde_json::Value) {
+    std::fs::remove_file(directory.join("operations.v2.sqlite3")).unwrap();
+    std::fs::write(
+        directory.join("operations.v1.json"),
+        serde_json::to_vec(journal).unwrap(),
+    )
+    .unwrap();
+}
+
 #[tokio::test]
-async fn full_receipt_journal_allows_ui_and_mcp_releases_with_durable_idempotent_retries() {
+async fn migrated_full_journal_accepts_fresh_ui_and_mcp_work_and_retries_after_reopen() {
     let Fixture { directory, app } = Fixture::new();
     let historical = app
         .submit(start_request(&app, command_target("api")), Actor::desktop())
         .unwrap();
     finished(&app, &historical).await;
-    app.shutdown().await;
-    drop(app);
+    let mut journal = legacy_snapshot(&app);
+    shutdown_owner(app, &directory).await;
 
-    // Model a long-lived journal without launching thousands of processes or issuing
-    // thousands of fsyncs. Leave exactly two receipt slots for the two real recipe runs.
-    let journal_path = directory.join("operations.v1.json");
-    let mut journal: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
     let history = journal["operations"].as_object_mut().unwrap();
-    while history.len() < 4094 {
+    while history.len() < 4097 {
         let mut entry = historical.clone();
         entry.id = Uuid::new_v4().to_string();
         entry.request_id = Uuid::new_v4().to_string();
-        entry.state = "succeeded".into();
         history.insert(
             entry.request_id.clone(),
             serde_json::to_value(entry).unwrap(),
         );
     }
-    std::fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    install_legacy_snapshot(&directory, &journal);
 
     let fixture = Fixture {
         app: HandyApplication::open(directory.clone()).unwrap(),
@@ -454,18 +528,8 @@ async fn full_receipt_journal_allows_ui_and_mcp_releases_with_durable_idempotent
     )
     .unwrap();
     finished(&fixture.app, &agent).await;
-    assert_eq!(fixture.app.snapshot().operations.len(), 4096);
-    assert_eq!(
-        fixture
-            .app
-            .submit(
-                start_request(&fixture.app, command_target("api")),
-                Actor::desktop()
-            )
-            .unwrap_err()
-            .code,
-        "RECEIPT_CAPACITY"
-    );
+    assert_eq!(fixture.app.snapshot().operations.len(), 4099);
+    assert_eq!(fixture.app.compact_snapshot().unwrap().operations.len(), 12);
 
     let ui_stop_key = Uuid::new_v4().to_string();
     let ui_stop = fixture
@@ -545,30 +609,16 @@ async fn full_receipt_journal_allows_ui_and_mcp_releases_with_durable_idempotent
         fixture.app.runtime.entry("worker").status,
         ProcessStatus::Stopped
     );
-    assert_eq!(fixture.app.snapshot().operations.len(), 4098);
+    assert_eq!(fixture.app.snapshot().operations.len(), 4101);
     assert_eq!(
         fixture.app.operation(&historical.request_id).unwrap().id,
         historical.id
     );
-    let durable: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
-    assert_eq!(durable["operations"][&ui_stop_key]["id"], ui_stop.id);
-    assert_eq!(durable["operations"][&stopped.request_id]["id"], stopped.id);
-    assert_eq!(durable["operations"].as_object().unwrap().len(), 4098);
     client.cancel().await.unwrap();
     drop(endpoint);
     let old_session = fixture.app.changes.session_id.clone();
     let Fixture { directory, app } = fixture;
-    app.shutdown().await;
-    let closed_app = Arc::downgrade(&app);
-    drop(app);
-    timeout(Duration::from_secs(5), async {
-        while closed_app.strong_count() != 0 {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("desktop IPC tasks did not release the owner");
+    shutdown_owner(app, &directory).await;
     let app = HandyApplication::open(directory.clone()).unwrap();
     assert_eq!(
         app.stop_desktop_target(&group_target("first"), &ui_stop_key, &old_session)
@@ -605,6 +655,59 @@ async fn full_receipt_journal_allows_ui_and_mcp_releases_with_durable_idempotent
     client.cancel().await.unwrap();
     drop(endpoint);
     Fixture { directory, app }.close().await;
+}
+
+#[tokio::test]
+async fn pending_start_limit_keeps_release_admission_and_fifo_order() {
+    let fixture = Fixture::new();
+    let existing = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, command_target("db")),
+            Actor::desktop(),
+        )
+        .unwrap();
+    assert_eq!(finished(&fixture.app, &existing).await.state, "succeeded");
+    wait_started(&fixture.directory, "db").await;
+
+    fixture.app.set_start_limit(1);
+    let pending = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, command_target("api")),
+            Actor::agent(),
+        )
+        .unwrap();
+    assert_eq!(
+        fixture
+            .app
+            .submit(
+                start_request(&fixture.app, command_target("worker")),
+                Actor::agent()
+            )
+            .unwrap_err()
+            .code,
+        "RUNTIME_BUSY"
+    );
+    let released = fixture
+        .app
+        .stop_desktop_target(
+            &command_target("db"),
+            &Uuid::new_v4().to_string(),
+            &fixture.app.changes.session_id,
+        )
+        .unwrap()
+        .remove(0);
+    assert_eq!(released.state, "queued");
+    assert_eq!(
+        finished(&fixture.app, &released).await.results[0].outcome,
+        "stopped"
+    );
+    assert_eq!(
+        fixture.app.operation(&pending.id).unwrap().state,
+        "succeeded"
+    );
+    fixture.close().await;
 }
 
 #[tokio::test]
@@ -763,10 +866,9 @@ async fn receipts_survive_restart_without_replay_and_epoch_changes_require_refre
     let receipt = fixture.app.submit(request.clone(), Actor::agent()).unwrap();
     finished(&fixture.app, &receipt).await;
     wait_started(&fixture.directory, "api").await;
-    fixture.app.shutdown().await;
     let old_session = fixture.app.changes.session_id.clone();
-    let directory = fixture.directory.clone();
-    drop(fixture.app);
+    let Fixture { directory, app } = fixture;
+    shutdown_owner(app, &directory).await;
     let restarted = HandyApplication::open(directory.clone()).unwrap();
     assert_ne!(old_session, restarted.changes.session_id);
     let retried = restarted.submit(request, Actor::agent()).unwrap();
@@ -789,8 +891,12 @@ async fn receipts_survive_restart_without_replay_and_epoch_changes_require_refre
             .count(),
         1
     );
-    restarted.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    Fixture {
+        directory,
+        app: restarted,
+    }
+    .close()
+    .await;
 }
 
 #[tokio::test]
@@ -952,15 +1058,15 @@ async fn interrupted_receipts_are_not_replayed_and_live_owners_cannot_be_duplica
     let request = start_request(&fixture.app, command_target("api"));
     let receipt = fixture.app.submit(request.clone(), Actor::agent()).unwrap();
     finished(&fixture.app, &receipt).await;
-    fixture.app.shutdown().await;
-    let directory = fixture.directory.clone();
-    drop(fixture.app);
+    let Fixture { directory, app } = fixture;
+    shutdown_owner(app, &directory).await;
     // Simulate the last checkpoint being the accepted receipt when the process crashes.
-    let journal_path = directory.join("operations.v1.json");
-    let mut journal: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
-    journal["operations"][&receipt.request_id]["state"] = json!("queued");
-    std::fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let database = rusqlite::Connection::open(directory.join("operations.v2.sqlite3")).unwrap();
+    database.execute(
+        "UPDATE operations SET state = 'queued', payload = json_set(payload, '$.state', 'queued') WHERE request_id = ?1",
+        [&receipt.request_id],
+    ).unwrap();
+    drop(database);
     let restarted = HandyApplication::open(directory.clone()).unwrap();
     let retried = restarted.submit(request, Actor::agent()).unwrap();
     assert_eq!(retried.id, receipt.id);
@@ -970,8 +1076,12 @@ async fn interrupted_receipts_are_not_replayed_and_live_owners_cannot_be_duplica
         restarted.runtime.entry("api").status,
         ProcessStatus::Stopped
     );
-    restarted.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    Fixture {
+        directory,
+        app: restarted,
+    }
+    .close()
+    .await;
 }
 
 #[tokio::test]
@@ -1045,7 +1155,7 @@ async fn externally_surviving_service_is_observed_but_recipe_release_does_not_st
         &fixture.app.changes.session_id,
     );
     assert_eq!(direct.err().unwrap().code, "SHUTTING_DOWN");
-    std::fs::remove_dir_all(fixture.directory).unwrap();
+    fixture.close().await;
 }
 
 #[tokio::test]
@@ -1411,10 +1521,9 @@ async fn stale_status_probe_does_not_publish_after_configuration_edit() {
 }
 
 #[tokio::test]
-async fn receipt_failure_before_replacement_has_no_effect_and_after_replacement_is_reconciled() {
+async fn unrecordable_receipt_has_no_effect_and_can_be_retried_after_storage_recovers() {
     let fixture = Fixture::new();
-    let temporary = fixture.directory.join("operations.v1.tmp");
-    std::fs::create_dir(&temporary).unwrap();
+    fixture.app.forbid_receipt_writes(true);
     let request = start_request(&fixture.app, command_target("api"));
     let error = fixture
         .app
@@ -1424,9 +1533,7 @@ async fn receipt_failure_before_replacement_has_no_effect_and_after_replacement_
     assert!(fixture.app.snapshot().operations.is_empty());
     assert!(fixture.app.snapshot().activations.is_empty());
     assert!(!fixture.directory.join("api.starts").exists());
-    std::fs::remove_dir(&temporary).unwrap();
-
-    fixture.app.fail_receipt_sync_after_replace();
+    fixture.app.forbid_receipt_writes(false);
     let receipt = fixture
         .app
         .submit(request.clone(), Actor::desktop())
@@ -1436,6 +1543,96 @@ async fn receipt_failure_before_replacement_has_no_effect_and_after_replacement_
     let retry = fixture.app.submit(request, Actor::desktop()).unwrap();
     assert_eq!(retry.id, receipt.id);
     assert_eq!(fixture.app.snapshot().activations.len(), 1);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn uncertain_receipt_confirms_identity_without_dispatching_effects() {
+    let fixture = Fixture::new();
+    let request = start_request(&fixture.app, command_target("api"));
+    fixture.app.fail_receipt_confirmation_after_commit();
+    let error = fixture
+        .app
+        .submit(request.clone(), Actor::desktop())
+        .unwrap_err();
+    assert_eq!(error.code, "RECEIPT_DURABILITY_UNCERTAIN");
+    assert!(error.message.contains(&request.request_id));
+    let original = fixture.app.operation(&request.request_id).unwrap();
+    let retry = fixture
+        .app
+        .submit(request.clone(), Actor::desktop())
+        .unwrap();
+    assert_eq!(original.id, retry.id);
+    assert_eq!(retry.state, "interrupted");
+    assert!(!fixture.directory.join("api.starts").exists());
+
+    let next = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, command_target("db")),
+            Actor::desktop(),
+        )
+        .unwrap();
+    assert_eq!(finished(&fixture.app, &next).await.state, "succeeded");
+    let Fixture { directory, app } = fixture;
+    shutdown_owner(app, &directory).await;
+    let reopened = HandyApplication::open(directory.clone()).unwrap();
+    let recovered = reopened.submit(request, Actor::desktop()).unwrap();
+    assert_eq!(recovered.id, original.id);
+    assert_eq!(recovered.state, "interrupted");
+    assert!(!directory.join("api.starts").exists());
+    Fixture {
+        directory,
+        app: reopened,
+    }
+    .close()
+    .await;
+}
+
+#[tokio::test]
+async fn live_progress_stays_visible_when_receipt_checkpoint_cannot_be_saved() {
+    let fixture = Fixture::new();
+    edit_command(&fixture, "api", |command| {
+        #[cfg(unix)]
+        let probe = "printf started > checkpoint.starts; while [ ! -f checkpoint.finish ]; do sleep 0.05; done; exit 1";
+        #[cfg(windows)]
+        let probe = "Set-Content checkpoint.starts started; while (!(Test-Path checkpoint.finish)) { Start-Sleep -Milliseconds 50 }; exit 1";
+        command.status_command = Some(probe.into());
+    });
+    let receipt = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, command_target("api")),
+            Actor::desktop(),
+        )
+        .unwrap();
+    wait_started(&fixture.directory, "checkpoint").await;
+    fixture.app.forbid_receipt_writes(true);
+    std::fs::write(fixture.directory.join("checkpoint.finish"), "continue").unwrap();
+    let result = finished(&fixture.app, &receipt).await;
+    assert_eq!(result.state, "succeeded");
+    assert_eq!(result.durable_state.as_deref(), Some("running"));
+    assert_eq!(result.durable_result_count, Some(0));
+    assert_eq!(
+        fixture.app.compact_snapshot().unwrap().operations[0].id,
+        receipt.id
+    );
+
+    fixture.app.forbid_receipt_writes(false);
+    let next = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, command_target("db")),
+            Actor::desktop(),
+        )
+        .unwrap();
+    assert_eq!(finished(&fixture.app, &next).await.state, "succeeded");
+    assert!(fixture
+        .app
+        .operation(&receipt.id)
+        .unwrap()
+        .durable_state
+        .is_none());
     fixture.close().await;
 }
 
@@ -1453,15 +1650,12 @@ async fn legacy_desktop_release_receipt_is_readable_but_ambiguous_retry_conflict
         .unwrap()
         .remove(0);
     finished(&app, &stopped).await;
-    app.shutdown().await;
-    drop(app);
-    let path = directory.join("operations.v1.json");
-    let mut journal: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut journal = legacy_snapshot(&app);
+    shutdown_owner(app, &directory).await;
     let legacy = journal["operations"][&key].as_object_mut().unwrap();
     legacy.remove("originalIntent");
     legacy.insert("target".into(), json!(null));
-    std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    install_legacy_snapshot(&directory, &journal);
     let app = HandyApplication::open(directory.clone()).unwrap();
     assert_eq!(app.operation(&key).unwrap().id, stopped.id);
     assert_eq!(
@@ -1483,4 +1677,160 @@ async fn legacy_desktop_release_receipt_is_readable_but_ambiguous_retry_conflict
     );
     assert_eq!(app.snapshot().operations.len(), 2);
     Fixture { directory, app }.close().await;
+}
+
+#[tokio::test]
+async fn lab_scope_keeps_same_service_processes_and_claims_independent() {
+    let fixture = Fixture::new();
+    let lab = "fixture-secondary";
+    fixture.app.register_fixture_lab(lab);
+    let default_request = start_request(&fixture.app, command_target("db"));
+    let first = fixture
+        .app
+        .submit(default_request.clone(), Actor::desktop())
+        .unwrap();
+    let other_request = start_request(&fixture.app, command_target("db"));
+    let other = fixture
+        .app
+        .submit_in_lab(other_request, Actor::agent(), lab)
+        .unwrap();
+    let shared = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, command_target("db")),
+            Actor::agent(),
+        )
+        .unwrap();
+
+    let first_result = finished(&fixture.app, &first).await;
+    let other_result = finished(&fixture.app, &other).await;
+    let shared_result = finished(&fixture.app, &shared).await;
+    assert_eq!(
+        first_result.results[0].generation_id,
+        shared_result.results[0].generation_id
+    );
+    assert_ne!(
+        first_result.results[0].generation_id,
+        other_result.results[0].generation_id
+    );
+    assert_ne!(
+        first_result.results[0].instance_id,
+        other_result.results[0].instance_id
+    );
+    assert_eq!(
+        fixture
+            .app
+            .submit_in_lab(default_request, Actor::desktop(), lab)
+            .unwrap_err()
+            .code,
+        "IDEMPOTENCY_CONFLICT"
+    );
+    assert_eq!(fixture.app.compact_snapshot().unwrap().activations.len(), 2);
+    let scoped = fixture.app.compact_snapshot_for_lab(lab).unwrap();
+    assert_eq!(scoped.activations.len(), 1);
+    assert_eq!(
+        scoped.activations[0].instance_ids[0],
+        other_result.results[0].instance_id.clone().unwrap()
+    );
+    assert_eq!(scoped.operations.len(), 1);
+    let stop = OperationRequest {
+        request_id: Uuid::new_v4().to_string(),
+        expected_session_id: fixture.app.changes.session_id.clone(),
+        action: Action::Stop,
+        target: None,
+        activation_id: other.activation_id.clone(),
+    };
+    assert_eq!(
+        fixture
+            .app
+            .submit(stop.clone(), Actor::agent())
+            .unwrap_err()
+            .code,
+        "ACTIVATION_NOT_FOUND"
+    );
+    let released = fixture
+        .app
+        .submit_in_lab(stop, Actor::agent(), lab)
+        .unwrap();
+    assert_eq!(
+        finished(&fixture.app, &released).await.results[0].outcome,
+        "stopped"
+    );
+    assert_eq!(
+        fixture.app.runtime.entry("db").status,
+        ProcessStatus::Running
+    );
+    assert_eq!(
+        fixture
+            .app
+            .runtime
+            .entry_instance(&crate::instance::InstanceKey::new(lab, "db"))
+            .status,
+        ProcessStatus::Stopped
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_stale_activation_cannot_retain_a_replacement_generation() {
+    let fixture = Fixture::new();
+    edit_command(&fixture, "api", |command| {
+        #[cfg(unix)]
+        {
+            command.command = "if [ -f api.first ]; then printf started > api.starts; sleep 30; else touch api.first; while [ ! -f api.advance ]; do sleep 0.05; done; fi".into();
+        }
+        #[cfg(windows)]
+        {
+            command.command = "if (Test-Path api.first) { Set-Content api.starts started; Start-Sleep -Seconds 30 } else { New-Item api.first; while (!(Test-Path api.advance)) { Start-Sleep -Milliseconds 50 } }".into();
+        }
+    });
+    let older = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, command_target("api")),
+            Actor::desktop(),
+        )
+        .unwrap();
+    let older = finished(&fixture.app, &older).await;
+    assert_eq!(older.state, "succeeded");
+    std::fs::write(
+        fixture.directory.join("api.advance"),
+        "complete old generation",
+    )
+    .unwrap();
+    timeout(Duration::from_secs(10), async {
+        while fixture.app.runtime.entry("api").status != ProcessStatus::Completed {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let newer = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, command_target("api")),
+            Actor::agent(),
+        )
+        .unwrap();
+    let newer = finished(&fixture.app, &newer).await;
+    wait_started(&fixture.directory, "api").await;
+    assert_ne!(
+        older.results[0].generation_id,
+        newer.results[0].generation_id
+    );
+    let stopped = release(
+        &fixture.app,
+        newer.activation_id.as_deref().unwrap(),
+        Actor::agent(),
+    )
+    .await;
+    assert_eq!(stopped.results[0].outcome, "stopped");
+    let stale = release(
+        &fixture.app,
+        older.activation_id.as_deref().unwrap(),
+        Actor::desktop(),
+    )
+    .await;
+    assert_eq!(stale.results[0].outcome, "already_released");
+    fixture.close().await;
 }

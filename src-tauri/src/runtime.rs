@@ -1,4 +1,5 @@
 use crate::events::Changes;
+use crate::instance::{InstanceKey, DEFAULT_LAB_ID};
 use crate::model::{Config, HandyCommand, Project};
 use crate::security::Environment;
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{timeout, Duration};
+use uuid::Uuid;
 
 const LOG_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 const LINE_LIMIT_BYTES: usize = 64 * 1024;
@@ -31,6 +33,10 @@ pub enum ProcessStatus {
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeEntry {
     pub command_id: String,
+    pub lab_id: String,
+    pub instance_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
     pub status: ProcessStatus,
     pub managed: bool,
     pub cleanup_pending: bool,
@@ -47,6 +53,10 @@ pub struct LogEntry {
     pub sequence: u64,
     pub timestamp: u64,
     pub command_id: String,
+    pub lab_id: String,
+    pub instance_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
     pub stream: LogStream,
     pub text: String,
 }
@@ -78,21 +88,90 @@ enum ChildExit {
     Confirmed,
 }
 
+struct LaunchRecord {
+    generation: Uuid,
+    settings: Arc<LaunchSettings>,
+}
+
+struct LaunchSettings {
+    cwd: PathBuf,
+    command: String,
+    stop_script: Option<String>,
+    status_script: Option<String>,
+    environment: Arc<Environment>,
+}
+
+impl LaunchSettings {
+    fn resolve(command: &HandyCommand, project: &Project, environment: &Arc<Environment>) -> Self {
+        Self {
+            cwd: command_directory(command, project),
+            command: command.command.clone(),
+            stop_script: configured(command.stop_command.as_deref()).map(str::to_owned),
+            status_script: configured(command.status_command.as_deref()).map(str::to_owned),
+            environment: Arc::clone(environment),
+        }
+    }
+
+    fn matches(
+        &self,
+        command: &HandyCommand,
+        project: &Project,
+        environment: &Environment,
+    ) -> bool {
+        self.cwd == command_directory(command, project)
+            && self.command == command.command
+            && self.stop_script.as_deref() == configured(command.stop_command.as_deref())
+            && self.status_script.as_deref() == configured(command.status_command.as_deref())
+            && self.environment.values == environment.values
+    }
+}
+
 #[derive(Clone)]
 struct Cleanup {
-    cwd: PathBuf,
-    script: Option<String>,
-    status_script: Option<String>,
+    settings: Arc<LaunchSettings>,
+    script_completed: bool,
     owned: bool,
     failed: bool,
 }
 
 struct RuntimeState {
-    entries: HashMap<String, RuntimeEntry>,
-    controls: HashMap<String, ProcessControl>,
-    cleanup: HashMap<String, Cleanup>,
-    status_warnings: HashSet<String>,
+    entries: HashMap<InstanceKey, RuntimeEntry>,
+    controls: HashMap<InstanceKey, ProcessControl>,
+    launches: HashMap<InstanceKey, Arc<LaunchRecord>>,
+    cleanup: HashMap<InstanceKey, Cleanup>,
+    releasing: HashSet<InstanceKey>,
+    status_warnings: HashSet<InstanceKey>,
+    probes: HashMap<InstanceKey, u64>,
+    next_probe: u64,
     config_revision: u64,
+}
+
+impl RuntimeState {
+    fn invalidate_probes(&mut self, key: &InstanceKey) {
+        self.probes.insert(key.clone(), self.next_probe);
+    }
+
+    fn is_generation(&self, key: &InstanceKey, generation: Uuid) -> bool {
+        self.launches
+            .get(key)
+            .is_some_and(|launch| launch.generation == generation)
+    }
+}
+
+struct ReleaseGuard<'a> {
+    runtime: &'a RuntimeManager,
+    key: &'a InstanceKey,
+}
+
+impl Drop for ReleaseGuard<'_> {
+    fn drop(&mut self) {
+        self.runtime
+            .state
+            .lock()
+            .unwrap()
+            .releasing
+            .remove(self.key);
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -116,7 +195,11 @@ impl RuntimeManager {
             state: Mutex::new(RuntimeState {
                 entries: HashMap::new(),
                 controls: HashMap::new(),
+                launches: HashMap::new(),
                 cleanup: HashMap::new(),
+                releasing: HashSet::new(),
+                probes: HashMap::new(),
+                next_probe: 1,
                 status_warnings: HashSet::new(),
                 config_revision: 1,
             }),
@@ -143,14 +226,23 @@ impl RuntimeManager {
         &self,
         ids: impl Iterator<Item = &'a String>,
     ) -> (Vec<RuntimeEntry>, crate::events::Change) {
+        self.view_lab(DEFAULT_LAB_ID, ids)
+    }
+
+    pub fn view_lab<'a>(
+        &self,
+        lab_id: &str,
+        ids: impl Iterator<Item = &'a String>,
+    ) -> (Vec<RuntimeEntry>, crate::events::Change) {
         let state = self.state.lock().unwrap();
         let entries = ids
             .map(|id| {
+                let key = InstanceKey::new(lab_id, id);
                 state
                     .entries
-                    .get(id)
+                    .get(&key)
                     .cloned()
-                    .unwrap_or_else(|| stopped_entry(id))
+                    .unwrap_or_else(|| stopped_entry(&key))
             })
             .collect();
         (entries, self.changes.current())
@@ -173,42 +265,77 @@ impl RuntimeManager {
         self.logs.lock().unwrap().next_sequence
     }
 
-    pub async fn shutdown(self: &Arc<Self>, config: Config) {
+    pub async fn shutdown(self: &Arc<Self>, _config: Config) {
+        let managed: Vec<_> = self
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.managed)
+            .map(|(key, _)| key.clone())
+            .collect();
         let mut stops = JoinSet::new();
-        for command in config
-            .commands
-            .values()
-            .filter(|command| self.entry(&command.id).managed)
-        {
-            let Some(project) = config.projects.get(&command.project_id) else {
-                continue;
-            };
+        for key in managed {
             let runtime = Arc::clone(self);
-            let command = command.clone();
-            let project = project.clone();
-            stops.spawn(async move { runtime.release(&command, &project, false).await });
+            stops.spawn(async move { runtime.release_key(&key, None).await });
         }
         while stops.join_next().await.is_some() {}
     }
 
-    // Configuration edits invalidate any probes in flight before publishing their revision.
+    // Configuration edits invalidate any observation in flight before publishing their revision.
     pub fn configuration_changed(&self, revision: u64, invalidated: &[String]) {
         let mut state = self.state.lock().unwrap();
         state.config_revision = revision;
-        for id in invalidated {
-            state.entries.remove(id);
-            state.status_warnings.remove(id);
-        }
+        let active: HashSet<_> = state
+            .launches
+            .keys()
+            .chain(state.releasing.iter())
+            .cloned()
+            .collect();
+        state.entries.retain(|key, _| {
+            active.contains(key) || !invalidated.iter().any(|id| id == key.command_id())
+        });
+        state.status_warnings.retain(|key| {
+            active.contains(key) || !invalidated.iter().any(|id| id == key.command_id())
+        });
+        state.probes.retain(|key, _| {
+            active.contains(key) || !invalidated.iter().any(|id| id == key.command_id())
+        });
         self.changes.notify();
     }
 
     pub async fn refresh_statuses(self: &Arc<Self>, config: &Config, revision: u64) {
-        let mut checks = JoinSet::new();
-        for command in config
+        let (known_probes, frozen_probes) = {
+            let state = self.state.lock().unwrap();
+            let known = state
+                .entries
+                .keys()
+                .filter(|key| key.lab_id() != DEFAULT_LAB_ID)
+                .cloned()
+                .collect::<Vec<_>>();
+            let frozen = state
+                .launches
+                .iter()
+                .filter(|(_, launch)| launch.settings.status_script.is_some())
+                .map(|(key, _)| key.clone())
+                .collect::<HashSet<_>>();
+            (known, frozen)
+        };
+        let defaults = config
             .commands
-            .values()
-            .filter(|command| configured(command.status_command.as_deref()).is_some())
-        {
+            .keys()
+            .map(|id| InstanceKey::default_for(id));
+        let mut checks = JoinSet::new();
+        for key in defaults.chain(known_probes) {
+            let Some(command) = config.commands.get(key.command_id()) else {
+                continue;
+            };
+            if configured(command.status_command.as_deref()).is_none()
+                && !frozen_probes.contains(&key)
+            {
+                continue;
+            }
             let Some(project) = config.projects.get(&command.project_id) else {
                 continue;
             };
@@ -216,14 +343,20 @@ impl RuntimeManager {
             let command = command.clone();
             let project = project.clone();
             checks.spawn(async move {
-                let _ = runtime.refresh_status(&command, &project, revision).await;
+                let _ = runtime
+                    .refresh_status(&key, &command, &project, revision)
+                    .await;
             });
         }
         while checks.join_next().await.is_some() {}
     }
 
-    async fn check_status(&self, script: &str, cwd: PathBuf) -> Result<bool, &'static str> {
-        let mut process = shell_command(&self.environment, script, cwd);
+    async fn check_status(
+        environment: &Environment,
+        script: &str,
+        cwd: PathBuf,
+    ) -> Result<bool, &'static str> {
+        let mut process = shell_command(environment, script, cwd);
         process.stdout(Stdio::null()).stderr(Stdio::null());
         let mut child = process
             .spawn()
@@ -244,43 +377,67 @@ impl RuntimeManager {
 
     async fn refresh_status(
         &self,
+        key: &InstanceKey,
         command: &HandyCommand,
         project: &Project,
         revision: u64,
     ) -> Result<(), String> {
-        let id = &command.id;
-        let Some(script) = configured(command.status_command.as_deref()) else {
-            return Ok(());
-        };
-        {
-            let state = self.state.lock().unwrap();
-            if state.config_revision != revision || state.controls.contains_key(id) {
+        let (launch, probe) = {
+            let mut state = self.state.lock().unwrap();
+            let launch = state.launches.get(key).cloned();
+            if (launch.is_none() && state.config_revision != revision)
+                || state.controls.contains_key(key)
+                || state.releasing.contains(key)
+            {
                 return Ok(());
             }
-        }
-        let result = self
-            .check_status(script, command_directory(command, project))
-            .await;
+            let probe = state.next_probe;
+            state.next_probe += 1;
+            (launch, probe)
+        };
+        let generation = launch.as_ref().map(|launch| launch.generation);
+        let (script, cwd, environment) = match &launch {
+            Some(launch) => (
+                launch.settings.status_script.as_deref(),
+                launch.settings.cwd.clone(),
+                &launch.settings.environment,
+            ),
+            None => (
+                configured(command.status_command.as_deref()),
+                command_directory(command, project),
+                &self.environment,
+            ),
+        };
+        let Some(script) = script else {
+            return Ok(());
+        };
+        let result = Self::check_status(environment, script, cwd).await;
         let mut state = self.state.lock().unwrap();
-        if state.config_revision != revision || state.controls.contains_key(id) {
+        if (generation.is_none() && state.config_revision != revision)
+            || state.probes.get(key).is_some_and(|latest| *latest > probe)
+            || state.launches.get(key).map(|launch| launch.generation) != generation
+            || state.controls.contains_key(key)
+            || state.releasing.contains(key)
+        {
             return Ok(());
         }
+        state.probes.insert(key.clone(), probe);
         match result {
             Ok(running) => {
-                state.status_warnings.remove(id);
+                state.status_warnings.remove(key);
                 let status = if running {
                     ProcessStatus::Running
                 } else {
                     ProcessStatus::Stopped
                 };
-                if state
-                    .entries
-                    .get(id)
-                    .is_none_or(|entry| entry.status != status)
-                {
-                    self.set_status(&mut state, id, status, None);
+                if state.entries.get(key).is_none_or(|entry| {
+                    entry.status != status
+                        || entry.generation_id != generation.map(|id| id.to_string())
+                }) {
+                    self.set_status(&mut state, key, generation, status, None);
                     self.push_log(
-                        id,
+                        key,
+                        generation,
                         LogStream::System,
                         if running {
                             "Status check detected a running service"
@@ -293,8 +450,8 @@ impl RuntimeManager {
                 Ok(())
             }
             Err(error) => {
-                if state.status_warnings.insert(id.clone()) {
-                    self.push_log(id, LogStream::System, error.into());
+                if state.status_warnings.insert(key.clone()) {
+                    self.push_log(key, generation, LogStream::System, error.into());
                 }
                 Err(format!("STATUS_UNAVAILABLE: {error}"))
             }
@@ -306,23 +463,44 @@ impl RuntimeManager {
         command: HandyCommand,
         project: Project,
     ) -> Result<StartDisposition, String> {
+        self.start_instance(&InstanceKey::default_for(&command.id), command, project)
+            .await
+    }
+
+    pub async fn start_instance(
+        self: &Arc<Self>,
+        key: &InstanceKey,
+        command: HandyCommand,
+        project: Project,
+    ) -> Result<StartDisposition, String> {
         let revision = self.state.lock().unwrap().config_revision;
-        self.refresh_status(&command, &project, revision).await?;
+        self.refresh_status(key, &command, &project, revision)
+            .await?;
         let mut state = self.state.lock().unwrap();
-        let id = &command.id;
-        if let Some(cleanup) = state.cleanup.get(id) {
-            if cleanup.failed {
+        if state.releasing.contains(key) {
+            return Err(
+                "CLEANUP_PENDING: wait for the existing release before starting this service"
+                    .into(),
+            );
+        }
+        if let Some(launch) = state.launches.get(key) {
+            if !launch
+                .settings
+                .matches(&command, &project, &self.environment)
+            {
+                return Err(
+                    "INSTANCE_CONFLICT: the running instance uses different launch settings".into(),
+                );
+            }
+            if state.cleanup.get(key).is_some_and(|cleanup| cleanup.failed) {
                 return Err(
                     "CLEANUP_PENDING: retry the existing release before starting this service"
                         .into(),
                 );
             }
-            return Ok(StartDisposition::Managed);
-        }
-        if state.controls.contains_key(id) {
             if state
                 .entries
-                .get(id)
+                .get(key)
                 .is_some_and(|entry| entry.status == ProcessStatus::Failed)
             {
                 return Err(
@@ -331,62 +509,101 @@ impl RuntimeManager {
             }
             return Ok(StartDisposition::Managed);
         }
+        if state.config_revision != revision {
+            return Err(
+                "CONFIG_CHANGED: refresh configuration before starting this service".into(),
+            );
+        }
+        if state.cleanup.contains_key(key) {
+            return Err(
+                "CLEANUP_PENDING: retry the existing desktop release before starting this service"
+                    .into(),
+            );
+        }
         if state
             .entries
-            .get(id)
+            .get(key)
             .is_some_and(|entry| entry.status == ProcessStatus::Running)
         {
             return Ok(StartDisposition::Observed);
         }
 
-        let cwd = command_directory(&command, &project);
-        let mut process = shell_command(&self.environment, &command.command, cwd.clone());
+        let settings = Arc::new(LaunchSettings::resolve(
+            &command,
+            &project,
+            &self.environment,
+        ));
+        state.invalidate_probes(key);
+        state.status_warnings.remove(key);
+        let mut process = shell_command(
+            &settings.environment,
+            &settings.command,
+            settings.cwd.clone(),
+        );
         let mut child = match process.spawn() {
             Ok(child) => child,
             Err(error) => {
-                self.set_status(&mut state, id, ProcessStatus::Failed, None);
-                self.push_log(id, LogStream::System, format!("Could not start: {error}"));
+                self.set_status(&mut state, key, None, ProcessStatus::Failed, None);
+                self.push_log(
+                    key,
+                    None,
+                    LogStream::System,
+                    format!("Could not start: {error}"),
+                );
                 return Err(error.to_string());
             }
         };
         let pid = child
             .id()
             .ok_or_else(|| "The process started without a process id".to_string())?;
+        let generation = Uuid::new_v4();
+        let launch = Arc::new(LaunchRecord {
+            generation,
+            settings,
+        });
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let (stop, stop_receiver) = mpsc::channel(1);
-        let (terminal, terminal_receiver) = tokio::sync::watch::channel(ChildExit::Waiting);
+        let (stop, mut stop_receiver) = mpsc::channel(1);
+        let (terminal, terminal_receiver) = watch::channel(ChildExit::Waiting);
         state.controls.insert(
-            id.clone(),
+            key.clone(),
             ProcessControl {
                 stop,
                 terminal: terminal_receiver,
             },
         );
-        if let Some(script) = configured(command.stop_command.as_deref()) {
+        if launch.settings.stop_script.is_some() {
             state.cleanup.insert(
-                id.clone(),
+                key.clone(),
                 Cleanup {
-                    cwd,
-                    script: Some(script.into()),
-                    status_script: configured(command.status_command.as_deref()).map(str::to_owned),
+                    settings: Arc::clone(&launch.settings),
+                    script_completed: false,
                     owned: true,
                     failed: false,
                 },
             );
         }
-        self.set_status(&mut state, id, ProcessStatus::Running, None);
-        drop(state);
-        self.push_log(
-            id,
-            LogStream::System,
-            format!("Started in {}", project.base_dir),
+        state.launches.insert(key.clone(), Arc::clone(&launch));
+        self.set_status(
+            &mut state,
+            key,
+            Some(generation),
+            ProcessStatus::Running,
+            None,
         );
+        self.push_log(
+            key,
+            Some(generation),
+            LogStream::System,
+            format!("Started in {}", launch.settings.cwd.display()),
+        );
+        drop(state);
 
         if let Some(stdout) = stdout {
             tokio::spawn(read_output(
                 Arc::clone(self),
-                id.clone(),
+                key.clone(),
+                generation,
                 LogStream::Stdout,
                 stdout,
             ));
@@ -394,16 +611,16 @@ impl RuntimeManager {
         if let Some(stderr) = stderr {
             tokio::spawn(read_output(
                 Arc::clone(self),
-                id.clone(),
+                key.clone(),
+                generation,
                 LogStream::Stderr,
                 stderr,
             ));
         }
 
         let runtime = Arc::clone(self);
-        let command_id = command.id;
+        let key = key.clone();
         tokio::spawn(async move {
-            let mut stop_receiver = stop_receiver;
             let (mut was_stopped, mut result) =
                 wait_or_stop(&mut child, pid, &mut stop_receiver).await;
             let status = loop {
@@ -412,28 +629,32 @@ impl RuntimeManager {
                     Err(error) => {
                         {
                             let mut state = runtime.state.lock().unwrap();
-                            if let Some(cleanup) = state.cleanup.get_mut(&command_id) {
+                            if !state.is_generation(&key, generation) {
+                                return;
+                            }
+                            if let Some(cleanup) = state.cleanup.get_mut(&key) {
                                 cleanup.failed = true;
                             }
                             runtime.set_status(
                                 &mut state,
-                                &command_id,
+                                &key,
+                                Some(generation),
                                 ProcessStatus::Failed,
                                 None,
                             );
                             terminal.send_replace(ChildExit::WaitFailed);
+                            runtime.push_log(
+                                &key,
+                                Some(generation),
+                                LogStream::System,
+                                format!("Could not confirm child exit: {error}"),
+                            );
                         }
-                        runtime.push_log(
-                            &command_id,
-                            LogStream::System,
-                            format!("Could not confirm child exit: {error}"),
-                        );
                         if stop_receiver.recv().await.is_none() {
                             return;
                         }
                         was_stopped = true;
-                        // Reuse the child handle. Signal the process tree only after polling
-                        // the handle confirms the child has not exited.
+                        // Signal only after polling the original child handle.
                         result = match child.try_wait() {
                             Ok(Some(status)) => Ok(status),
                             Ok(None) => stop_child(&mut child, pid).await,
@@ -442,46 +663,55 @@ impl RuntimeManager {
                     }
                 }
             };
-            let mut state = runtime.state.lock().unwrap();
-            let was_stopping = state
-                .entries
-                .get(&command_id)
-                .is_some_and(|entry| entry.status == ProcessStatus::Stopping);
-            let (process_status, code, message) = if was_stopped || was_stopping {
-                (ProcessStatus::Stopped, status.code(), "Stopped".into())
-            } else if status.success() {
-                (ProcessStatus::Completed, status.code(), "Completed".into())
-            } else {
-                (
-                    ProcessStatus::Failed,
-                    status.code(),
-                    format!(
-                        "Exited with code {}",
-                        status
-                            .code()
-                            .map_or_else(|| "unknown".into(), |code| code.to_string())
-                    ),
-                )
-            };
-            state.controls.remove(&command_id);
-            if process_status == ProcessStatus::Failed {
-                if let Some(cleanup) = state.cleanup.get_mut(&command_id) {
-                    cleanup.failed = true;
-                }
-            }
-            let status = if process_status == ProcessStatus::Stopped
-                && state.cleanup.contains_key(&command_id)
-            {
-                ProcessStatus::Stopping
-            } else {
-                process_status
-            };
-            runtime.set_status(&mut state, &command_id, status, code);
-            terminal.send_replace(ChildExit::Confirmed);
-            drop(state);
-            runtime.push_log(&command_id, LogStream::System, message);
+            runtime.child_exited(&key, generation, was_stopped, status, &terminal);
         });
         Ok(StartDisposition::Managed)
+    }
+
+    fn child_exited(
+        &self,
+        key: &InstanceKey,
+        generation: Uuid,
+        was_stopped: bool,
+        status: ExitStatus,
+        terminal: &watch::Sender<ChildExit>,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        if !state.is_generation(key, generation) {
+            return;
+        }
+        let code = status.code();
+        let stopping = was_stopped || state.releasing.contains(key);
+        let (process_status, message) = if stopping {
+            (ProcessStatus::Stopped, "Stopped".into())
+        } else if status.success() {
+            (ProcessStatus::Completed, "Completed".into())
+        } else {
+            (
+                ProcessStatus::Failed,
+                format!(
+                    "Exited with code {}",
+                    code.map_or_else(|| "unknown".into(), |code| code.to_string())
+                ),
+            )
+        };
+        state.controls.remove(key);
+        if process_status == ProcessStatus::Failed {
+            if let Some(cleanup) = state.cleanup.get_mut(key) {
+                cleanup.failed = true;
+            }
+        }
+        if !state.cleanup.contains_key(key) && !stopping {
+            state.launches.remove(key);
+        }
+        let status = if stopping && state.cleanup.contains_key(key) {
+            ProcessStatus::Stopping
+        } else {
+            process_status
+        };
+        self.set_status(&mut state, key, Some(generation), status, code);
+        self.push_log(key, Some(generation), LogStream::System, message);
+        terminal.send_replace(ChildExit::Confirmed);
     }
 
     #[cfg(test)]
@@ -495,61 +725,103 @@ impl RuntimeManager {
         project: &Project,
         explicit_desktop: bool,
     ) -> Result<bool, String> {
-        let id = &command.id;
-        let (control, cleanup) = {
+        self.release_instance(
+            &InstanceKey::default_for(&command.id),
+            command,
+            project,
+            explicit_desktop,
+        )
+        .await
+    }
+
+    pub async fn release_instance(
+        &self,
+        key: &InstanceKey,
+        command: &HandyCommand,
+        project: &Project,
+        explicit_desktop: bool,
+    ) -> Result<bool, String> {
+        self.release_key(key, explicit_desktop.then_some((command, project)))
+            .await
+    }
+
+    async fn release_key(
+        &self,
+        key: &InstanceKey,
+        desktop: Option<(&HandyCommand, &Project)>,
+    ) -> Result<bool, String> {
+        let (control, cleanup, generation) = {
             let mut state = self.state.lock().unwrap();
-            if !state.cleanup.contains_key(id)
-                && explicit_desktop
+            if state.releasing.contains(key) {
+                return Err("CLEANUP_PENDING: release is already in progress".into());
+            }
+            if !state.cleanup.contains_key(key)
                 && state
                     .entries
-                    .get(id)
+                    .get(key)
                     .is_some_and(|entry| entry.status == ProcessStatus::Running && !entry.managed)
             {
-                if let Some(script) = configured(command.stop_command.as_deref()) {
-                    state.cleanup.insert(
-                        id.clone(),
-                        Cleanup {
-                            cwd: command_directory(command, project),
-                            script: Some(script.into()),
-                            status_script: configured(command.status_command.as_deref())
-                                .map(str::to_owned),
-                            owned: false,
-                            failed: false,
-                        },
-                    );
+                if let Some((command, project)) = desktop {
+                    if configured(command.stop_command.as_deref()).is_some() {
+                        let settings =
+                            Arc::new(LaunchSettings::resolve(command, project, &self.environment));
+                        state.cleanup.insert(
+                            key.clone(),
+                            Cleanup {
+                                settings,
+                                script_completed: false,
+                                owned: false,
+                                failed: false,
+                            },
+                        );
+                    }
                 }
             }
-            let control = state.controls.get(id).cloned();
+            let control = state.controls.get(key).cloned();
             let cleanup = state
                 .cleanup
-                .get(id)
-                .filter(|cleanup| cleanup.owned || explicit_desktop)
+                .get(key)
+                .filter(|cleanup| cleanup.owned || desktop.is_some())
                 .cloned();
             if control.is_none() && cleanup.is_none() {
                 return Ok(false);
             }
-            self.set_status(&mut state, id, ProcessStatus::Stopping, None);
-            (control, cleanup)
+            let generation = state.launches.get(key).map(|launch| launch.generation);
+            state.releasing.insert(key.clone());
+            state.invalidate_probes(key);
+            self.set_status(&mut state, key, generation, ProcessStatus::Stopping, None);
+            (control, cleanup, generation)
         };
+        let _guard = ReleaseGuard { runtime: self, key };
 
         let mut cleanup_result = Ok(());
         if let Some(cleanup) = &cleanup {
-            if let Some(script) = &cleanup.script {
+            if let Some(script) = cleanup
+                .settings
+                .stop_script
+                .as_deref()
+                .filter(|_| !cleanup.script_completed)
+            {
                 self.push_log(
-                    id,
+                    key,
+                    generation,
                     LogStream::System,
                     "Running configured stop command".into(),
                 );
-                let mut process = shell_command(&self.environment, script, cleanup.cwd.clone());
-                cleanup_result = match self.cleanup_output(id, &mut process).await {
+                let mut process = shell_command(
+                    &cleanup.settings.environment,
+                    script,
+                    cleanup.settings.cwd.clone(),
+                );
+                cleanup_result = match self.cleanup_output(key, generation, &mut process).await {
                     Ok(output) if output.success() => {
                         self.state
                             .lock()
                             .unwrap()
                             .cleanup
-                            .get_mut(id)
+                            .get_mut(key)
                             .unwrap()
-                            .script = None;
+                            .script_completed = true;
                         Ok(())
                     }
                     Ok(_) => Err("Configured stop command failed"),
@@ -563,7 +835,7 @@ impl RuntimeManager {
                         .lock()
                         .unwrap()
                         .cleanup
-                        .get_mut(id)
+                        .get_mut(key)
                         .unwrap()
                         .failed = true;
                 }
@@ -587,19 +859,25 @@ impl RuntimeManager {
             };
             if let Some(error) = error {
                 let mut state = self.state.lock().unwrap();
-                if let Some(cleanup) = state.cleanup.get_mut(id) {
+                if let Some(cleanup) = state.cleanup.get_mut(key) {
                     cleanup.failed = true;
                 }
-                if state.controls.contains_key(id) {
-                    self.set_status(&mut state, id, ProcessStatus::Failed, None);
+                if state.controls.contains_key(key) {
+                    self.set_status(&mut state, key, generation, ProcessStatus::Failed, None);
                 }
                 return Err(error.into());
             }
         }
         if cleanup_result.is_ok() {
             if let Some(cleanup) = &cleanup {
-                if let Some(script) = &cleanup.status_script {
-                    cleanup_result = match self.check_status(script, cleanup.cwd.clone()).await {
+                if let Some(script) = &cleanup.settings.status_script {
+                    cleanup_result = match Self::check_status(
+                        &cleanup.settings.environment,
+                        script,
+                        cleanup.settings.cwd.clone(),
+                    )
+                    .await
+                    {
                         Ok(false) => Ok(()),
                         Ok(true) => Err("Status check still reports a running service"),
                         Err(error) => Err(error),
@@ -610,31 +888,38 @@ impl RuntimeManager {
 
         let mut state = self.state.lock().unwrap();
         if let Err(error) = cleanup_result {
-            if let Some(cleanup) = state.cleanup.get_mut(id) {
+            if let Some(cleanup) = state.cleanup.get_mut(key) {
                 cleanup.failed = true;
             }
-            self.set_status(&mut state, id, ProcessStatus::Failed, None);
-            self.push_log(id, LogStream::System, error.into());
+            self.set_status(&mut state, key, generation, ProcessStatus::Failed, None);
+            self.push_log(key, generation, LogStream::System, error.into());
             return Err(format!("STOP_FAILED: {error}"));
         }
-        state.cleanup.remove(id);
-        self.set_status(&mut state, id, ProcessStatus::Stopped, None);
+        state.cleanup.remove(key);
+        state.launches.remove(key);
+        self.set_status(&mut state, key, generation, ProcessStatus::Stopped, None);
         if cleanup.is_some() {
-            self.push_log(id, LogStream::System, "Configured cleanup completed".into());
+            self.push_log(
+                key,
+                generation,
+                LogStream::System,
+                "Configured cleanup completed".into(),
+            );
         }
         Ok(true)
     }
 
     async fn cleanup_output(
         &self,
-        command_id: &str,
+        key: &InstanceKey,
+        generation: Option<Uuid>,
         process: &mut tokio::process::Command,
     ) -> std::io::Result<ExitStatus> {
         let mut child = process.spawn()?;
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
-        let out = self.capture_output(command_id, LogStream::Stdout, stdout);
-        let err = self.capture_output(command_id, LogStream::Stderr, stderr);
+        let out = self.capture_output(key, generation, LogStream::Stdout, stdout);
+        let err = self.capture_output(key, generation, LogStream::Stderr, stderr);
         let pid = child.id();
         match timeout(Duration::from_secs(8), async {
             let (status, _, _) = tokio::join!(child.wait(), out, err);
@@ -653,45 +938,64 @@ impl RuntimeManager {
         }
     }
 
-    async fn capture_output<R: AsyncRead + Unpin>(&self, id: &str, stream: LogStream, output: R) {
-        bounded_lines(output, |line| self.push_log(id, stream, line)).await;
+    async fn capture_output<R: AsyncRead + Unpin>(
+        &self,
+        key: &InstanceKey,
+        generation: Option<Uuid>,
+        stream: LogStream,
+        output: R,
+    ) {
+        bounded_lines(output, |line| self.push_log(key, generation, stream, line)).await;
     }
 
     pub fn is_active(&self, id: &str) -> bool {
-        let entry = self.entry(id);
-        matches!(
-            entry.status,
-            ProcessStatus::Starting | ProcessStatus::Running | ProcessStatus::Stopping
-        ) || entry.managed
-            || entry.cleanup_pending
+        let state = self.state.lock().unwrap();
+        state.releasing.iter().any(|key| key.command_id() == id)
+            || state.entries.iter().any(|(key, entry)| {
+                key.command_id() == id
+                    && (matches!(
+                        entry.status,
+                        ProcessStatus::Starting | ProcessStatus::Running | ProcessStatus::Stopping
+                    ) || entry.managed
+                        || entry.cleanup_pending)
+            })
     }
 
     pub fn entry(&self, id: &str) -> RuntimeEntry {
+        self.entry_instance(&InstanceKey::default_for(id))
+    }
+
+    pub fn entry_instance(&self, key: &InstanceKey) -> RuntimeEntry {
         self.state
             .lock()
             .unwrap()
             .entries
-            .get(id)
+            .get(key)
             .cloned()
-            .unwrap_or_else(|| stopped_entry(id))
+            .unwrap_or_else(|| stopped_entry(key))
     }
 
     fn set_status(
         &self,
         state: &mut RuntimeState,
-        id: &str,
+        key: &InstanceKey,
+        generation: Option<Uuid>,
         status: ProcessStatus,
         exit_code: Option<i32>,
     ) {
-        let cleanup = state.cleanup.get(id);
-        let running = state.controls.contains_key(id);
+        let cleanup = state.cleanup.get(key);
+        let running = state.controls.contains_key(key);
         let entry = state
             .entries
-            .entry(id.into())
-            .or_insert_with(|| stopped_entry(id));
-        if running && status == ProcessStatus::Running {
+            .entry(key.clone())
+            .or_insert_with(|| stopped_entry(key));
+        if entry.generation_id != generation.map(|id| id.to_string()) {
+            entry.started_at = None;
+        }
+        if running && status == ProcessStatus::Running && entry.started_at.is_none() {
             entry.started_at = Some(now());
         }
+        entry.generation_id = generation.map(|id| id.to_string());
         entry.status = status;
         entry.exit_code = exit_code;
         entry.managed = running || cleanup.is_some_and(|cleanup| cleanup.owned);
@@ -704,11 +1008,17 @@ impl RuntimeManager {
             .lock()
             .unwrap()
             .entries
-            .get(command_id)
+            .get(&InstanceKey::default_for(command_id))
             .map(|entry| entry.status)
     }
 
-    fn push_log(&self, command_id: &str, stream: LogStream, text: String) {
+    fn push_log(
+        &self,
+        key: &InstanceKey,
+        generation: Option<Uuid>,
+        stream: LogStream,
+        text: String,
+    ) {
         let mut text = self.environment.redact(&text);
         if text.len() > LINE_LIMIT_BYTES {
             let mut boundary = LINE_LIMIT_BYTES;
@@ -722,25 +1032,30 @@ impl RuntimeManager {
         let entry = LogEntry {
             sequence: buffer.next_sequence,
             timestamp: now(),
-            command_id: command_id.into(),
+            command_id: key.command_id().into(),
+            lab_id: key.lab_id().into(),
+            instance_id: key.encoded(),
+            generation_id: generation.map(|id| id.to_string()),
             stream,
             text,
         };
         buffer.next_sequence += 1;
-        buffer.bytes += entry.text.len() + entry.command_id.len() + 128;
-        buffer.entries.push_back(entry.clone());
+        buffer.bytes += log_size(&entry);
+        buffer.entries.push_back(entry);
         while buffer.bytes > LOG_LIMIT_BYTES {
             if let Some(removed) = buffer.entries.pop_front() {
-                buffer.bytes = buffer
-                    .bytes
-                    .saturating_sub(removed.text.len() + removed.command_id.len() + 128);
+                buffer.bytes = buffer.bytes.saturating_sub(log_size(&removed));
             }
         }
         drop(buffer);
         self.changes.notify();
     }
 
-    pub fn log_read_snapshot(&self, after: u64) -> (Vec<LogEntry>, u64) {
+    pub fn log_read_snapshot(&self, after: u64) -> (Vec<LogEntry>, u64, u64) {
+        self.log_read_snapshot_lab(DEFAULT_LAB_ID, after)
+    }
+
+    pub fn log_read_snapshot_lab(&self, lab_id: &str, after: u64) -> (Vec<LogEntry>, u64, u64) {
         let buffer = self.logs.lock().unwrap();
         let earliest = buffer
             .entries
@@ -750,10 +1065,11 @@ impl RuntimeManager {
             buffer
                 .entries
                 .iter()
-                .filter(|entry| entry.sequence > after)
+                .filter(|entry| entry.sequence > after && entry.lab_id == lab_id)
                 .cloned()
                 .collect(),
             earliest,
+            buffer.next_sequence.saturating_sub(1),
         )
     }
 
@@ -764,18 +1080,29 @@ impl RuntimeManager {
         max_entries: usize,
         max_bytes: usize,
     ) -> (Vec<LogEntry>, u64, u64, bool, bool) {
-        let snapshot = self.log_read_snapshot(after);
-        Self::read_log_snapshot(&snapshot, after, command_id, max_entries, max_bytes)
+        self.read_logs_lab(DEFAULT_LAB_ID, after, command_id, max_entries, max_bytes)
     }
 
-    pub fn read_log_snapshot(
-        snapshot: &(Vec<LogEntry>, u64),
+    pub fn read_logs_lab(
+        &self,
+        lab_id: &str,
         after: u64,
         command_id: Option<&str>,
         max_entries: usize,
         max_bytes: usize,
     ) -> (Vec<LogEntry>, u64, u64, bool, bool) {
-        let (candidates, earliest) = snapshot;
+        let snapshot = self.log_read_snapshot_lab(lab_id, after);
+        Self::read_log_snapshot(&snapshot, after, command_id, max_entries, max_bytes)
+    }
+
+    pub fn read_log_snapshot(
+        snapshot: &(Vec<LogEntry>, u64, u64),
+        after: u64,
+        command_id: Option<&str>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> (Vec<LogEntry>, u64, u64, bool, bool) {
+        let (candidates, earliest, latest) = snapshot;
         let earliest = *earliest;
         let gap = after.saturating_add(1) < earliest;
         let mut next = after.max(earliest.saturating_sub(1));
@@ -831,6 +1158,9 @@ impl RuntimeManager {
             entries.push(entry);
         }
 
+        if !more {
+            next = next.max(*latest);
+        }
         (entries, next, earliest, more, gap)
     }
 }
@@ -843,9 +1173,12 @@ fn command_directory(command: &HandyCommand, project: &Project) -> PathBuf {
     PathBuf::from(&project.base_dir).join(&command.cwd)
 }
 
-fn stopped_entry(id: &str) -> RuntimeEntry {
+fn stopped_entry(key: &InstanceKey) -> RuntimeEntry {
     RuntimeEntry {
-        command_id: id.into(),
+        command_id: key.command_id().into(),
+        lab_id: key.lab_id().into(),
+        instance_id: key.encoded(),
+        generation_id: None,
         health: "unknown".into(),
         status: ProcessStatus::Stopped,
         managed: false,
@@ -857,11 +1190,18 @@ fn stopped_entry(id: &str) -> RuntimeEntry {
 
 async fn read_output<R: AsyncRead + Unpin>(
     runtime: Arc<RuntimeManager>,
-    command_id: String,
+    key: InstanceKey,
+    generation: Uuid,
     stream: LogStream,
     output: R,
 ) {
-    runtime.capture_output(&command_id, stream, output).await;
+    runtime
+        .capture_output(&key, Some(generation), stream, output)
+        .await;
+}
+
+fn log_size(entry: &LogEntry) -> usize {
+    entry.text.len() + entry.command_id.len() + entry.lab_id.len() + entry.instance_id.len() + 192
 }
 
 // Discard oversized lines completely: splitting them could split a secret and defeat redaction.
@@ -1274,36 +1614,50 @@ mod tests {
         ));
         let project = project();
         let command = command("database", long_running(), Some(cleanup_output()));
+        let key = InstanceKey::default_for(&command.id);
+        let launch = Arc::new(LaunchRecord {
+            generation: Uuid::new_v4(),
+            settings: Arc::new(LaunchSettings::resolve(
+                &command,
+                &project,
+                &runtime.environment,
+            )),
+        });
         let (stop, mut stop_receiver) = mpsc::channel(1);
         let (terminal, terminal_receiver) = watch::channel(ChildExit::Waiting);
         {
             let mut state = runtime.state.lock().unwrap();
             state.controls.insert(
-                command.id.clone(),
+                key.clone(),
                 ProcessControl {
                     stop,
                     terminal: terminal_receiver,
                 },
             );
             state.cleanup.insert(
-                command.id.clone(),
+                key.clone(),
                 Cleanup {
-                    cwd: command_directory(&command, &project),
-                    script: command.stop_command.clone(),
-                    status_script: None,
+                    settings: Arc::clone(&launch.settings),
+                    script_completed: false,
                     owned: true,
                     failed: false,
                 },
             );
-            runtime.set_status(&mut state, &command.id, ProcessStatus::Running, None);
+            state.launches.insert(key.clone(), Arc::clone(&launch));
+            runtime.set_status(
+                &mut state,
+                &key,
+                Some(launch.generation),
+                ProcessStatus::Running,
+                None,
+            );
         }
         let fake_runtime = runtime.clone();
-        let id = command.id.clone();
         let watcher = tokio::spawn(async move {
             stop_receiver.recv().await.unwrap();
             terminal.send_replace(ChildExit::WaitFailed);
             stop_receiver.recv().await.unwrap();
-            fake_runtime.state.lock().unwrap().controls.remove(&id);
+            fake_runtime.state.lock().unwrap().controls.remove(&key);
             terminal.send_replace(ChildExit::Confirmed);
         });
 
@@ -1356,18 +1710,177 @@ mod tests {
         let _ = std::fs::remove_file(marker);
     }
 
+    #[tokio::test]
+    async fn lab_instances_have_independent_processes_and_logs() {
+        let runtime = Arc::new(RuntimeManager::new(
+            Arc::new(Changes::new()),
+            Arc::new(Environment::capture()),
+        ));
+        let default = InstanceKey::default_for("api");
+        let scoped = InstanceKey::new("fixture-secondary", "api");
+        let service = command("api", output_and_wait(), Some(cleanup_output()));
+        let project = project();
+
+        runtime
+            .start_instance(&scoped, service.clone(), project.clone())
+            .await
+            .unwrap();
+        assert_eq!(runtime.entry("api").status, ProcessStatus::Stopped);
+        assert!(runtime.read_logs(0, None, 50, 65536).0.is_empty());
+        runtime
+            .start_instance(&default, service.clone(), project.clone())
+            .await
+            .unwrap();
+        let default_generation = runtime.entry("api").generation_id.unwrap();
+        let scoped_generation = runtime.entry_instance(&scoped).generation_id.unwrap();
+        assert_ne!(default_generation, scoped_generation);
+
+        runtime
+            .start_instance(&default, service.clone(), project.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.entry("api").generation_id.as_deref(),
+            Some(default_generation.as_str())
+        );
+        assert_eq!(runtime.state.lock().unwrap().controls.len(), 2);
+
+        let mut edited_service = service.clone();
+        edited_service.stop_command = Some(completed_command().into());
+        let conflict = runtime
+            .start_instance(&default, edited_service.clone(), project.clone())
+            .await;
+        assert!(matches!(conflict, Err(error) if error.starts_with("INSTANCE_CONFLICT:")));
+
+        runtime
+            .release_instance(&default, &edited_service, &project, false)
+            .await
+            .unwrap();
+        assert_eq!(runtime.entry("api").status, ProcessStatus::Stopped);
+        assert_eq!(
+            runtime.entry_instance(&scoped).status,
+            ProcessStatus::Running
+        );
+        runtime
+            .release_instance(&scoped, &service, &project, false)
+            .await
+            .unwrap();
+
+        for (key, generation) in [(&default, default_generation), (&scoped, scoped_generation)] {
+            let entries = runtime
+                .read_logs_lab(key.lab_id(), 0, Some("api"), 50, 65536)
+                .0;
+            assert!(entries.iter().any(|entry| entry.text == "cleanup"));
+            assert_eq!(
+                entries
+                    .iter()
+                    .filter(|entry| entry.text.starts_with("Started in "))
+                    .count(),
+                1
+            );
+            for entry in entries {
+                assert_eq!(entry.instance_id, key.encoded());
+                assert_eq!(entry.generation_id.as_deref(), Some(generation.as_str()));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn obsolete_probe_and_exit_cannot_change_replacement() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let runtime = Arc::new(RuntimeManager::new(
+            Arc::new(Changes::new()),
+            Arc::new(Environment::capture()),
+        ));
+        let key = InstanceKey::default_for("api");
+        let directory = std::env::temp_dir().join(format!("handy-probe-{}", Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let started = directory.join("started");
+        let finish = directory.join("finish");
+        let mut obsolete = command("api", long_running(), None);
+        obsolete.status_command = Some(format!(
+            "{}; {}; exit 0",
+            create_marker(&started),
+            wait_for_marker(&finish)
+        ));
+        let service = command("api", long_running(), None);
+        let project = project();
+        let status_runtime = runtime.clone();
+        let status_key = key.clone();
+        let status_project = project.clone();
+        let pending_probe = tokio::spawn(async move {
+            status_runtime
+                .refresh_status(&status_key, &obsolete, &status_project, 1)
+                .await
+        });
+        timeout(Duration::from_secs(3), async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        runtime
+            .start_instance(&key, service.clone(), project.clone())
+            .await
+            .unwrap();
+        let previous = runtime.state.lock().unwrap().launches[&key].generation;
+        runtime
+            .release_instance(&key, &service, &project, false)
+            .await
+            .unwrap();
+        runtime
+            .start_instance(&key, service.clone(), project.clone())
+            .await
+            .unwrap();
+        let replacement = runtime.state.lock().unwrap().launches[&key].generation;
+        assert_ne!(previous, replacement);
+
+        std::fs::write(&finish, "").unwrap();
+        pending_probe.await.unwrap().unwrap();
+        let (terminal, receiver) = watch::channel(ChildExit::Waiting);
+        runtime.child_exited(
+            &key,
+            previous,
+            false,
+            ExitStatus::from_raw(1 << 8),
+            &terminal,
+        );
+        assert!(*receiver.borrow() == ChildExit::Waiting);
+        assert_eq!(runtime.entry("api").status, ProcessStatus::Running);
+        assert!(runtime.entry("api").managed);
+        assert_eq!(
+            runtime.entry("api").generation_id.as_deref(),
+            Some(replacement.to_string().as_str())
+        );
+        assert!(runtime
+            .log_snapshot()
+            .iter()
+            .all(|entry| !entry.text.starts_with("Status check detected")
+                && !entry.text.starts_with("Exited with code")));
+
+        runtime
+            .release_instance(&key, &service, &project, false)
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn long_unicode_entry_is_truncated_once_and_advances() {
         let runtime = RuntimeManager::new(
             Arc::new(Changes::new()),
             Arc::new(Environment::from_values(Default::default())),
         );
-        let id = "a".repeat(380);
-        runtime.push_log(&id, LogStream::Stdout, "é\"".repeat(1000));
-        let (entries, cursor, _, _, _) = runtime.read_logs(0, None, 1, 512);
+        let id = InstanceKey::default_for(&"a".repeat(380));
+        runtime.push_log(&id, None, LogStream::Stdout, "é\"".repeat(1000));
+        let (entries, cursor, _, _, _) = runtime.read_logs(0, None, 1, 1024);
         assert_eq!(cursor, 1);
         assert_eq!(entries.len(), 1);
-        assert!(serde_json::to_vec(&entries[0]).unwrap().len() <= 512);
+        assert!(serde_json::to_vec(&entries[0]).unwrap().len() <= 1024);
         assert_eq!(
             entries[0]
                 .text
@@ -1381,10 +1894,20 @@ mod tests {
     fn clearing_logs_returns_the_next_sequence() {
         let runtime =
             RuntimeManager::new(Arc::new(Changes::new()), Arc::new(Environment::capture()));
-        runtime.push_log("api", LogStream::Stdout, "before".into());
+        runtime.push_log(
+            &InstanceKey::default_for("api"),
+            None,
+            LogStream::Stdout,
+            "before".into(),
+        );
 
         let boundary = runtime.clear_logs();
-        runtime.push_log("api", LogStream::Stdout, "after".into());
+        runtime.push_log(
+            &InstanceKey::default_for("api"),
+            None,
+            LogStream::Stdout,
+            "after".into(),
+        );
 
         assert_eq!(boundary, 2);
         assert_eq!(runtime.log_snapshot()[0].sequence, boundary);

@@ -1,6 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { PageHeader } from "../../components/ui";
-import { aggregateStatus, canStop, isLive, type CommonViewProps } from "../../lib/runtime";
+import {
+  aggregateStatus,
+  canStop,
+  DEFAULT_LAB_ID,
+  defaultRuntimeEntry,
+  instanceId,
+  isLive,
+  type CommonViewProps,
+} from "../../lib/runtime";
 import type { LogEntry } from "../../types";
 
 export function RunningView(
@@ -17,17 +25,20 @@ export function RunningView(
   const consoleRef = useRef<HTMLDivElement>(null);
   const followLogs = useRef(true);
   const copyTimer = useRef<number | undefined>(undefined);
+  const loggedInstances = new Set(props.logs.map((log) => log.instanceId));
   const commands = Object.values(props.config.commands).filter(
     (command) =>
-      props.runtime[command.id] || props.logs.some((log) => log.commandId === command.id),
+      defaultRuntimeEntry(props.runtime, command.id) ||
+      loggedInstances.has(instanceId(DEFAULT_LAB_ID, command.id)),
   );
+  const selectedInstance = props.selected ? instanceId(DEFAULT_LAB_ID, props.selected) : null;
   const visibleLogs = props.logs.filter(
     (log) =>
-      (!props.selected || log.commandId === props.selected) &&
+      (!selectedInstance || log.instanceId === selectedInstance) &&
       (!search || log.text.toLowerCase().includes(search.toLowerCase())),
   );
   const lastVisibleSequence = visibleLogs.at(-1)?.sequence;
-  const selectedEntry = props.selected ? props.runtime[props.selected] : undefined;
+  const selectedEntry = selectedInstance ? props.runtime.get(selectedInstance) : undefined;
   const selectedCommand = props.selected ? props.config.commands[props.selected] : undefined;
   const selectedCanStop = canStop(
     selectedEntry?.status,
@@ -35,7 +46,9 @@ export function RunningView(
     selectedEntry?.managed,
     selectedEntry?.cleanupPending,
   );
-  const allStatus = aggregateStatus(commands.map((command) => props.runtime[command.id]?.status))
+  const allStatus = aggregateStatus(
+    commands.map((command) => defaultRuntimeEntry(props.runtime, command.id)?.status),
+  )
     .toLowerCase()
     .replace(" ", "-");
   const followLatest = () => {
@@ -93,7 +106,8 @@ export function RunningView(
             </div>
           </button>
           {commands.map((command) => {
-            const status = props.runtime[command.id]?.status ?? "stopped";
+            const entry = defaultRuntimeEntry(props.runtime, command.id);
+            const status = entry?.status ?? "stopped";
             return (
               <button
                 className={props.selected === command.id ? "selected" : ""}
@@ -104,9 +118,9 @@ export function RunningView(
                 <div>
                   <strong>{command.name}</strong>
                   <small>
-                    {status} · {props.runtime[command.id]?.health ?? "unknown"} health
+                    {status} · {entry?.health ?? "unknown"} health
                     {status === "running"
-                      ? props.runtime[command.id]?.managed
+                      ? entry?.managed
                         ? " · Handy owned"
                         : " · external"
                       : ""}

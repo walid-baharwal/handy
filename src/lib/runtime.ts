@@ -8,14 +8,23 @@ import type {
 } from "../types";
 
 export const LOG_LIMIT_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_LAB_ID = "default";
 const textEncoder = new TextEncoder();
 
 export interface CommonViewProps {
   config: Config;
   activations: Activation[];
-  runtime: Record<string, RuntimeEntry>;
+  runtime: ReadonlyMap<string, RuntimeEntry>;
   onRun: (target: TargetRef) => void;
   onStop: (target: TargetRef) => void;
+}
+
+export function instanceId(labId: string, commandId: string) {
+  return `${textEncoder.encode(labId).length}:${labId}${commandId}`;
+}
+
+export function defaultRuntimeEntry(runtime: CommonViewProps["runtime"], commandId: string) {
+  return runtime.get(instanceId(DEFAULT_LAB_ID, commandId));
 }
 
 export function appendBoundedLogs(
@@ -119,6 +128,7 @@ export function formatError(value: unknown): string {
 export function hasDesktopActivation(target: TargetRef, activations: Activation[]): boolean {
   return activations.some(
     (activation) =>
+      (activation.labId ?? DEFAULT_LAB_ID) === DEFAULT_LAB_ID &&
       activation.actor.kind === "ui" &&
       activation.target.kind === target.kind &&
       activation.target.id === target.id &&

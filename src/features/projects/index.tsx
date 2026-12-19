@@ -5,6 +5,7 @@ import { Empty, Glyph, Modal, PageHeader, Status } from "../../components/ui";
 import {
   aggregateStatus,
   canStop,
+  defaultRuntimeEntry,
   hasDesktopActivation,
   isLive,
   type CommonViewProps,
@@ -55,16 +56,17 @@ export function ProjectsView(
                   .map((id) => props.config.commands[id])
                   .filter(Boolean);
                 const state = aggregateStatus(
-                  commands.map((command) => props.runtime[command.id]?.status),
+                  commands.map((command) => defaultRuntimeEntry(props.runtime, command.id)?.status),
                 );
-                const canStopStack = commands.some((command) =>
-                  canStop(
-                    props.runtime[command.id]?.status,
+                const canStopStack = commands.some((command) => {
+                  const entry = defaultRuntimeEntry(props.runtime, command.id);
+                  return canStop(
+                    entry?.status,
                     command.stopCommand,
-                    props.runtime[command.id]?.managed,
-                    props.runtime[command.id]?.cleanupPending,
-                  ),
-                );
+                    entry?.managed,
+                    entry?.cleanupPending,
+                  );
+                });
                 const owned = hasDesktopActivation(
                   { kind: "project", id: project.id },
                   props.activations,
@@ -131,7 +133,7 @@ export function ProjectsView(
                       </tr>
                     ) : (
                       commands.map((command) => {
-                        const entry = props.runtime[command.id];
+                        const entry = defaultRuntimeEntry(props.runtime, command.id);
                         const status = entry?.status ?? "stopped";
                         const stoppable = canStop(
                           status,

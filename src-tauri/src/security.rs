@@ -60,6 +60,7 @@ impl Environment {
             Value::Object(items) => {
                 items.remove("originalIntent");
                 items.remove("observedServiceIds");
+                items.remove("acquiredGenerations");
                 for (key, value) in items {
                     if matches!(key.as_str(), "projects" | "commands" | "groups")
                         && value.is_object()
@@ -99,13 +100,34 @@ pub fn safe_routing_id(id: &str) -> bool {
     !CREDENTIAL.get_or_init(|| Regex::new(r"(?i)(bearer\s+|://[^/\s]*@|(?:password|passwd|secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key)\s*[:=])").unwrap()).is_match(id)
 }
 
+fn safe_instance_route(id: &str) -> bool {
+    let Some((length, pair)) = id.split_once(':') else {
+        return false;
+    };
+    let Some((lab, command)) = length
+        .parse::<usize>()
+        .ok()
+        .and_then(|length| pair.split_at_checked(length))
+    else {
+        return false;
+    };
+    crate::application::validate_lab(lab).is_ok() && safe_routing_id(command)
+}
+
 pub fn safe_agent_routes(value: &Value) -> bool {
     match value {
         Value::Array(items) => items.iter().all(safe_agent_routes),
         Value::Object(items) => items.iter().all(|(key, value)| {
-            if matches!(
+            if key == "instanceId" {
+                value.as_str().is_some_and(safe_instance_route)
+            } else if key == "instanceIds" {
+                value.as_array().is_some_and(|ids| {
+                    ids.iter()
+                        .all(|id| id.as_str().is_some_and(safe_instance_route))
+                })
+            } else if matches!(
                 key.as_str(),
-                "id" | "projectId" | "commandId" | "activationId"
+                "id" | "projectId" | "commandId" | "activationId" | "labId"
             ) {
                 value
                     .as_str()

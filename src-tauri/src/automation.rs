@@ -1,0 +1,556 @@
+//! Compact automation projections and filter-bound pagination.
+
+use crate::application::{validate_lab, AppError, HandyApplication, Snapshot};
+use crate::instance::DEFAULT_LAB_ID;
+use crate::model::{TargetKind, TargetRef};
+use crate::receipt_store::{HistoryCursor, HistoryFilter};
+use crate::runtime::{LogEntry, RuntimeManager};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{hash_map::DefaultHasher, BTreeMap};
+use std::hash::{Hash, Hasher};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn invalid(message: &str) -> AppError {
+    AppError::new("INVALID_ARGUMENTS", message)
+}
+
+fn cursor_error() -> AppError {
+    AppError::new("INVALID_CURSOR", "The cursor does not match this query")
+}
+
+fn validate_keys(arguments: &Value, allowed: &[&str]) -> Result<(), AppError> {
+    let object = arguments
+        .as_object()
+        .ok_or_else(|| invalid("Expected an options object"))?;
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(invalid("Unsupported query option"));
+    }
+    Ok(())
+}
+
+fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, AppError> {
+    serde_json::from_value(value).map_err(|_| invalid("Invalid query options"))
+}
+
+fn fingerprint(value: impl Hash) -> u64 {
+    // Cursors are scoped to one runtime session and need no cross-version hash stability.
+    let mut hash = DefaultHasher::new();
+    value.hash(&mut hash);
+    hash.finish()
+}
+
+fn verify_id(id: &str) -> Result<(), AppError> {
+    if crate::security::safe_routing_id(id) {
+        Ok(())
+    } else {
+        Err(AppError::new(
+            "UNSAFE_IDENTIFIER",
+            "A saved identifier requires repair in Handy before automation",
+        ))
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListRequest {
+    limit: Option<usize>,
+    cursor: Option<String>,
+    project_id: Option<String>,
+    recipe_id: Option<String>,
+    service_id: Option<String>,
+    status: Option<String>,
+    health: Option<String>,
+    managed: Option<bool>,
+    fields: Option<Vec<String>>,
+    state: Option<String>,
+    target: Option<String>,
+    initiator: Option<String>,
+}
+
+const PAGE: &[&str] = &["compact", "limit", "cursor", "labId"];
+const SERVICES: &[&str] = &[
+    "compact",
+    "labId",
+    "limit",
+    "cursor",
+    "projectId",
+    "recipeId",
+    "serviceId",
+    "status",
+    "health",
+    "managed",
+    "fields",
+];
+const HISTORY: &[&str] = &["limit", "cursor", "state", "target", "initiator", "labId"];
+const FIELDS: &[&str] = &[
+    "id",
+    "instanceId",
+    "commandId",
+    "name",
+    "projectId",
+    "status",
+    "health",
+    "managed",
+    "ownership",
+];
+
+fn scope(arguments: &Value, tool: &str) -> u64 {
+    let mut query = arguments.clone();
+    let query = query.as_object_mut().unwrap();
+    for key in ["compact", "limit", "cursor", "maxEntries", "maxBytes"] {
+        query.remove(key);
+    }
+    fingerprint((tool, Value::Object(query.clone()).to_string()))
+}
+
+fn decode_cursor<'a>(
+    cursor: Option<&'a str>,
+    snapshot: &Snapshot,
+    scope: u64,
+) -> Result<(bool, Option<&'a str>), AppError> {
+    let Some(cursor) = cursor else {
+        return Ok((false, None));
+    };
+    let mut cursor = cursor.splitn(5, ':');
+    if cursor.next() != Some("1") {
+        return Err(cursor_error());
+    }
+    let session = cursor.next().ok_or_else(cursor_error)?;
+    let revision: u64 = cursor
+        .next()
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(cursor_error)?;
+    let bound = cursor
+        .next()
+        .and_then(|text| u64::from_str_radix(text, 16).ok())
+        .ok_or_else(cursor_error)?;
+    let last = cursor
+        .next()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(cursor_error)?;
+    if bound != scope {
+        return Err(cursor_error());
+    }
+    let reset = session != snapshot.session_id || snapshot.config_revision != revision;
+    Ok((reset, (!reset).then_some(last)))
+}
+
+fn cursor(snapshot: &Snapshot, scope: u64, last: &str) -> String {
+    format!(
+        "1:{}:{}:{scope:016x}:{last}",
+        snapshot.session_id, snapshot.config_revision
+    )
+}
+
+fn wrap(snapshot: &Snapshot, data: Value) -> Value {
+    json!({"sessionId":snapshot.session_id,"revision":snapshot.revision,"data":data})
+}
+
+fn status(snapshot: &Snapshot) -> Value {
+    let mut lifecycle = BTreeMap::<String, usize>::from_iter(
+        [
+            "stopped",
+            "starting",
+            "running",
+            "stopping",
+            "completed",
+            "failed",
+        ]
+        .into_iter()
+        .map(|state| (state.to_owned(), 0)),
+    );
+    let mut health = BTreeMap::<&str, usize>::new();
+    for entry in &snapshot.runtime {
+        let state = json!(entry.status);
+        if let Some(state) = state.as_str() {
+            *lifecycle.entry(state.to_owned()).or_default() += 1;
+        }
+        *health.entry(&entry.health).or_default() += 1;
+    }
+    let acquisitions = snapshot
+        .activations
+        .iter()
+        .filter(|activation| {
+            !activation.service_ids.is_empty()
+                && !matches!(activation.state.as_str(), "stopped" | "interrupted")
+        })
+        .count();
+    wrap(
+        snapshot,
+        json!({
+            "configRevision": snapshot.config_revision, "lifecycle": lifecycle, "health": health,
+            "activeAcquisitions": acquisitions,
+        }),
+    )
+}
+
+fn services(snapshot: &Snapshot, request: &ListRequest) -> Result<Vec<Value>, AppError> {
+    if request.fields.as_ref().is_some_and(|fields| {
+        fields.is_empty() || fields.iter().any(|field| !FIELDS.contains(&field.as_str()))
+    }) {
+        return Err(invalid("Unsupported service field"));
+    }
+    if request.status.as_deref().is_some_and(|status| {
+        !matches!(
+            status,
+            "stopped" | "starting" | "running" | "stopping" | "completed" | "failed"
+        )
+    }) {
+        return Err(invalid("Unsupported service status"));
+    }
+    let project = request.project_id.as_deref();
+    let recipe = request.recipe_id.as_deref();
+    let service = request.service_id.as_deref();
+    for (id, exists) in [
+        (
+            project,
+            project.is_none_or(|id| snapshot.config.projects.contains_key(id)),
+        ),
+        (
+            recipe,
+            recipe.is_none_or(|id| snapshot.config.groups.contains_key(id)),
+        ),
+        (
+            service,
+            service.is_none_or(|id| snapshot.config.commands.contains_key(id)),
+        ),
+    ] {
+        if let Some(id) = id {
+            verify_id(id)?;
+        }
+        if !exists {
+            return Err(AppError::new(
+                "TARGET_NOT_FOUND",
+                "A requested exact ID does not exist",
+            ));
+        }
+    }
+    let members = recipe
+        .map(|id| {
+            snapshot.config.resolve(&TargetRef {
+                kind: TargetKind::Group,
+                id: id.into(),
+            })
+        })
+        .transpose()
+        .map_err(|_| invalid("Could not resolve recipe membership"))?;
+    let mut entries = Vec::new();
+    for entry in &snapshot.runtime {
+        let id = &entry.command_id;
+        let Some(definition) = snapshot.config.commands.get(id) else {
+            continue;
+        };
+        if project.is_some_and(|project| project != definition.project_id)
+            || service.is_some_and(|service| service != id)
+            || members
+                .as_ref()
+                .is_some_and(|members| !members.contains(id))
+            || request
+                .health
+                .as_ref()
+                .is_some_and(|health| health != &entry.health)
+            || request
+                .managed
+                .is_some_and(|managed| managed != entry.managed)
+        {
+            continue;
+        }
+        let state = json!(entry.status);
+        if request
+            .status
+            .as_ref()
+            .is_some_and(|status| state != *status)
+        {
+            continue;
+        }
+        let acquisitions = snapshot
+            .activations
+            .iter()
+            .filter(|activation| {
+                !matches!(activation.state.as_str(), "stopped" | "interrupted")
+                    && activation.instance_ids.contains(&entry.instance_id)
+            })
+            .count();
+        let mut item = json!({
+            "id": id, "commandId": id, "instanceId": entry.instance_id, "name": definition.name,
+            "projectId": definition.project_id, "status": state, "health": entry.health,
+            "managed": entry.managed, "ownership": {"managed":entry.managed,"acquisitions":acquisitions},
+        });
+        item.as_object_mut().unwrap().retain(|field, _| {
+            matches!(field.as_str(), "id" | "instanceId" | "commandId" | "status")
+                || request.fields.as_ref().map_or(
+                    matches!(field.as_str(), "name" | "health" | "ownership"),
+                    |fields| fields.contains(field),
+                )
+        });
+        entries.push(item);
+    }
+    Ok(entries)
+}
+
+pub(super) fn read(
+    app: &HandyApplication,
+    tool: &str,
+    arguments: Value,
+) -> Result<Value, AppError> {
+    if tool == "handy_logs" {
+        return logs(app, arguments);
+    }
+    validate_keys(
+        &arguments,
+        match tool {
+            "handy_health" | "handy_snapshot" => &["compact", "labId"],
+            "handy_list_services" => SERVICES,
+            "handy_list_operations" => HISTORY,
+            _ => PAGE,
+        },
+    )?;
+    let lab = match arguments.get("labId") {
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| invalid("labId must be a string"))?,
+        None => DEFAULT_LAB_ID,
+    };
+    let snapshot = app.compact_snapshot_for_lab(lab)?;
+    if tool == "handy_health" {
+        return Ok(status(&snapshot));
+    }
+    if tool == "handy_snapshot" {
+        return serde_json::to_value(snapshot)
+            .map_err(|_| AppError::new("INTERNAL_ERROR", "Could not encode the compact snapshot"));
+    }
+    let scope = scope(&arguments, tool);
+    let request: ListRequest = decode(arguments)?;
+    let limit = request.limit.unwrap_or(50);
+    if !(1..=200).contains(&limit) {
+        return Err(invalid("List limit must be between 1 and 200"));
+    }
+    let (reset, last) = decode_cursor(request.cursor.as_deref(), &snapshot, scope)?;
+    if tool == "handy_list_operations" {
+        let after = last
+            .map(|last| serde_json::from_str::<HistoryCursor>(last).map_err(|_| cursor_error()))
+            .transpose()?;
+        let page = app.operation_history_for_lab(
+            &snapshot.lab_id,
+            after.as_ref(),
+            limit,
+            &HistoryFilter {
+                state: request.state,
+                target: request.target,
+                initiator: request.initiator,
+            },
+        )?;
+        let next = page
+            .next_cursor
+            .map(|next| cursor(&snapshot, scope, &serde_json::to_string(&next).unwrap()));
+        return Ok(wrap(
+            &snapshot,
+            json!({"operations":page.operations,"nextCursor":next,"reset":reset}),
+        ));
+    }
+    let (key, mut items): (_, Vec<Value>) = match tool {
+        "handy_list_projects" => (
+            "projects",
+            snapshot
+                .config
+                .projects
+                .values()
+                .map(|entry| json!({"id":entry.id,"name":entry.name}))
+                .collect(),
+        ),
+        "handy_list_recipes" => (
+            "recipes",
+            snapshot
+                .config
+                .groups
+                .values()
+                .map(|entry| json!({"id":entry.id,"name":entry.name}))
+                .collect(),
+        ),
+        "handy_list_services" => ("services", services(&snapshot, &request)?),
+        "handy_list_activations" => (
+            "activations",
+            snapshot
+                .activations
+                .iter()
+                .filter(|activation| {
+                    !matches!(activation.state.as_str(), "stopped" | "interrupted")
+                })
+                .map(|activation| json!(activation))
+                .collect(),
+        ),
+        _ => return Err(invalid("Unsupported compact view")),
+    };
+    let id = |value: &Value| value["id"].as_str().unwrap().to_owned();
+    items.sort_by_key(&id);
+    if let Some(last) = last {
+        items.retain(|item| id(item).as_str() > last);
+    }
+    let has_more = items.len() > limit;
+    items.truncate(limit);
+    let next = has_more.then(|| cursor(&snapshot, scope, &id(items.last().unwrap())));
+    Ok(wrap(
+        &snapshot,
+        json!({key:items,"nextCursor":next,"reset":reset}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LogQuery {
+    lab_id: Option<String>,
+    command_id: Option<String>,
+    stream: Option<String>,
+    since: Option<String>,
+    contains: Option<String>,
+    cursor: Option<String>,
+    max_entries: Option<usize>,
+    max_bytes: Option<usize>,
+}
+
+fn since_anchor(argument: Option<&str>) -> Result<u64, AppError> {
+    let Some(argument) = argument else {
+        return Ok(0);
+    };
+    if let Ok(date) = chrono::DateTime::parse_from_rfc3339(argument) {
+        return Ok(u64::try_from(date.timestamp_millis()).unwrap_or_default());
+    }
+    let units = [
+        ("ms", 1u64),
+        ("s", 1_000),
+        ("m", 60_000),
+        ("h", 3_600_000),
+        ("d", 86_400_000),
+    ];
+    let duration = units
+        .into_iter()
+        .find_map(|(suffix, millis)| {
+            argument
+                .strip_suffix(suffix)?
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(millis)
+        })
+        .ok_or_else(|| invalid("since must be RFC 3339 or a relative duration such as 5m"))?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    Ok(now.saturating_sub(duration))
+}
+
+fn matches_log(entry: &LogEntry, query: &LogQuery, since: u64) -> bool {
+    entry.timestamp >= since
+        && query
+            .command_id
+            .as_ref()
+            .is_none_or(|id| id == &entry.command_id)
+        && query
+            .stream
+            .as_ref()
+            .is_none_or(|stream| json!(entry.stream) == *stream)
+        && query
+            .contains
+            .as_ref()
+            .is_none_or(|text| entry.text.contains(text))
+}
+
+fn logs(app: &HandyApplication, arguments: Value) -> Result<Value, AppError> {
+    validate_keys(
+        &arguments,
+        &[
+            "compact",
+            "labId",
+            "commandId",
+            "stream",
+            "since",
+            "contains",
+            "cursor",
+            "maxEntries",
+            "maxBytes",
+        ],
+    )?;
+    let scope = scope(&arguments, "handy_logs");
+    let query: LogQuery = decode(arguments)?;
+    let session = &app.changes.session_id;
+    let max_entries = query.max_entries.unwrap_or(50);
+    let max_bytes = query.max_bytes.unwrap_or(16_384);
+    if !(1..=1000).contains(&max_entries) || !(1024..=1_048_576).contains(&max_bytes) {
+        return Err(invalid(
+            "Log limits must be 1–1,000 entries and 1 KiB–1 MiB",
+        ));
+    }
+    if query
+        .stream
+        .as_deref()
+        .is_some_and(|stream| !matches!(stream, "stdout" | "stderr" | "system"))
+    {
+        return Err(invalid("Unsupported log stream"));
+    }
+    if let Some(id) = &query.command_id {
+        verify_id(id)?;
+    }
+    let (reset, after, since) = if let Some(cursor) = query.cursor.as_deref() {
+        let components: Vec<_> = cursor.split(':').collect();
+        let ["1", old_session, sequence, anchor, bound] = components.as_slice() else {
+            return Err(cursor_error());
+        };
+        if u64::from_str_radix(bound, 16).ok() != Some(scope) {
+            return Err(cursor_error());
+        }
+        let sequence = sequence.parse().map_err(|_| cursor_error())?;
+        let anchor = anchor.parse().map_err(|_| cursor_error())?;
+        let reset = *old_session != session;
+        (reset, if reset { 0 } else { sequence }, anchor)
+    } else {
+        (false, 0, since_anchor(query.since.as_deref())?)
+    };
+    if after >= app.runtime.next_log_sequence() {
+        return Err(cursor_error());
+    }
+    let lab = query.lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID);
+    validate_lab(lab)?;
+    let (mut matching, earliest, end) = app.runtime.log_read_snapshot_lab(lab, after);
+    matching.retain(|entry| matches_log(entry, &query, since));
+    let snapshot = (matching, earliest, end);
+    let mut low = 0usize;
+    let mut high = max_bytes;
+    let mut budget = max_bytes;
+    let mut best = None;
+    while low <= high {
+        let (entries, _, earliest, more, gap) =
+            RuntimeManager::read_log_snapshot(&snapshot, after, None, max_entries, budget);
+        let next = snapshot
+            .0
+            .get(entries.len())
+            .map_or(end, |entry| entry.sequence.saturating_sub(1));
+        let cursor = format!("1:{session}:{next}:{since}:{scope:016x}");
+        let page = json!({
+            "entries":entries,"cursor":cursor,"earliestSequence":earliest,"hasMore":more,
+            "gap":gap,"reset":reset,
+        });
+        if serde_json::to_vec(&page).unwrap().len() <= max_bytes {
+            let progress = !more || !entries.is_empty() || next > after;
+            if progress {
+                best = Some(page);
+            }
+            if budget == max_bytes {
+                break;
+            }
+            low = budget + 1;
+        } else if budget == 0 {
+            break;
+        } else {
+            high = budget - 1;
+        }
+        budget = low + (high.saturating_sub(low)) / 2;
+    }
+    let data = best.ok_or_else(|| {
+        AppError::new(
+            "LOG_BUDGET_TOO_SMALL",
+            "The byte budget cannot fit the next entry",
+        )
+    })?;
+    Ok(json!({"sessionId":session,"data":data}))
+}

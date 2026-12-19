@@ -4,7 +4,7 @@ import { NavButton } from "./components/ui";
 import { GroupEditor, GroupsView } from "./features/groups";
 import { ProjectEditor, ProjectsView } from "./features/projects";
 import { RunningView } from "./features/running";
-import { appendBoundedLogs, mergeLogs, formatError } from "./lib/runtime";
+import { appendBoundedLogs, DEFAULT_LAB_ID, mergeLogs, formatError } from "./lib/runtime";
 import type {
   Activation,
   Operation,
@@ -23,6 +23,10 @@ type View = "projects" | "groups" | "running";
 
 const emptyConfig: Config = { schemaVersion: 1, projects: {}, commands: {}, groups: {} };
 const liveStatuses: ProcessStatus[] = ["starting", "running", "stopping"];
+
+function operationInProgress(operation: Operation) {
+  return operation.state === "queued" || operation.state === "running";
+}
 
 export default function App() {
   const [view, setView] = useState<View>("projects");
@@ -67,7 +71,7 @@ export default function App() {
       }
       inFlight = true;
       try {
-        const snapshot = await api.snapshot();
+        const snapshot = await api.compactSnapshot();
         if (disposed) return;
         if (knownSession !== snapshot.sessionId) {
           knownSession = snapshot.sessionId;
@@ -80,7 +84,11 @@ export default function App() {
         setConfig(snapshot.config);
         setRuntime(snapshot.runtime);
         setActivations(snapshot.activations);
-        setOperations(snapshot.operations);
+        setOperations(
+          snapshot.operations.filter(
+            (operation) => (operation.labId ?? DEFAULT_LAB_ID) === DEFAULT_LAB_ID,
+          ),
+        );
         setMcp(snapshot.mcp);
         if (snapshot.startupWarning) setError(snapshot.startupWarning);
         for (let pageNumber = 0; pageNumber < 8; pageNumber += 1) {
@@ -92,7 +100,10 @@ export default function App() {
               page.reset || page.gap
                 ? []
                 : current.filter((entry) => entry.sequence >= page.earliestSequence);
-            const merged = mergeLogs(initial, page.entries);
+            const merged = mergeLogs(
+              initial,
+              page.entries.filter((entry) => entry.labId === DEFAULT_LAB_ID),
+            );
             const [next, bytes] = appendBoundedLogs([], 0, merged);
             logBytes.current = bytes;
             return next;
@@ -137,11 +148,14 @@ export default function App() {
     };
   }, []);
 
-  const runtimeById = useMemo(
-    () => Object.fromEntries(runtime.map((entry) => [entry.commandId, entry])),
+  const runtimeByInstance = useMemo(
+    () => new Map(runtime.map((entry) => [entry.instanceId, entry])),
     [runtime],
   );
-  const runningCount = runtime.filter((entry) => liveStatuses.includes(entry.status)).length;
+  const runningCount = runtime.filter(
+    (entry) => entry.labId === DEFAULT_LAB_ID && liveStatuses.includes(entry.status),
+  ).length;
+  const inProgress = operations.filter(operationInProgress);
 
   function showError(value: unknown) {
     setError(formatError(value));
@@ -231,11 +245,11 @@ export default function App() {
         {!loading && (
           <section className="runtime-panel" aria-label="Shared runtime activity">
             <div className="mcp-controls">
-              <strong>MCP {mcp.enabled ? "enabled" : "disabled"}</strong>
+              <strong>Local automation {mcp.enabled ? "enabled" : "disabled"}</strong>
               <span>
                 {mcp.enabled
-                  ? "Agents connect to this Handy runtime with handy mcp."
-                  : "Enable to let local agents inspect and operate Handy."}
+                  ? "The Handy CLI and MCP can inspect and operate this runtime."
+                  : "Enable to allow access from the Handy CLI and MCP."}
               </span>
               <button
                 disabled={mcpBusy}
@@ -250,7 +264,7 @@ export default function App() {
                   }
                 }}
               >
-                {mcp.enabled ? "Disable access" : "Enable MCP"}
+                {mcp.enabled ? "Disable access" : "Enable local automation"}
               </button>
               {mcp.enabled && (
                 <button
@@ -274,25 +288,15 @@ export default function App() {
               <code className="connection-path">Connection file: {mcp.connectionFile}</code>
             )}
             {activations
-              .filter((activation) => !["stopped", "interrupted"].includes(activation.state))
+              .filter(
+                (activation) =>
+                  (activation.labId ?? DEFAULT_LAB_ID) === DEFAULT_LAB_ID &&
+                  !["stopped", "interrupted"].includes(activation.state),
+              )
               .map((activation) => {
-                const busy = operations.some(
-                  (operation) =>
-                    operation.activationId === activation.id &&
-                    ["queued", "running"].includes(operation.state),
+                const busy = inProgress.some(
+                  (operation) => operation.activationId === activation.id,
                 );
-                const retry =
-                  activation.state === "partial" &&
-                  activation.serviceIds.some((id) =>
-                    operations.some(
-                      (operation) =>
-                        operation.action === "stop" &&
-                        operation.activationId === activation.id &&
-                        operation.results.some(
-                          (result) => result.commandId === id && result.outcome === "failed",
-                        ),
-                    ),
-                  );
                 const targetName =
                   activation.target.kind === "group"
                     ? config.groups[activation.target.id]?.name
@@ -324,7 +328,11 @@ export default function App() {
                         void api.stopActivation(activation.id, sessionId).catch(showError);
                       }}
                     >
-                      {busy ? "In progress…" : retry ? "Retry cleanup" : "Release activation"}
+                      {busy
+                        ? "In progress…"
+                        : activation.retryCleanup
+                          ? "Retry cleanup"
+                          : "Release activation"}
                     </button>
                   </div>
                 );
@@ -338,18 +346,9 @@ export default function App() {
                   ),
                 )}
               >
-                <summary>
-                  Operations ·{" "}
-                  {
-                    operations.filter((operation) =>
-                      ["queued", "running"].includes(operation.state),
-                    ).length
-                  }{" "}
-                  in progress
-                </summary>
+                <summary>Operations · {inProgress.length} in progress</summary>
                 {[...operations]
                   .sort((a, b) => b.createdAt - a.createdAt)
-                  .slice(0, 12)
                   .map((operation) => (
                     <div className="operation-row" key={operation.id}>
                       <span>
@@ -367,7 +366,7 @@ export default function App() {
                         </small>
                       )}
                       {operation.results.map((result) => (
-                        <small key={result.commandId}>
+                        <small key={result.instanceId ?? result.commandId}>
                           {config.commands[result.commandId]?.name ?? result.commandId}:{" "}
                           {result.outcome}
                           {result.message ? ` — ${result.message}` : ""}
@@ -389,7 +388,7 @@ export default function App() {
         ) : view === "projects" ? (
           <ProjectsView
             config={config}
-            runtime={runtimeById}
+            runtime={runtimeByInstance}
             activations={activations}
             onAdd={() => {
               setEditorRevision(configRevision);
@@ -410,7 +409,7 @@ export default function App() {
         ) : view === "groups" ? (
           <GroupsView
             config={config}
-            runtime={runtimeById}
+            runtime={runtimeByInstance}
             activations={activations}
             onAdd={() => {
               setEditorRevision(configRevision);
@@ -427,7 +426,7 @@ export default function App() {
         ) : (
           <RunningView
             config={config}
-            runtime={runtimeById}
+            runtime={runtimeByInstance}
             activations={activations}
             logs={logs}
             selected={selectedLog}

@@ -82,6 +82,46 @@ pub struct LocalEndpoint {
     endpoint: String,
     session_id: String,
     task: JoinHandle<()>,
+    #[cfg(unix)]
+    _socket_directory: Option<SocketDirectory>,
+}
+
+#[cfg(unix)]
+struct SocketDirectory(PathBuf);
+
+#[cfg(unix)]
+impl Drop for SocketDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0.join("runtime.sock"));
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn unix_endpoint(directory: &Path) -> Result<(String, Option<SocketDirectory>), String> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let socket = directory.join("runtime.sock");
+    // The kernel needs space for the terminating NUL in sockaddr_un.sun_path.
+    let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if let Some(path) = socket
+        .to_str()
+        .filter(|path| path.len() < address.sun_path.len())
+    {
+        return Ok((path.into(), None));
+    }
+
+    // TMPDIR may be nested under the same long home path. Create a new private
+    // directory atomically in the system's short, sticky temporary directory.
+    let directory = Path::new("/tmp").join(format!("handy-ipc-{}", Uuid::new_v4().simple()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .map_err(|error| format!("Could not create private IPC socket directory: {error}"))?;
+    let private = SocketDirectory(directory);
+    private_directory(&private.0)?;
+    let socket = private.0.join("runtime.sock").to_str().unwrap().to_owned();
+    Ok((socket, Some(private)))
 }
 
 fn private_directory(path: &Path) -> Result<(), String> {
@@ -151,11 +191,7 @@ impl LocalEndpoint {
             fs::remove_file(&connection_file).map_err(|error| error.to_string())?;
         }
         #[cfg(unix)]
-        let endpoint = directory
-            .join("runtime.sock")
-            .to_str()
-            .ok_or("IPC path must be UTF-8")?
-            .to_owned();
+        let (endpoint, socket_directory) = unix_endpoint(&directory)?;
         #[cfg(windows)]
         let endpoint = format!("handy-{}", Uuid::new_v4());
         #[cfg(unix)]
@@ -218,6 +254,8 @@ impl LocalEndpoint {
             endpoint,
             session_id,
             task,
+            #[cfg(unix)]
+            _socket_directory: socket_directory,
         })
     }
 

@@ -1,0 +1,318 @@
+#![cfg(feature = "core")]
+
+use handy_lib::application::HandyApplication;
+use handy_lib::ipc::LocalEndpoint;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use tokio::process::Command;
+use tokio::time::{timeout, Duration};
+use uuid::Uuid;
+
+struct TempProfile(PathBuf);
+
+impl TempProfile {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("h-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempProfile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn run(connection: Option<&Path>, arguments: &[&str]) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_handy"));
+    if let Some(path) = connection {
+        command.arg("--connection").arg(path);
+    }
+    let child = command.args(arguments).kill_on_drop(true).output();
+    timeout(Duration::from_secs(15), child)
+        .await
+        .expect("Handy CLI did not exit")
+        .expect("Could not launch the Handy CLI test binary")
+}
+
+async fn machine(connection: &Path, arguments: &[&str], exit: i32) -> Value {
+    let output = run(Some(connection), arguments).await;
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(exit), "{stdout}");
+    assert_eq!(stdout.lines().count(), 1);
+    let result: Value = serde_json::from_str(stdout).unwrap();
+    assert_eq!(result["version"], 1);
+    assert_eq!(result["ok"], exit == 0);
+    result
+}
+
+#[tokio::test]
+async fn offline_help_and_machine_errors_do_not_start_the_desktop() {
+    let profile = TempProfile::new();
+    let missing = profile.0.join("does not exist.json");
+
+    let help = run(Some(&missing), &["logs", "--help"]).await;
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--since"));
+    let version = run(Some(&missing), &["--version"]).await;
+    assert!(version.status.success());
+    assert!(String::from_utf8_lossy(&version.stdout).contains(env!("CARGO_PKG_VERSION")));
+
+    let unknown = machine(&missing, &["services", "list", "--wat", "--json"], 2).await;
+    assert_eq!(unknown["error"]["code"], "INVALID_ARGUMENTS");
+    let unavailable = machine(&missing, &["status", "--json"], 3).await;
+    assert_eq!(unavailable["error"]["code"], "HANDY_UNAVAILABLE");
+    assert!(std::fs::read_dir(&profile.0).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn native_cli_uses_same_authenticated_receipts_and_revokes_old_connections() {
+    let profile = TempProfile::new();
+    #[cfg(unix)]
+    let status_script = "sleep 3; exit 1";
+    #[cfg(windows)]
+    let status_script = "Start-Sleep -Seconds 3; exit 1";
+    let config = json!({
+        "schemaVersion": 1,
+        "projects": {"fixture": {
+            "id": "fixture", "name": "CLI Test", "baseDir": profile.0, "commandIds": ["fixture-service"]
+        }},
+        "commands": {"fixture-service": {
+            "id": "fixture-service", "projectId": "fixture", "name": "CLI Test Service",
+            "command": "echo CLI fixture", "cwd": ".", "statusCommand": status_script
+        }},
+        "groups": {}
+    });
+    std::fs::write(
+        profile.0.join("config.v1.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let app = HandyApplication::open(profile.0.clone()).unwrap();
+    let endpoint = LocalEndpoint::start(app.clone(), &profile.0).unwrap();
+    let connection = PathBuf::from(endpoint.set_enabled(true).unwrap().connection_file);
+    let copy_with_spaces = profile.0.join("ipc/connection with spaces.json");
+    std::fs::copy(&connection, &copy_with_spaces).unwrap();
+    let session = &app.changes.session_id;
+    let health = machine(&connection, &["status", "--json"], 0).await;
+    assert_eq!(health["sessionId"], session.as_str());
+    assert!(health["data"]["lifecycle"].is_object());
+    for key in ["operations", "commands", "runtime", "entries"] {
+        assert!(health["data"].get(key).is_none());
+    }
+    let services = machine(
+        &connection,
+        &[
+            "services",
+            "list",
+            "--project",
+            "fixture",
+            "--service",
+            "fixture-service",
+            "--managed",
+            "false",
+            "--fields",
+            "id,name,status",
+            "--json",
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(services["data"]["services"][0]["id"], "fixture-service");
+    assert_eq!(services["data"]["services"][0]["name"], "CLI Test Service");
+    assert!(services["data"]["services"][0].get("health").is_none());
+    let request = Uuid::new_v4().to_string();
+    let missing = machine(
+        &connection,
+        &[
+            "start",
+            "--service",
+            "missing",
+            "--session",
+            session,
+            "--request-id",
+            &request,
+            "--json",
+        ],
+        4,
+    )
+    .await;
+    assert_eq!(missing["error"]["code"], "TARGET_NOT_FOUND");
+
+    let accepted = machine(
+        &copy_with_spaces,
+        &[
+            "start",
+            "--service",
+            "fixture-service",
+            "--session",
+            session,
+            "--request-id",
+            &request,
+            "--json",
+        ],
+        0,
+    )
+    .await;
+    let operation_id = accepted["data"]["operationId"].as_str().unwrap();
+    let activation_id = accepted["data"]["activationId"].as_str().unwrap();
+    assert_eq!(accepted["sessionId"], session.as_str());
+    assert_eq!(accepted["data"]["requestId"], request);
+
+    let timeout_result = machine(
+        &connection,
+        &[
+            "operation",
+            "wait",
+            operation_id,
+            "--timeout",
+            "150ms",
+            "--json",
+        ],
+        6,
+    )
+    .await;
+    assert_eq!(timeout_result["error"]["code"], "WAIT_TIMEOUT");
+    let recovered = machine(&connection, &["operation", "wait", &request, "--json"], 0).await;
+    assert_eq!(recovered["data"]["operationId"], operation_id);
+
+    let filtered = timeout(Duration::from_secs(5), async {
+        loop {
+            let page = machine(
+                &connection,
+                &[
+                    "logs",
+                    "--service",
+                    "fixture-service",
+                    "--stream",
+                    "stdout",
+                    "--contains",
+                    "CLI fixture",
+                    "--limit",
+                    "1",
+                    "--max-bytes",
+                    "1024",
+                    "--json",
+                ],
+                0,
+            )
+            .await;
+            if page["data"]["entries"]
+                .as_array()
+                .is_some_and(|entries| !entries.is_empty())
+            {
+                break page;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Expected a matching fixture log");
+    assert_eq!(filtered["data"]["entries"][0]["text"], "CLI fixture");
+    assert!(serde_json::to_vec(&filtered["data"]).unwrap().len() <= 1024);
+    let cursor = filtered["data"]["cursor"].as_str().unwrap();
+    let wrong_filter = machine(
+        &connection,
+        &["logs", "--stream", "stderr", "--cursor", cursor, "--json"],
+        2,
+    )
+    .await;
+    assert_eq!(wrong_filter["error"]["code"], "INVALID_CURSOR");
+
+    endpoint.set_enabled(true).unwrap();
+    let stale = machine(&copy_with_spaces, &["status", "--json"], 3).await;
+    assert_eq!(stale["error"]["code"], "MCP_ACCESS_DENIED");
+    let replay = machine(
+        &connection,
+        &[
+            "start",
+            "--service",
+            "fixture-service",
+            "--session",
+            session,
+            "--request-id",
+            &request,
+            "--json",
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(replay["data"]["operationId"], operation_id);
+    let conflict = machine(
+        &connection,
+        &[
+            "stop",
+            "--activation",
+            activation_id,
+            "--session",
+            session,
+            "--request-id",
+            &request,
+            "--json",
+        ],
+        4,
+    )
+    .await;
+    assert_eq!(conflict["error"]["code"], "IDEMPOTENCY_CONFLICT");
+
+    let stop_request = Uuid::new_v4().to_string();
+    let released = machine(
+        &connection,
+        &[
+            "stop",
+            "--activation",
+            activation_id,
+            "--session",
+            session,
+            "--request-id",
+            &stop_request,
+            "--wait",
+            "--json",
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(released["data"]["state"], "succeeded");
+    assert_eq!(released["data"]["activationId"], activation_id);
+    assert_ne!(released["data"]["operationId"], operation_id);
+    let first = machine(
+        &connection,
+        &[
+            "operations",
+            "list",
+            "--state",
+            "succeeded",
+            "--limit",
+            "1",
+            "--json",
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(
+        first["data"]["operations"][0]["id"],
+        released["data"]["operationId"]
+    );
+    let history_cursor = first["data"]["nextCursor"].as_str().unwrap();
+    let second = machine(
+        &connection,
+        &[
+            "operations",
+            "list",
+            "--state",
+            "succeeded",
+            "--limit",
+            "1",
+            "--cursor",
+            history_cursor,
+            "--json",
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(second["data"]["operations"][0]["id"], operation_id);
+    assert!(second["data"]["nextCursor"].is_null());
+    drop(endpoint);
+    app.shutdown().await;
+}
