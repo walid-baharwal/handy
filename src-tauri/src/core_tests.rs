@@ -2511,3 +2511,57 @@ async fn a_shared_generation_remains_monitored_until_its_final_release() {
     assert_eq!(fixture.app.runtime.entry("worker").health, "unknown");
     fixture.close().await;
 }
+
+#[tokio::test]
+async fn completed_one_shot_generation_is_shared_until_final_release() {
+    let fixture = Fixture::new();
+    edit_command(&fixture, "db", |command| {
+        #[cfg(unix)]
+        {
+            command.command = "printf 'job\\n' >> db.starts; exit 0".into();
+        }
+        #[cfg(windows)]
+        {
+            command.command = "Add-Content -LiteralPath db.starts -Value job; exit 0".into();
+        }
+    });
+    apply_readiness_policy(
+        &fixture,
+        "db",
+        crate::dependency_graph::ReadinessPolicy {
+            one_shot: true,
+            ..Default::default()
+        },
+    );
+    let mut acquisitions = Vec::new();
+    for actor in [Actor::desktop(), Actor::agent()] {
+        let receipt = fixture
+            .app
+            .submit(start_request(&fixture.app, command_target("db")), actor)
+            .unwrap();
+        let receipt = finished(&fixture.app, &receipt).await;
+        assert_eq!(receipt.state, "succeeded");
+        assert_eq!(
+            receipt.readiness[0].phase,
+            crate::readiness_scheduler::NodePhase::Completed
+        );
+        acquisitions.push(receipt);
+    }
+    assert_eq!(
+        acquisitions[0].results[0].generation_id,
+        acquisitions[1].results[0].generation_id
+    );
+    let launches = std::fs::read_to_string(fixture.directory.join("db.starts")).unwrap();
+    assert_eq!(launches.lines().collect::<Vec<_>>(), ["job"]);
+
+    for (receipt, expected) in acquisitions.iter().zip(["retained", "stopped"]) {
+        let outcome = release(
+            &fixture.app,
+            receipt.activation_id.as_deref().unwrap(),
+            Actor::desktop(),
+        )
+        .await;
+        assert_eq!(outcome.results[0].outcome, expected);
+    }
+    fixture.close().await;
+}

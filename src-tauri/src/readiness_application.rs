@@ -151,9 +151,62 @@ impl HandyApplication {
                 "This activation predates the current Handy runtime",
             ));
         }
-        let readiness = operation
+        let mut readiness = operation
             .as_ref()
-            .map_or(&[][..], |operation| operation.readiness.as_slice());
+            .map_or_else(Vec::new, |operation| operation.readiness.clone());
+        let mut pending_replacement = false;
+        if activation.state != "starting" {
+            for node in graph
+                .nodes
+                .values()
+                .filter(|node| node.kind != NodeKind::Remote)
+            {
+                let entry = self
+                    .runtime
+                    .entry_instance(&InstanceKey::new(lab_id, &node.service_id));
+                let Some(generation_id) = entry.generation_id.as_ref().filter(|generation| {
+                    activation.acquired_generations.get(&node.service_id) == Some(*generation)
+                }) else {
+                    continue;
+                };
+                let Some(observed) = readiness
+                    .iter_mut()
+                    .find(|item| item.service_id == node.service_id)
+                else {
+                    continue;
+                };
+                if observed
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| &evidence.generation_id == generation_id)
+                {
+                    continue;
+                }
+                observed.evidence = Some(LaunchEvidence {
+                    generation_id: generation_id.clone(),
+                    worktree_revision: entry.worktree.map(|worktree| worktree.revision),
+                    image_id: entry.container.map(|container| container.image_id),
+                });
+                observed.elapsed_ms = 0;
+                observed.cause = None;
+                observed.phase = match entry.status {
+                    ProcessStatus::Completed if node.policy.one_shot => NodePhase::Completed,
+                    ProcessStatus::Running
+                        if entry.health == "healthy" && !node.policy.one_shot =>
+                    {
+                        NodePhase::Ready
+                    }
+                    ProcessStatus::Running if entry.health != "unhealthy" => {
+                        pending_replacement = true;
+                        NodePhase::Started
+                    }
+                    _ => {
+                        observed.cause = Some(failure("REPLACEMENT_NOT_READY"));
+                        NodePhase::Failed
+                    }
+                };
+            }
+        }
         let mut result = json!({
             "activationId": activation_id,
             "state": "waiting",
@@ -179,7 +232,10 @@ impl HandyApplication {
                 "A required service did not become usable",
             ));
         } else if let Some(operation) = &operation {
-            if !Data::active_operation(operation) && operation.state != "succeeded" {
+            if !Data::active_operation(operation)
+                && operation.state != "succeeded"
+                && readiness.len() < graph.nodes.len()
+            {
                 result["state"] = json!("failed");
                 result["error"] = json!(operation.error.clone().unwrap_or_else(|| AppError::new(
                     "READINESS_FAILED",
@@ -215,7 +271,7 @@ impl HandyApplication {
             });
             if ready {
                 result["state"] = json!("ready");
-            } else if activation.state != "starting" {
+            } else if activation.state != "starting" && !pending_replacement {
                 result["state"] = json!("failed");
                 result["error"] = json!(AppError::new(
                     "READINESS_FAILED",
@@ -240,10 +296,12 @@ impl HandyApplication {
         }
         let graph = self.plan_graph_inner(data, definitions, target, lab_id, strict)?;
         Ok((isolated
-            || graph
-                .nodes
-                .values()
-                .any(|node| node.policy != ReadinessPolicy::default()))
+            || graph.nodes.values().any(|node| {
+                node.policy != ReadinessPolicy::default()
+                    || data
+                        .readiness_turns
+                        .contains_key(&InstanceKey::new(lab_id, &node.service_id))
+            }))
         .then_some(graph))
     }
 
@@ -480,6 +538,68 @@ impl HandyApplication {
         lock
     }
 
+    async fn wait_for_launch_turn<'a>(
+        &'a self,
+        key: &InstanceKey,
+        activation: &'a str,
+        deadline: TokioInstant,
+    ) -> Result<LaunchTurn<'a>, LaunchFailure> {
+        let mut changes = self.changes.subscribe();
+        loop {
+            let at_front = {
+                let data = self.data.lock().unwrap();
+                let turn = data
+                    .readiness_turns
+                    .get(key)
+                    .filter(|turn| !data.closing && turn.iter().any(|id| id == activation))
+                    .ok_or_else(|| failed_launch("READINESS_CANCELLED"))?;
+                turn.front().is_some_and(|id| id == activation)
+            };
+            if at_front {
+                return Ok(LaunchTurn {
+                    app: self,
+                    key: key.clone(),
+                    activation,
+                });
+            }
+            match tokio::time::timeout_at(deadline, changes.recv()).await {
+                Ok(Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    return Err(failed_launch("READINESS_CANCELLED"))
+                }
+                Err(_) => return Err(failed_launch("OPERATION_DEADLINE")),
+            }
+        }
+    }
+
+    pub(super) fn monitor_replacement(self: &Arc<Self>, key: &InstanceKey) {
+        let entry = self.runtime.entry_instance(key);
+        if !entry.managed || entry.status != ProcessStatus::Running {
+            return;
+        }
+        let Some(generation) = entry.generation_id.as_deref() else {
+            return;
+        };
+        let policy = self
+            .data
+            .lock()
+            .unwrap()
+            .definitions
+            .definitions
+            .readiness
+            .get(key.command_id())
+            .cloned();
+        if let Some(policy) = policy {
+            if let Some(probe) = policy
+                .probe
+                .as_ref()
+                .filter(|probe| !matches!(probe, ReadinessProbe::Remote { .. }))
+            {
+                drop(self.generation_probe(key, generation, probe, policy.timing));
+            }
+        }
+    }
+
     fn generation_probe(
         self: &Arc<Self>,
         key: &InstanceKey,
@@ -548,6 +668,7 @@ impl HandyApplication {
                 if let Some(activation) = data.activations.get_mut(&activation_id) {
                     activation.state = "interrupted".into();
                 }
+                data.finish_readiness_turns(&activation_id);
                 self.checkpoint(&mut data, &operation);
                 return;
             }
@@ -561,53 +682,52 @@ impl HandyApplication {
             receiver
         };
         let budget = TokioInstant::now() + std::time::Duration::from_secs(300);
-        let result = if *cancelled.borrow() {
-            Err(AppError::new(
-                "READINESS_CANCELLED",
-                "The activation was released before launch",
-            ))
-        } else {
-            match tokio::time::timeout_at(
-                budget,
-                self.prepare_readiness_backend(&operation, &graph, cancelled.clone()),
-            )
-            .await
-            {
-                Ok(Ok(backend)) => Ok(readiness_scheduler::execute(
-                    &graph,
-                    Arc::new(backend),
-                    cancelled,
-                    budget,
-                    |result| {
-                        if result.phase == NodePhase::Failed {
-                            if let Some(evidence) = &result.evidence {
-                                self.runtime.mark_first_probe_failure(
-                                    &InstanceKey::new(&operation.lab_id, &result.service_id),
-                                    &evidence.generation_id,
-                                );
-                            }
-                        }
-                        if let Some(previous) = operation
-                            .readiness
-                            .iter_mut()
-                            .find(|item| item.service_id == result.service_id)
-                        {
-                            *previous = result.clone();
-                        } else {
-                            operation.readiness.push(result.clone());
-                        }
-                        self.checkpoint(&mut self.data.lock().unwrap(), &operation);
-                    },
-                )
-                .await),
-                Ok(Err(error)) => Err(error),
-                Err(_) => Err(AppError::new(
-                    "OPERATION_DEADLINE",
-                    "Dependency preflight exceeded its deadline",
+        let prepared = {
+            let mut cancellation = cancelled.clone();
+            tokio::select! {
+                biased;
+                _ = cancellation.wait_for(|released| *released) => Err(AppError::new(
+                    "READINESS_CANCELLED", "The activation was released before launch",
                 )),
+                result = tokio::time::timeout_at(
+                    budget, self.prepare_readiness_backend(&operation, &graph, cancelled.clone()),
+                ) => result.unwrap_or_else(|_| Err(AppError::new(
+                    "OPERATION_DEADLINE", "Dependency preflight exceeded its deadline",
+                ))),
             }
         };
+        let result = match prepared {
+            Ok(backend) => Ok(readiness_scheduler::execute(
+                &graph,
+                Arc::new(backend),
+                cancelled,
+                budget,
+                |result| {
+                    if result.phase == NodePhase::Failed {
+                        if let Some(evidence) = &result.evidence {
+                            self.runtime.mark_first_probe_failure(
+                                &InstanceKey::new(&operation.lab_id, &result.service_id),
+                                &evidence.generation_id,
+                            );
+                        }
+                    }
+                    if let Some(previous) = operation
+                        .readiness
+                        .iter_mut()
+                        .find(|item| item.service_id == result.service_id)
+                    {
+                        *previous = result.clone();
+                    } else {
+                        operation.readiness.push(result.clone());
+                    }
+                    self.checkpoint(&mut self.data.lock().unwrap(), &operation);
+                },
+            )
+            .await),
+            Err(error) => Err(error),
+        };
         let mut data = self.data.lock().unwrap();
+        data.finish_readiness_turns(&activation_id);
         let released = data
             .readiness_cancellations
             .remove(&activation_id)
@@ -696,7 +816,7 @@ impl HandyApplication {
         graph: &ExecutionGraph,
         cancelled: tokio::sync::watch::Receiver<bool>,
     ) -> Result<ApplicationReadiness, AppError> {
-        let (revision, config, selected, probe_slots) = {
+        let (revision, config, selected, probe_slots, launch_slots) = {
             let data = self.data.lock().unwrap();
             let defaults = operation
                 .target
@@ -720,6 +840,7 @@ impl HandyApplication {
                 data.config.clone(),
                 selected,
                 Arc::clone(&data.readiness_probe_slots),
+                Arc::clone(&data.readiness_launch_slots),
             )
         };
         let mut inputs = BTreeMap::new();
@@ -730,6 +851,9 @@ impl HandyApplication {
                     "The activation was released before launch",
                 ));
             }
+            let _slot = launch_slots.acquire().await.map_err(|_| {
+                AppError::new("READINESS_CANCELLED", "The readiness worker is unavailable")
+            })?;
             let input = match graph.nodes[id].kind {
                 NodeKind::Remote => PreparedNode::Remote,
                 NodeKind::Container => {
@@ -809,17 +933,22 @@ impl HandyApplication {
                     }
                 }
             };
-            inputs.insert(id.clone(), input);
+            inputs.insert(
+                id.clone(),
+                input.with_one_shot(graph.nodes[id].policy.one_shot),
+            );
         }
         Ok(ApplicationReadiness {
             app: self.clone(),
             lab_id: operation.lab_id.clone(),
             activation_id: operation.activation_id.clone().unwrap(),
+            operation_id: operation.id.clone(),
             revision,
             config,
             inputs,
             cancelled,
             probe_slots,
+            launch_slots,
         })
     }
 }
@@ -837,15 +966,69 @@ enum PreparedNode {
     Container(Arc<LocalDockerImages>, PreparedImage, ImageArtifactRef),
 }
 
+impl PreparedNode {
+    fn with_one_shot(self, one_shot: bool) -> Self {
+        match self {
+            Self::Process(settings, revision) => {
+                Self::Process(settings.with_one_shot(one_shot), revision)
+            }
+            Self::Worktree(settings, revision) => {
+                Self::Worktree(settings.with_one_shot(one_shot), revision)
+            }
+            Self::IsolatedWorktree(settings, revision, binding) => {
+                Self::IsolatedWorktree(settings.with_one_shot(one_shot), revision, binding)
+            }
+            node => node,
+        }
+    }
+}
+
 struct ApplicationReadiness {
     app: Arc<HandyApplication>,
     lab_id: String,
     activation_id: String,
+    operation_id: String,
     revision: u64,
     config: Config,
     inputs: BTreeMap<String, PreparedNode>,
     cancelled: tokio::sync::watch::Receiver<bool>,
     probe_slots: Arc<tokio::sync::Semaphore>,
+    launch_slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl ApplicationReadiness {
+    async fn revalidate_worktree(
+        &self,
+        key: &InstanceKey,
+        settings: &LaunchSettings,
+        revision: u64,
+        deadline: TokioInstant,
+    ) -> Result<(), LaunchFailure> {
+        let evidence = settings
+            .worktree_evidence()
+            .ok_or_else(|| failed_launch("BINDING_CHANGED"))?;
+        let current = tokio::time::timeout_at(
+            deadline,
+            self.app.prepare_binding(
+                key.command_id(),
+                &evidence.binding_id,
+                revision,
+                &self.operation_id,
+                Some(evidence),
+            ),
+        )
+        .await
+        .map_err(|_| failed_launch("OPERATION_DEADLINE"))?
+        .map_err(|_| failed_launch("BINDING_CHANGED"))?;
+        if *self.cancelled.borrow() {
+            return Err(failed_launch("READINESS_CANCELLED"));
+        }
+        if settings.matches(&current.with_one_shot(settings.one_shot())) {
+            Ok(())
+        } else {
+            Err(failed_launch("BINDING_CHANGED"))
+        }
+    }
 }
 
 impl ReadinessBackend for ApplicationReadiness {
@@ -856,10 +1039,18 @@ impl ReadinessBackend for ApplicationReadiness {
     ) -> ReadinessTask<'a, Result<LaunchAcknowledgement, LaunchFailure>> {
         Box::pin(async move {
             let key = InstanceKey::new(&self.lab_id, &node.service_id);
+            let _turn = self
+                .app
+                .wait_for_launch_turn(&key, &self.activation_id, deadline)
+                .await?;
             let lock = self.app.instance_lifecycle_lock(&key);
             let _guard = tokio::time::timeout_at(deadline, lock.lock())
                 .await
                 .map_err(|_| failed_launch("OPERATION_DEADLINE"))?;
+            let _slot = tokio::time::timeout_at(deadline, self.launch_slots.acquire())
+                .await
+                .map_err(|_| failed_launch("OPERATION_DEADLINE"))?
+                .map_err(|_| failed_launch("READINESS_CANCELLED"))?;
             {
                 let data = self.app.data.lock().unwrap();
                 if *self.cancelled.borrow() || data.closing || data.config_revision != self.revision
@@ -882,18 +1073,32 @@ impl ReadinessBackend for ApplicationReadiness {
                     })
                 }
                 PreparedNode::Process(settings, revision) => {
+                    let (current, current_revision) = self
+                        .app
+                        .runtime
+                        .prepare_process_start(&key, command, project)
+                        .map_err(|_| failed_launch("BINDING_CHANGED"))?;
+                    if revision != current_revision
+                        || !settings.matches(&current.with_one_shot(settings.one_shot()))
+                    {
+                        return Err(failed_launch("BINDING_CHANGED"));
+                    }
                     self.app
                         .runtime
                         .start_prepared_process(&key, settings, revision, command, project)
                         .await
                 }
                 PreparedNode::Worktree(settings, revision) => {
+                    self.revalidate_worktree(&key, &settings, revision, deadline)
+                        .await?;
                     self.app
                         .runtime
                         .start_with_settings(&key, settings, revision, false)
                         .await
                 }
                 PreparedNode::IsolatedWorktree(settings, revision, declaration) => {
+                    self.revalidate_worktree(&key, &settings, revision, deadline)
+                        .await?;
                     self.app
                         .start_isolated_worktree(
                             &key,
@@ -1042,6 +1247,34 @@ impl ReadinessBackend for ApplicationReadiness {
     }
 }
 
+impl Data {
+    pub(super) fn finish_readiness_turns(&mut self, activation: &str) {
+        self.readiness_turns.retain(|_, turn| {
+            turn.retain(|id| id != activation);
+            !turn.is_empty()
+        });
+    }
+}
+
+struct LaunchTurn<'a> {
+    app: &'a HandyApplication,
+    key: InstanceKey,
+    activation: &'a str,
+}
+
+impl Drop for LaunchTurn<'_> {
+    fn drop(&mut self) {
+        let mut data = self.app.data.lock().unwrap();
+        if let Some(turn) = data.readiness_turns.get_mut(&self.key) {
+            turn.retain(|id| id != self.activation);
+            if turn.is_empty() {
+                data.readiness_turns.remove(&self.key);
+            }
+            self.app.changes.notify();
+        }
+    }
+}
+
 async fn probe_once(
     app: &HandyApplication,
     key: &InstanceKey,
@@ -1172,4 +1405,35 @@ fn readiness_undefined() -> AppError {
         "READINESS_UNDEFINED",
         "A required service has no readiness probe or one-shot completion",
     )
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_ready_later_request_waits_for_the_earlier_instance_admission() {
+        let directory = std::env::temp_dir().join(format!("h-{}", Uuid::new_v4().simple()));
+        let app = HandyApplication::open(directory.clone()).unwrap();
+        let key = InstanceKey::default_for("fixture");
+        app.data.lock().unwrap().readiness_turns.insert(
+            key.clone(),
+            std::collections::VecDeque::from(["first".into(), "second".into()]),
+        );
+        let deadline = TokioInstant::now() + std::time::Duration::from_secs(5);
+        let mut later = Box::pin(app.wait_for_launch_turn(&key, "second", deadline));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut later)
+                .await
+                .is_err()
+        );
+        let first = app
+            .wait_for_launch_turn(&key, "first", deadline)
+            .await
+            .unwrap_or_else(|_| panic!("the first admission could not proceed"));
+        drop(first);
+        assert!(later.await.is_ok());
+        assert!(!app.data.lock().unwrap().readiness_turns.contains_key(&key));
+        crate::core_tests::close_profile(app, &directory).await;
+    }
 }
