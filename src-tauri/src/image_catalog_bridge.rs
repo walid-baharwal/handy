@@ -676,7 +676,7 @@ impl HandyApplication {
     }
 
     pub(super) async fn execute_image_operation(
-        &self,
+        self: &Arc<Self>,
         operation: &mut Operation,
         frozen: DurableImageIntent,
     ) {
@@ -739,6 +739,8 @@ impl HandyApplication {
                 .insert(activation.id.clone(), activation);
         }
         self.checkpoint(&mut data, operation);
+        drop(data);
+        self.monitor_replacement(&key);
     }
 
     async fn replace_image(

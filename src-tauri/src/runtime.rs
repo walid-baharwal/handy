@@ -119,6 +119,7 @@ pub(crate) struct LaunchSettings {
     status_script: Option<Invocation>,
     environment: Arc<Environment>,
     worktree: Option<WorktreeEvidence>,
+    one_shot: bool,
 }
 
 impl LaunchSettings {
@@ -132,6 +133,7 @@ impl LaunchSettings {
                 .map(|script| Invocation::Shell(script.into())),
             environment: Arc::clone(environment),
             worktree: None,
+            one_shot: false,
         }
     }
 
@@ -169,6 +171,7 @@ impl LaunchSettings {
                 status_script: execution.status.map(Invocation::Program),
                 environment: Arc::clone(environment),
                 worktree: None,
+                one_shot: false,
             }),
         }
     }
@@ -209,6 +212,7 @@ impl LaunchSettings {
             status_script: launch.status.map(program),
             environment,
             worktree: Some(worktree),
+            one_shot: false,
         }
     }
 
@@ -229,12 +233,26 @@ impl LaunchSettings {
         self.environment.values == other.environment.values
     }
 
-    fn matches(&self, other: &Self) -> bool {
+    pub(crate) fn with_one_shot(mut self, one_shot: bool) -> Self {
+        self.one_shot = one_shot;
+        self
+    }
+
+    pub(crate) fn one_shot(&self) -> bool {
+        self.one_shot
+    }
+
+    pub(crate) fn worktree_evidence(&self) -> Option<&WorktreeEvidence> {
+        self.worktree.as_ref()
+    }
+
+    pub(crate) fn matches(&self, other: &Self) -> bool {
         self.cwd == other.cwd
             && self.command == other.command
             && self.stop_script == other.stop_script
             && self.status_script == other.status_script
             && self.worktree == other.worktree
+            && self.one_shot == other.one_shot
             && self.same_environment(other)
     }
 }
@@ -575,6 +593,9 @@ impl RuntimeManager {
             }
             let launch = state.launches.get(key).cloned();
             if (launch.is_none() && state.config_revision != revision)
+                || launch
+                    .as_ref()
+                    .is_some_and(|launch| launch.settings.one_shot)
                 || state.controls.contains_key(key)
                 || state.releasing.contains(key)
             {
@@ -700,8 +721,11 @@ impl RuntimeManager {
         command: &HandyCommand,
         project: &Project,
     ) -> Result<StartDisposition, String> {
-        self.refresh_status(key, command, project, revision).await?;
-        self.start_with_settings(key, settings, revision, true)
+        let observe_existing = !settings.one_shot;
+        if observe_existing {
+            self.refresh_status(key, command, project, revision).await?;
+        }
+        self.start_with_settings(key, settings, revision, observe_existing)
             .await
     }
 
@@ -747,6 +771,7 @@ impl RuntimeManager {
                 .entries
                 .get(key)
                 .is_some_and(|entry| entry.status == ProcessStatus::Failed)
+                && (!settings.one_shot || state.controls.contains_key(key))
             {
                 return Err(
                     "STOP_FAILED: retry the existing release before starting this service".into(),
@@ -816,7 +841,7 @@ impl RuntimeManager {
                 terminal: terminal_receiver,
             },
         );
-        if launch.settings.stop_script.is_some() {
+        if launch.settings.stop_script.is_some() || launch.settings.one_shot {
             state.cleanup.insert(
                 key.clone(),
                 Cleanup {
@@ -944,7 +969,9 @@ impl RuntimeManager {
         state.controls.remove(key);
         if process_status == ProcessStatus::Failed {
             if let Some(cleanup) = state.cleanup.get_mut(key) {
-                cleanup.failed = true;
+                if !cleanup.settings.one_shot {
+                    cleanup.failed = true;
+                }
             }
         }
         if !state.cleanup.contains_key(key) && !stopping {
@@ -1146,7 +1173,12 @@ impl RuntimeManager {
         }
         if cleanup_result.is_ok() {
             if let Some(cleanup) = &cleanup {
-                if let Some(script) = &cleanup.settings.status_script {
+                if let Some(script) = cleanup
+                    .settings
+                    .status_script
+                    .as_ref()
+                    .filter(|_| !cleanup.settings.one_shot)
+                {
                     cleanup_result = match Self::check_status(
                         &cleanup.settings.environment,
                         script,

@@ -303,6 +303,8 @@ struct Data {
     readiness_locks: std::collections::HashMap<InstanceKey, std::sync::Weak<AsyncMutex<()>>>,
     readiness_cancellations: BTreeMap<String, tokio::sync::watch::Sender<bool>>,
     readiness_probe_slots: Arc<tokio::sync::Semaphore>,
+    readiness_launch_slots: Arc<tokio::sync::Semaphore>,
+    readiness_turns: std::collections::HashMap<InstanceKey, std::collections::VecDeque<String>>,
     readiness_monitors:
         std::collections::HashMap<(InstanceKey, String), readiness_application::ProbeWatch>,
     config: Config,
@@ -490,6 +492,8 @@ impl HandyApplication {
                 readiness_locks: std::collections::HashMap::new(),
                 readiness_cancellations: BTreeMap::new(),
                 readiness_probe_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+                readiness_launch_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+                readiness_turns: std::collections::HashMap::new(),
                 readiness_monitors: std::collections::HashMap::new(),
                 config: loaded.document.compatibility_view(),
                 config_revision: revision,
@@ -1374,19 +1378,24 @@ impl HandyApplication {
             return Err(error);
         }
         if let Some(activation) = new_activation {
-            if activation.readiness_graph.is_some() {
+            if let Some(graph) = &activation.readiness_graph {
                 data.readiness_cancellations
                     .insert(activation.id.clone(), tokio::sync::watch::channel(false).0);
+                for id in &graph.start_order {
+                    data.readiness_turns
+                        .entry(InstanceKey::new(&activation.lab_id, id))
+                        .or_default()
+                        .push_back(activation.id.clone());
+                }
             }
             data.activations.insert(activation.id.clone(), activation);
         }
         if operation.action == Action::Stop {
-            if let Some(sender) = operation
-                .activation_id
-                .as_ref()
-                .and_then(|id| data.readiness_cancellations.get(id))
-            {
-                sender.send_replace(true);
+            if let Some(id) = &operation.activation_id {
+                if let Some(sender) = data.readiness_cancellations.get(id) {
+                    sender.send_replace(true);
+                    data.finish_readiness_turns(id);
+                }
             }
         }
         data.operations
@@ -2442,10 +2451,12 @@ impl HandyApplication {
         }
         if replacement.is_ok() {
             if let Some(id) = plan.binding_id {
-                data.binding_overrides.insert(plan.key, id);
+                data.binding_overrides.insert(plan.key.clone(), id);
             }
         }
         self.checkpoint(&mut data, operation);
+        drop(data);
+        self.monitor_replacement(&plan.key);
     }
 
     async fn replace_binding_generation(
@@ -2478,6 +2489,7 @@ impl HandyApplication {
             }
             None => previous.clone(),
         };
+        let next = next.with_one_shot(previous.one_shot());
         next.preflight_existing()
             .map_err(|error| AppError::new("BINDING_INVALID", error))?;
         {
@@ -2531,6 +2543,7 @@ impl HandyApplication {
             .await
             .ok()
             .filter(|candidate| candidate.same_environment(&previous))
+            .map(|candidate| candidate.with_one_shot(previous.one_shot()))
         } else {
             previous.preflight_existing().ok().map(|()| previous)
         };
