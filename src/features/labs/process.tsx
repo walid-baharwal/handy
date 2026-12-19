@@ -2,17 +2,26 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Modal } from "../../components/ui";
 import { formatError } from "../../lib/runtime";
-import type { ExecutionBinding } from "../../types";
+import type { Config, ExecutionBinding } from "../../types";
+import type { ReadinessPolicy } from "../readiness/types";
 
 interface PortBinding {
   variable: string;
   request: { name: string; address: string; port: number; transport: "tcp" | "udp" };
 }
 
+interface DependencyPortBinding {
+  serviceId: string;
+  portName: string;
+  hostVariable: string;
+  portVariable: string;
+}
+
 interface ProcessBinding {
   worktreeBindingId: string;
   dataVariable: string;
   ports: PortBinding[];
+  dependencyPorts?: DependencyPortBinding[];
 }
 
 interface ProcessSettings {
@@ -31,19 +40,35 @@ interface Props {
   serviceId: string;
   serviceName: string;
   sessionId: string;
+  configRevision: number;
+  commands: Config["commands"];
   worktrees: ExecutionBinding[];
   onClose: () => void;
 }
 
 export function LabProcessSettings(props: Props) {
-  const [settings, setSettings] = useState<ProcessSettings>();
+  const [loaded, setLoaded] = useState<{
+    settings: ProcessSettings;
+    dependencies: string[];
+    configRevision: number;
+  }>();
   const [error, setError] = useState("");
   const { labId, serviceId } = props;
   useEffect(() => {
     let disposed = false;
-    void invoke<ProcessSettings>("get_lab_process_settings", { labId, serviceId }).then(
-      (result) => {
-        if (!disposed) setSettings(result);
+    void Promise.all([
+      invoke<ProcessSettings>("get_lab_process_settings", { labId, serviceId }),
+      invoke<{ policy: ReadinessPolicy; configRevision: number }>("get_readiness_settings", {
+        serviceId,
+      }),
+    ]).then(
+      ([settings, { policy, configRevision }]) => {
+        if (!disposed)
+          setLoaded({
+            settings,
+            dependencies: policy.dependencies.map((dependency) => dependency.serviceId),
+            configRevision,
+          });
       },
       (cause: unknown) => {
         if (!disposed) setError(formatError(cause));
@@ -54,7 +79,7 @@ export function LabProcessSettings(props: Props) {
     };
   }, [labId, serviceId]);
 
-  if (settings) return <LabProcessForm {...props} settings={settings} />;
+  if (loaded) return <LabProcessForm {...props} loaded={loaded} />;
   return (
     <Modal title="Lab process resources" subtitle={props.serviceName} onClose={props.onClose}>
       <form>
@@ -69,15 +94,21 @@ function LabProcessForm({
   serviceId,
   serviceName,
   sessionId,
+  configRevision,
+  commands,
   worktrees,
   onClose,
-  settings,
-}: Props & { settings: ProcessSettings }) {
+  loaded,
+}: Props & {
+  loaded: { settings: ProcessSettings; dependencies: string[]; configRevision: number };
+}) {
+  const { settings, dependencies } = loaded;
   const [binding, setBinding] = useState(settings.binding ?? emptyBinding);
   const [initialSession] = useState(sessionId);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const stale = initialSession !== sessionId;
+  const stale = initialSession !== sessionId || loaded.configRevision !== configRevision;
+  const dependencyPorts = binding.dependencyPorts ?? [];
 
   function updatePort(index: number, patch: Partial<PortBinding>) {
     setBinding((current) => ({
@@ -86,9 +117,22 @@ function LabProcessForm({
     }));
   }
 
+  function updateDependencyPort(index: number, patch: Partial<DependencyPortBinding>) {
+    setBinding((current) => ({
+      ...current,
+      dependencyPorts: (current.dependencyPorts ?? []).map((port, i) =>
+        i === index ? { ...port, ...patch } : port,
+      ),
+    }));
+  }
+
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     if (busy || stale || !binding.worktreeBindingId) return;
+    if (dependencyPorts.some((port) => !dependencies.includes(port.serviceId))) {
+      setError("Choose a declared dependency for every dependency port.");
+      return;
+    }
     setError("");
     setBusy(true);
     try {
@@ -124,7 +168,11 @@ function LabProcessForm({
             <span>{error}</span>
           </div>
         )}
-        {stale && <p role="status">The runtime session changed. Reopen these lab settings.</p>}
+        {stale && (
+          <p role="status">
+            The runtime session or definitions changed. Reopen these lab settings.
+          </p>
+        )}
         <label>
           Lab worktree
           <select
@@ -244,6 +292,106 @@ function LabProcessForm({
               aria-label={`Remove port ${index + 1}`}
               onClick={() =>
                 setBinding({ ...binding, ports: binding.ports.filter((_, i) => i !== index) })
+              }
+            >
+              ×
+            </button>
+          </div>
+        ))}
+        <div className="form-section-head">
+          <div>
+            <strong>Dependency ports</strong>
+            <small>
+              Handy supplies the selected dependency’s host and allocated port in these variables.
+            </small>
+          </div>
+          <button
+            type="button"
+            disabled={dependencies.length === 0 || dependencyPorts.length >= 32}
+            onClick={() =>
+              setBinding({
+                ...binding,
+                dependencyPorts: [
+                  ...dependencyPorts,
+                  { serviceId: "", portName: "", hostVariable: "", portVariable: "" },
+                ],
+              })
+            }
+          >
+            Add dependency port
+          </button>
+        </div>
+        {dependencies.length === 0 && (
+          <p>Declare service dependencies in Readiness to map their ports here.</p>
+        )}
+        {dependencyPorts.map((port, index) => (
+          <div className="command-editor" key={index}>
+            <div className="fields">
+              <div className="split-fields">
+                <label>
+                  Provider service
+                  <select
+                    required
+                    value={dependencies.includes(port.serviceId) ? port.serviceId : ""}
+                    onChange={(event) =>
+                      updateDependencyPort(index, { serviceId: event.target.value, portName: "" })
+                    }
+                  >
+                    <option value="">Choose a declared dependency</option>
+                    {dependencies.map((id) => (
+                      <option key={id} value={id}>
+                        {commands[id]?.name ?? id}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Provider port name
+                  <input
+                    required
+                    value={port.portName}
+                    onChange={(event) =>
+                      updateDependencyPort(index, { portName: event.target.value })
+                    }
+                  />
+                </label>
+              </div>
+              <div className="split-fields">
+                <label>
+                  Provider host variable
+                  <input
+                    required
+                    pattern="[A-Z_][A-Z0-9_]*"
+                    value={port.hostVariable}
+                    onChange={(event) =>
+                      updateDependencyPort(index, { hostVariable: event.target.value })
+                    }
+                    placeholder="DB_HOST"
+                  />
+                </label>
+                <label>
+                  Provider port variable
+                  <input
+                    required
+                    pattern="[A-Z_][A-Z0-9_]*"
+                    value={port.portVariable}
+                    onChange={(event) =>
+                      updateDependencyPort(index, { portVariable: event.target.value })
+                    }
+                    placeholder="DB_PORT"
+                  />
+                </label>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="icon-danger"
+              aria-label={`Remove dependency port ${index + 1}`}
+              onClick={() =>
+                setBinding({
+                  ...binding,
+                  dependencyPorts: dependencyPorts.filter((_, i) => i !== index),
+                })
               }
             >
               ×
