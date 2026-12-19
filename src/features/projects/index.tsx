@@ -27,6 +27,7 @@ export function ProjectsView(
     onLogs: (id: string) => void;
     pendingTrust: ReadonlySet<string>;
     onReviewTrust: (id: string) => void;
+    onBindings: (id: string) => void;
   },
 ) {
   const projects = Object.values(props.config.projects);
@@ -171,6 +172,7 @@ export function ProjectsView(
                               <button title="View logs" onClick={() => props.onLogs(command.id)}>
                                 Logs
                               </button>
+                              <button onClick={() => props.onBindings(command.id)}>Bindings</button>
                               {props.pendingTrust.has(command.id) ? (
                                 <button onClick={() => props.onReviewTrust(command.id)}>
                                   Review execution

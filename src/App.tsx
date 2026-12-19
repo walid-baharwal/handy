@@ -1,11 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { NavButton } from "./components/ui";
+import { BindingPicker } from "./features/bindings";
 import { TrustReview } from "./features/definitions/trust";
 import { GroupEditor, GroupsView } from "./features/groups";
 import { ProjectEditor, ProjectsView } from "./features/projects";
 import { RunningView } from "./features/running";
-import { appendBoundedLogs, DEFAULT_LAB_ID, mergeLogs, formatError } from "./lib/runtime";
+import {
+  appendBoundedLogs,
+  DEFAULT_LAB_ID,
+  instanceId,
+  mergeLogs,
+  formatError,
+} from "./lib/runtime";
 import type {
   Activation,
   Operation,
@@ -41,6 +48,7 @@ export default function App() {
   const [projectEditor, setProjectEditor] = useState<Project | "new" | null>(null);
   const [groupEditor, setGroupEditor] = useState<Group | "new" | null>(null);
   const [trustReview, setTrustReview] = useState<string | null>(null);
+  const [bindingServiceId, setBindingServiceId] = useState<string | null>(null);
   const [pendingTrust, setPendingTrust] = useState<ReadonlySet<string>>(new Set());
   const [selectedLog, setSelectedLog] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -444,6 +452,7 @@ export default function App() {
             onStop={stop}
             pendingTrust={pendingTrust}
             onReviewTrust={setTrustReview}
+            onBindings={setBindingServiceId}
             onLogs={(id) => {
               setSelectedLog(id);
               setView("running");
@@ -526,6 +535,17 @@ export default function App() {
           sessionId={sessionId}
           configRevision={configRevision}
           onClose={() => setTrustReview(null)}
+        />
+      )}
+      {bindingServiceId && config.commands[bindingServiceId] && (
+        <BindingPicker
+          key={bindingServiceId}
+          command={config.commands[bindingServiceId]}
+          runtime={runtimeByInstance.get(instanceId(DEFAULT_LAB_ID, bindingServiceId))}
+          recipes={Object.values(config.groups)}
+          configRevision={configRevision}
+          sessionId={sessionId}
+          onClose={() => setBindingServiceId(null)}
         />
       )}
     </div>

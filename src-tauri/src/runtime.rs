@@ -1,5 +1,7 @@
+use crate::bindings::WorktreeEvidence;
 use crate::definitions::{Program, RuntimeDefinition};
 use crate::events::Changes;
+use crate::execution_bindings::worktree::FrozenLaunch;
 use crate::instance::{InstanceKey, DEFAULT_LAB_ID};
 use crate::model::{Config, HandyCommand, Project};
 use crate::security::Environment;
@@ -38,6 +40,8 @@ pub struct RuntimeEntry {
     pub instance_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeEvidence>,
     pub status: ProcessStatus,
     pub managed: bool,
     pub cleanup_pending: bool,
@@ -101,12 +105,13 @@ enum Invocation {
 }
 
 #[derive(Clone)]
-struct LaunchSettings {
+pub(crate) struct LaunchSettings {
     cwd: PathBuf,
     command: Invocation,
     stop_script: Option<Invocation>,
     status_script: Option<Invocation>,
     environment: Arc<Environment>,
+    worktree: Option<WorktreeEvidence>,
 }
 
 impl LaunchSettings {
@@ -119,6 +124,7 @@ impl LaunchSettings {
             status_script: configured(command.status_command.as_deref())
                 .map(|script| Invocation::Shell(script.into())),
             environment: Arc::clone(environment),
+            worktree: None,
         }
     }
 
@@ -155,8 +161,51 @@ impl LaunchSettings {
                 stop_script: execution.cleanup.map(Invocation::Program),
                 status_script: execution.status.map(Invocation::Program),
                 environment: Arc::clone(environment),
+                worktree: None,
             }),
         }
+    }
+
+    pub(crate) fn for_worktree(
+        launch: FrozenLaunch,
+        worktree: WorktreeEvidence,
+        environment: Arc<Environment>,
+    ) -> Self {
+        let program = |program: crate::execution_bindings::worktree::Program| {
+            Invocation::Program(Program {
+                executable: program.executable.to_string_lossy().into_owned(),
+                args: program
+                    .args
+                    .into_iter()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect(),
+            })
+        };
+        Self {
+            cwd: launch.cwd,
+            command: program(launch.start),
+            stop_script: launch.cleanup.map(program),
+            status_script: launch.status.map(program),
+            environment,
+            worktree: Some(worktree),
+        }
+    }
+
+    pub(crate) fn preflight_existing(&self) -> Result<(), String> {
+        if !self.cwd.is_dir() {
+            return Err("The previous launch directory is unavailable".into());
+        }
+        if let Invocation::Program(program) = &self.command {
+            let executable = std::path::Path::new(&program.executable);
+            if executable.is_absolute() && !executable.is_file() {
+                return Err("The selected executable is unavailable".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn same_environment(&self, other: &Self) -> bool {
+        self.environment.values == other.environment.values
     }
 
     fn matches(&self, other: &Self) -> bool {
@@ -164,7 +213,8 @@ impl LaunchSettings {
             && self.command == other.command
             && self.stop_script == other.stop_script
             && self.status_script == other.status_script
-            && self.environment.values == other.environment.values
+            && self.worktree == other.worktree
+            && self.same_environment(other)
     }
 }
 
@@ -534,6 +584,26 @@ impl RuntimeManager {
             LaunchSettings::from_definition(&command, &project, &self.environment, definition)?;
         self.refresh_status(key, &command, &project, revision)
             .await?;
+        self.start_with_settings(key, settings, revision, true)
+            .await
+    }
+
+    pub(crate) fn frozen_settings(&self, key: &InstanceKey) -> Option<LaunchSettings> {
+        self.state
+            .lock()
+            .unwrap()
+            .launches
+            .get(key)
+            .map(|launch| (*launch.settings).clone())
+    }
+
+    pub(crate) async fn start_with_settings(
+        self: &Arc<Self>,
+        key: &InstanceKey,
+        settings: LaunchSettings,
+        revision: u64,
+        observe_existing: bool,
+    ) -> Result<StartDisposition, String> {
         let mut state = self.state.lock().unwrap();
         if state.releasing.contains(key) {
             return Err(
@@ -580,7 +650,10 @@ impl RuntimeManager {
             .get(key)
             .is_some_and(|entry| entry.status == ProcessStatus::Running)
         {
-            return Ok(StartDisposition::Observed);
+            if observe_existing {
+                return Ok(StartDisposition::Observed);
+            }
+            return Err("EXTERNAL_INSTANCE: cannot start over an observed service".into());
         }
 
         let settings = Arc::new(settings);
@@ -655,6 +728,7 @@ impl RuntimeManager {
                 Arc::clone(self),
                 key.clone(),
                 generation,
+                launch.settings.environment.clone(),
                 LogStream::Stdout,
                 stdout,
             ));
@@ -664,6 +738,7 @@ impl RuntimeManager {
                 Arc::clone(self),
                 key.clone(),
                 generation,
+                launch.settings.environment.clone(),
                 LogStream::Stderr,
                 stderr,
             ));
@@ -812,6 +887,10 @@ impl RuntimeManager {
         self.release_key(key, desktop).await
     }
 
+    pub(crate) async fn release_managed_instance(&self, key: &InstanceKey) -> Result<bool, String> {
+        self.release_key(key, None).await
+    }
+
     async fn release_key(
         &self,
         key: &InstanceKey,
@@ -879,7 +958,10 @@ impl RuntimeManager {
                     script,
                     cleanup.settings.cwd.clone(),
                 );
-                cleanup_result = match self.cleanup_output(key, generation, &mut process).await {
+                cleanup_result = match self
+                    .cleanup_output(key, generation, &cleanup.settings.environment, &mut process)
+                    .await
+                {
                     Ok(output) if output.success() => {
                         self.state
                             .lock()
@@ -979,13 +1061,14 @@ impl RuntimeManager {
         &self,
         key: &InstanceKey,
         generation: Option<Uuid>,
+        environment: &Environment,
         process: &mut tokio::process::Command,
     ) -> std::io::Result<ExitStatus> {
         let mut child = process.spawn()?;
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
-        let out = self.capture_output(key, generation, LogStream::Stdout, stdout);
-        let err = self.capture_output(key, generation, LogStream::Stderr, stderr);
+        let out = self.capture_output(key, generation, environment, LogStream::Stdout, stdout);
+        let err = self.capture_output(key, generation, environment, LogStream::Stderr, stderr);
         let pid = child.id();
         match timeout(Duration::from_secs(8), async {
             let (status, _, _) = tokio::join!(child.wait(), out, err);
@@ -1008,10 +1091,14 @@ impl RuntimeManager {
         &self,
         key: &InstanceKey,
         generation: Option<Uuid>,
+        environment: &Environment,
         stream: LogStream,
         output: R,
     ) {
-        bounded_lines(output, |line| self.push_log(key, generation, stream, line)).await;
+        bounded_lines(output, |line| {
+            self.push_log(key, generation, stream, environment.redact(&line))
+        })
+        .await;
     }
 
     pub fn is_active(&self, id: &str) -> bool {
@@ -1051,6 +1138,10 @@ impl RuntimeManager {
     ) {
         let cleanup = state.cleanup.get(key);
         let running = state.controls.contains_key(key);
+        let worktree = state
+            .launches
+            .get(key)
+            .and_then(|launch| launch.settings.worktree.clone());
         let entry = state
             .entries
             .entry(key.clone())
@@ -1062,6 +1153,7 @@ impl RuntimeManager {
             entry.started_at = Some(now());
         }
         entry.generation_id = generation.map(|id| id.to_string());
+        entry.worktree = worktree;
         entry.status = status;
         entry.exit_code = exit_code;
         entry.managed = running || cleanup.is_some_and(|cleanup| cleanup.owned);
@@ -1245,6 +1337,7 @@ fn stopped_entry(key: &InstanceKey) -> RuntimeEntry {
         lab_id: key.lab_id().into(),
         instance_id: key.encoded(),
         generation_id: None,
+        worktree: None,
         health: "unknown".into(),
         status: ProcessStatus::Stopped,
         managed: false,
@@ -1258,11 +1351,12 @@ async fn read_output<R: AsyncRead + Unpin>(
     runtime: Arc<RuntimeManager>,
     key: InstanceKey,
     generation: Uuid,
+    environment: Arc<Environment>,
     stream: LogStream,
     output: R,
 ) {
     runtime
-        .capture_output(&key, Some(generation), stream, output)
+        .capture_output(&key, Some(generation), &environment, stream, output)
         .await;
 }
 

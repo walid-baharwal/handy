@@ -159,6 +159,8 @@ pub(crate) struct PortableDefinitions {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct LocalDefinitions {
+    #[serde(default)]
+    pub(crate) bindings: crate::bindings::LocalBindings,
     pub(crate) roots: BTreeMap<String, String>,
     #[serde(default)]
     pub(crate) approved_roots: BTreeMap<String, PathBuf>,

@@ -332,3 +332,57 @@ async fn native_cli_uses_same_authenticated_receipts_and_revokes_old_connections
     drop(endpoint);
     app.shutdown().await;
 }
+
+#[tokio::test]
+async fn binding_switch_requires_a_preview_before_connecting() {
+    let profile = TempProfile::new();
+    let absent = profile.0.join("absent connection.json");
+    let request = Uuid::new_v4().to_string();
+    let session = Uuid::new_v4().to_string();
+    let instance = "7:defaultfixture-service";
+
+    let missing_preview = machine(
+        &absent,
+        &[
+            "switch",
+            "--instance",
+            instance,
+            "--binding",
+            "binding",
+            "--request-id",
+            &request,
+            "--session",
+            &session,
+            "--json",
+        ],
+        2,
+    )
+    .await;
+    assert_eq!(missing_preview["error"]["code"], "INVALID_ARGUMENTS");
+    assert!(missing_preview["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("--preview"));
+
+    let preview = Uuid::new_v4().to_string();
+    let unavailable = machine(
+        &absent,
+        &[
+            "switch",
+            "--instance",
+            instance,
+            "--binding",
+            "binding",
+            "--preview",
+            &preview,
+            "--request-id",
+            &request,
+            "--session",
+            &session,
+            "--json",
+        ],
+        3,
+    )
+    .await;
+    assert_eq!(unavailable["error"]["code"], "HANDY_UNAVAILABLE");
+}

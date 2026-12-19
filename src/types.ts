@@ -67,6 +67,7 @@ export interface RuntimeEntry extends InstanceIdentity {
   managed: boolean;
   cleanupPending: boolean;
   health: "unknown" | "healthy" | "unhealthy";
+  worktree?: { bindingId: string; revision: string; dirty: boolean };
   exitCode?: number;
   startedAt?: number;
 }
@@ -114,7 +115,7 @@ export interface Operation {
   id: string;
   requestId: string;
   runtimeSessionId: string;
-  action: "start" | "stop";
+  action: "start" | "stop" | "restart" | "switch";
   target?: TargetRef;
   activationId?: string;
   actor: Actor;
@@ -155,6 +156,38 @@ export interface DefinitionApplyRequest {
   expectedSessionId: string;
   expectedConfigRevision: number;
   requestId: string;
+}
+
+export interface ExecutionBinding {
+  id: string;
+  name: string;
+  slot: string;
+  kind: string;
+  root?: string | null;
+  checkout: string | null;
+  environmentKeys: string[];
+}
+
+export interface BindingDraft {
+  name: string;
+  slot: string;
+  root: string;
+  git: string;
+  expectedHead?: string;
+  environment: { key: string; credentialRef: string }[];
+  serviceId?: string;
+  recipeId?: string;
+}
+
+export interface BindingSwitchPreview {
+  previewId: string;
+  sessionId: string;
+  instanceId: string;
+  generationId: string;
+  configRevision: number;
+  current: ExecutionBinding | null;
+  replacement: ExecutionBinding | null;
+  blockers: string[];
 }
 
 export interface DefinitionTrustReview {

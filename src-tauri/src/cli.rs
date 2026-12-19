@@ -33,6 +33,9 @@ const HELP: &str = "Handy local automation\n\
   operations list       Read recent operation history\n\
   logs                  Read a filtered, bounded log page\n\
   definitions           Inspect, validate, preview or apply a service or recipe\n\
+  bindings              List, inspect or preview worktree bindings\n\
+  restart               Restart one instance with its selected binding\n\
+  switch                Apply a previewed binding switch\n\
   mcp                   Forward MCP over standard input and output\n\
 \nHandy must be open with local automation enabled. Help and version work offline.\n\
 Use --json for a single JSON result. Run handy COMMAND --help for options.\n\
@@ -57,6 +60,11 @@ enum Command {
     DefinitionValidate,
     DefinitionPreview,
     DefinitionApply,
+    BindingList,
+    BindingInspect,
+    BindingPreview,
+    Restart,
+    Switch,
 }
 
 impl Command {
@@ -106,6 +114,16 @@ impl Command {
                     "Usage: handy definitions inspect|validate|preview|apply",
                 )),
             },
+            "bindings" => match arguments.next().as_deref().and_then(|arg| arg.to_str()) {
+                Some("list") => Ok(Self::BindingList),
+                Some("inspect") => Ok(Self::BindingInspect),
+                Some("preview") => Ok(Self::BindingPreview),
+                _ => Err(Failure::arguments(
+                    "Usage: handy bindings list|inspect|preview",
+                )),
+            },
+            "restart" => Ok(Self::Restart),
+            "switch" => Ok(Self::Switch),
             "start" => Ok(Self::Start),
             "stop" => Ok(Self::Stop),
             "logs" => Ok(Self::Logs),
@@ -127,7 +145,20 @@ impl Command {
                     | Self::Logs
             );
         }
+        if self.writes()
+            && matches!(
+                option,
+                "--request-id" | "--session" | "--wait" | "--timeout" | "--verbose"
+            )
+        {
+            return true;
+        }
         match self {
+            Self::BindingList => matches!(option, "--lab" | "--service"),
+            Self::BindingInspect => matches!(option, "--lab" | "--binding"),
+            Self::BindingPreview => matches!(option, "--instance" | "--binding"),
+            Self::Restart => matches!(option, "--instance" | "--preview"),
+            Self::Switch => matches!(option, "--instance" | "--binding" | "--preview"),
             Self::Services => matches!(
                 option,
                 "--project"
@@ -138,26 +169,8 @@ impl Command {
                     | "--managed"
                     | "--fields"
             ),
-            Self::Start => matches!(
-                option,
-                "--project"
-                    | "--recipe"
-                    | "--service"
-                    | "--request-id"
-                    | "--session"
-                    | "--wait"
-                    | "--timeout"
-                    | "--verbose"
-            ),
-            Self::Stop => matches!(
-                option,
-                "--activation"
-                    | "--request-id"
-                    | "--session"
-                    | "--wait"
-                    | "--timeout"
-                    | "--verbose"
-            ),
+            Self::Start => matches!(option, "--project" | "--recipe" | "--service"),
+            Self::Stop => option == "--activation",
             Self::Get => option == "--verbose",
             Self::Wait => matches!(option, "--timeout" | "--verbose"),
             Self::Operations => matches!(option, "--state" | "--target" | "--initiator"),
@@ -193,11 +206,19 @@ impl Command {
             Self::DefinitionValidate => "handy_definition_validate",
             Self::DefinitionPreview => "handy_definition_preview",
             Self::DefinitionApply => "handy_definition_apply",
+            Self::BindingList => "handy_list_bindings",
+            Self::BindingInspect => "handy_binding_inspect",
+            Self::BindingPreview => "handy_binding_preview",
+            Self::Restart => "handy_restart",
+            Self::Switch => "handy_switch",
         }
     }
 
     fn writes(self) -> bool {
-        matches!(self, Self::Start | Self::Stop)
+        matches!(
+            self,
+            Self::Start | Self::Stop | Self::Restart | Self::Switch
+        )
     }
 }
 
@@ -291,6 +312,39 @@ fn integer(
             .filter(|value| (min..=max).contains(value))
             .ok_or_else(|| Failure::arguments(format!("{name} must be between {min} and {max}"))),
     }
+}
+
+fn required<'a>(flags: &'a BTreeMap<String, String>, name: &str) -> Result<&'a str, Failure> {
+    flags
+        .get(name)
+        .map(String::as_str)
+        .ok_or_else(|| Failure::arguments(format!("Provide {name}")))
+}
+
+fn binding_args(
+    command: Command,
+    flags: &BTreeMap<String, String>,
+    request: &mut Map<String, Value>,
+) -> Result<(), Failure> {
+    let required_flags: &[&str] = match command {
+        Command::BindingInspect => &["--binding"],
+        Command::BindingPreview => &["--instance"],
+        _ => &[],
+    };
+    for flag in required_flags {
+        required(flags, flag)?;
+    }
+    for (flag, key) in [
+        ("--lab", "labId"),
+        ("--service", "serviceId"),
+        ("--binding", "bindingId"),
+        ("--instance", "instanceId"),
+    ] {
+        if let Some(value) = flags.get(flag) {
+            request.insert(key.into(), json!(value));
+        }
+    }
+    Ok(())
 }
 
 fn parse(
@@ -436,12 +490,27 @@ fn parse(
                 ));
             };
             request.insert("target".into(), json!({"kind": kind, "id": id}));
-        } else {
+        } else if command == Command::Stop {
             let activation = flags
                 .get("--activation")
                 .ok_or_else(|| Failure::arguments("Provide the exact --activation ID"))?;
             request.insert("activationId".into(), json!(activation));
+        } else {
+            request.insert("instanceId".into(), json!(required(&flags, "--instance")?));
+            if command == Command::Switch {
+                request.insert("bindingId".into(), json!(required(&flags, "--binding")?));
+            }
+            if command != Command::Restart {
+                request.insert("previewId".into(), json!(required(&flags, "--preview")?));
+            } else if let Some(preview) = flags.get("--preview") {
+                request.insert("previewId".into(), json!(preview));
+            }
         }
+    } else if matches!(
+        command,
+        Command::BindingList | Command::BindingInspect | Command::BindingPreview
+    ) {
+        binding_args(command, &flags, &mut request)?;
     } else {
         match command {
             Command::Status
@@ -557,6 +626,9 @@ fn command_help(name: &str) -> Option<&'static str> {
         "operations" => "Usage: handy operations list [--state STATE] [--target ID] [--initiator ID] [--limit N] [--cursor CURSOR] [--json]",
         "logs" => "Usage: handy logs [--service ID] [--stream stdout|stderr|system] [--since TIME] [--contains TEXT] [--limit N] [--max-bytes N] [--cursor CURSOR] [--json]\nDefaults: 50 entries and 16 KiB. Limits: 1–1,000 entries and 1 KiB–1 MiB. Since accepts RFC 3339 or relative time, such as 5m. Use --contains=TEXT when TEXT starts with a dash.",
         "definitions" => "Usage: handy definitions inspect (--service ID | --recipe ID) [--json]\n       handy definitions validate (--file PATH | --stdin) [--json]\n       handy definitions preview (--file PATH | --stdin) [--json]\n       handy definitions apply --preview ID --session ID --config-revision N --request-id UUID [--json]\nInput is one JSON definition through a file or stdin, up to 256 KiB. Preview and apply require Allow definition edits.",
+        "bindings" => "Usage: handy bindings list [--lab ID] [--service ID] [--json]\n       handy bindings inspect --binding ID [--lab ID] [--json]\n       handy bindings preview --instance ID [--binding ID] [--json]",
+        "restart" => "Usage: handy restart --instance ID [--preview ID] [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]",
+        "switch" => "Usage: handy switch --instance ID --binding ID --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]",
         "mcp" => "Usage: handy mcp [--connection PATH]\nConnect an MCP client over standard input and output.",
         _ => return None,
     })
@@ -703,6 +775,9 @@ impl Failure {
             | "VALIDATION_ERROR"
             | "INVALID_LIMIT"
             | "INVALID_ACTIVATION_ID"
+            | "INVALID_INSTANCE_ID"
+            | "BINDING_INVALID"
+            | "PREVIEW_REQUIRED"
             | "INVALID_REQUEST_ID"
             | "INVALID_FILTER"
             | "INVALID_LAB"
@@ -734,6 +809,11 @@ impl Failure {
             | "NOT_FOUND"
             | "AMBIGUOUS_BINDING"
             | "BINDING_UNRESOLVED"
+            | "BINDING_CHANGED"
+            | "BINDING_NOT_FOUND"
+            | "INSTANCE_NOT_OWNED"
+            | "INSTANCE_NOT_RUNNING"
+            | "INSTANCE_SHARED"
             | "SERVICE_IN_USE"
             | "RECIPE_IN_USE"
             | "OPERATION_IN_PROGRESS" => 4,
@@ -901,8 +981,10 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
         }
         recovery.session = arguments["expectedSessionId"].as_str().map(str::to_owned);
         recovery.data = json!({"requestId": arguments["requestId"]});
-        if let Some(activation) = arguments.get("activationId") {
-            recovery.data["activationId"] = activation.clone();
+        for key in ["activationId", "instanceId", "previewId"] {
+            if let Some(value) = arguments.get(key) {
+                recovery.data[key] = value.clone();
+            }
         }
     }
 
