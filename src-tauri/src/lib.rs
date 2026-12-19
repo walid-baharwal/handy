@@ -32,6 +32,8 @@ pub mod lab_isolation;
 pub mod mcp;
 mod model;
 #[cfg(feature = "core")]
+pub mod portable;
+#[cfg(feature = "core")]
 pub mod readiness_scheduler;
 #[cfg(feature = "core")]
 mod receipt_store;
@@ -80,6 +82,11 @@ mod desktop {
     use crate::lab_isolation::lab_snapshots::{LabSnapshot, RestoreIntent, RestoreReview};
 
     use crate::model::{Config, Group, HandyCommand, Project, TargetRef};
+    use crate::portable::{
+        PortableBindingRequest, PortableBindingView, PortableExportPreview, PortableExportRequest,
+        PortableImportApplied, PortableImportPreview, PortableImportRequest, ReuseChoice,
+        TargetRef as PortableTargetRef, MAX_PORTABLE_BYTES,
+    };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use tauri::menu::{Menu, MenuItem};
@@ -559,7 +566,7 @@ mod desktop {
         state: State<'_, AppState>,
     ) -> Result<(), AppError> {
         let snapshot = state.core.snapshot_lab(&lab_id)?;
-        crate::store::write_private_json(&path, &snapshot)
+        crate::store::write_selected_json(&path, &snapshot)
             .map_err(|_| AppError::new("SNAPSHOT_WRITE_FAILED", "Could not save the lab snapshot"))
     }
 
@@ -638,6 +645,112 @@ mod desktop {
         state: State<'_, AppState>,
     ) -> Result<(), AppError> {
         state.core.configure_lab_process(request)
+    }
+
+    #[tauri::command]
+    fn preview_portable_export(
+        target: PortableTargetRef,
+        state: State<'_, AppState>,
+    ) -> Result<PortableExportPreview, AppError> {
+        state
+            .core
+            .export_portable_recipe(PortableExportRequest { target })
+    }
+
+    #[tauri::command]
+    fn save_portable_export(
+        path: std::path::PathBuf,
+        target: PortableTargetRef,
+        expected_session_id: String,
+        expected_config_revision: u64,
+        state: State<'_, AppState>,
+    ) -> Result<(), AppError> {
+        let preview = state
+            .core
+            .export_portable_recipe(PortableExportRequest { target })?;
+        if preview.session_id != expected_session_id {
+            return Err(AppError::new(
+                "SESSION_CHANGED",
+                "Review the export in the current desktop session",
+            ));
+        }
+        if preview.config_revision != expected_config_revision {
+            return Err(AppError::new(
+                "CONFIG_CONFLICT",
+                "Review the export against the current definitions",
+            ));
+        }
+        crate::store::write_selected_json(&path, &preview.projection.bundle).map_err(|_| {
+            AppError::new(
+                "PORTABLE_WRITE_FAILED",
+                "Could not save the portable bundle",
+            )
+        })
+    }
+
+    #[tauri::command]
+    fn preview_portable_import_file(
+        path: std::path::PathBuf,
+        reuse: Vec<ReuseChoice>,
+        state: State<'_, AppState>,
+    ) -> Result<PortableImportPreview, AppError> {
+        use std::io::Read;
+
+        if !path.is_absolute() || !path.is_file() {
+            return Err(AppError::new(
+                "PORTABLE_READ_FAILED",
+                "Choose a regular portable bundle file",
+            ));
+        }
+        let file = std::fs::File::open(path).map_err(|_| {
+            AppError::new("PORTABLE_READ_FAILED", "Could not open the selected bundle")
+        })?;
+        let mut bytes = Vec::new();
+        file.take((MAX_PORTABLE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| {
+                AppError::new("PORTABLE_READ_FAILED", "Could not read the selected bundle")
+            })?;
+        if bytes.len() > MAX_PORTABLE_BYTES {
+            return Err(AppError::new(
+                "PORTABLE_LIMIT_EXCEEDED",
+                "The portable bundle exceeds 256 KiB",
+            ));
+        }
+        let bundle_json = String::from_utf8(bytes).map_err(|_| {
+            AppError::new(
+                "INVALID_PORTABLE_JSON",
+                "The portable bundle must be UTF-8 JSON",
+            )
+        })?;
+        state.core.preview_portable_import(
+            PortableImportRequest { bundle_json, reuse },
+            Actor::desktop(),
+        )
+    }
+
+    #[tauri::command]
+    fn apply_portable_import(
+        request: DefinitionApplyRequest,
+        state: State<'_, AppState>,
+    ) -> Result<PortableImportApplied, AppError> {
+        state.core.apply_portable_import(request, Actor::desktop())
+    }
+
+    #[tauri::command]
+    fn list_portable_binding_requirements(
+        service_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<PortableBindingView, AppError> {
+        state.core.list_portable_binding_requirements(&service_id)
+    }
+
+    #[tauri::command]
+    fn preview_portable_binding(
+        request: PortableBindingRequest,
+        state: State<'_, AppState>,
+    ) -> Result<DefinitionPreview, AppError> {
+        state.core.preview_portable_binding(request)
     }
 
     fn show_main(app: &AppHandle) {
@@ -732,6 +845,12 @@ mod desktop {
             })
             .invoke_handler(tauri::generate_handler![
                 get_snapshot,
+                preview_portable_export,
+                save_portable_export,
+                preview_portable_import_file,
+                apply_portable_import,
+                list_portable_binding_requirements,
+                preview_portable_binding,
                 create_lab,
                 inspect_lab,
                 preview_lab_cleanup,

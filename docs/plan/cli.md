@@ -102,6 +102,16 @@ Ordinary start remains selective. Verified local artifact matches avoid network 
 
 Phase 6 adds lab snapshot and restore preview/apply operations scoped to an exact lab. The preview reports unavailable inputs, affected instances, shared owners and preserved data. Apply revalidates the preview and never implicitly fetches, pulls, builds, checks out or starts. Restore does not recreate authority or overwrite data. Exact command spelling and schemas ship with those phases.
 
+## Portable recipe transfer
+
+| Command | Result |
+| --- | --- |
+| `handy recipes export (--recipe ID \| --project ID) --json` | Returns `data.bundle`, `data.omissions` and `data.missingBindings`. |
+| `handy recipes import preview (--input PATH \| --stdin) [--reuse JSON] --json` | Validates at most 256 KiB of UTF-8 JSON and returns `data.previewId`, additions, explicit reuse, missing bindings and `data.configRevision`. |
+| `handy recipes import apply --preview ID --session ID --config-revision N --request-id UUID --json` | Applies the reviewed graph and stores the exact ID mapping for retries. |
+
+Export requires local automation. Import preview and apply also require **Allow definition edits**. The MCP preview takes the raw JSON text as `bundleJson` so duplicate fields can be rejected. See the [transfer walkthrough](../agent-guide.md#transfer-a-portable-recipe).
+
 ## Verification
 
 - [ ] Run the built binary through core integration tests with an authenticated endpoint. Assert a single parseable document, exit codes, help without a desktop, access rotation, unknown arguments, repeated keys, conflicting requests, timeout and reconnect.

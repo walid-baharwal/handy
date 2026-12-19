@@ -102,13 +102,17 @@ For a desktop smoke test on each platform, install Handy, add a project with a l
 
 ## Storage and trust
 
-Configuration is stored as `config.v1.json` under Tauri's application data directory. Commands are executed through the user's login shell and have the same permissions as Handy, so only add or import commands you trust.
+Handy stores its definitions in `config.v2.json` under Tauri's application data directory. Legacy shell commands and reviewed local executables run with Handy's permissions. Portable imports save definitions with unresolved local settings and require desktop approval before imported process commands can run.
 
 ## Local MCP access
 
 Enable MCP in the desktop application, then connect an agent using `handy mcp`. The command forwards to the running desktop's shared runtime and returns a clear error when Handy is unavailable. The UI shows active acquisitions, operation progress and errors for both desktop and agent actions. See [MCP phase one](docs/mcp-phase-one.md) for connection settings, retry and ownership behavior, bounded logs and the shared-service demonstration.
 
 Run `pnpm test:core` to verify the shared application layer and real local MCP connections without GTK/WebKit or other desktop libraries. The existing configuration schema and backup behavior are preserved.
+
+## Transfer a recipe
+
+Use **Export portable recipe** in the desktop or `handy recipes export --recipe ID --json`. Review the selected services, omissions and local requirements before sharing the bundle. In the recipient profile, preview the import, review the new or reused IDs, then apply. Configure local resources and review the execution settings before starting the recipe. The [portable format](docs/portable/README.md) and [agent guide](docs/agent-guide.md#transfer-a-portable-recipe) cover the desktop and automation workflows.
 
 ## External service status
 
@@ -125,7 +129,7 @@ Handy keeps direct child-process tracking for commands without a status command.
 
 ## Next slices
 
-Recipe editing through MCP, worktree and cloud bindings, dependency readiness, isolated labs, selective import/export, signed installers and GitHub-based updates remain on the roadmap. Tray/quit behavior and single-runtime ownership are implemented.
+See the [development plan](docs/DEVELOPMENT_PLAN.md) for acceptance evidence and open work. Installer signing and update distribution are separate release tasks.
 
 ## License
 

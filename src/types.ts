@@ -101,6 +101,7 @@ export interface CompactSnapshot {
   mcp: ConnectionStatus;
   startupWarning?: string;
   pendingTrustServiceIds?: string[];
+  unresolvedServiceIds?: string[];
   desktopExecutions?: Record<string, StructuredExecution>;
   labs?: LabRecord[];
 }

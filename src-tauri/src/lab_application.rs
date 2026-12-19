@@ -279,7 +279,7 @@ impl HandyApplication {
             .iter()
             .filter_map(|(id, record)| match &record.execution {
                 LocalExecution::Process(execution) => Some((id.clone(), execution.clone())),
-                LocalExecution::Legacy { .. } => None,
+                LocalExecution::Legacy { .. } | LocalExecution::Unresolved => None,
             })
             .collect();
         Ok((self.compact_snapshot_for_data(&data, lab_id)?, execution))

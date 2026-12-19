@@ -5,6 +5,7 @@ import { Empty, Glyph, Modal, PageHeader, Status } from "../../components/ui";
 import {
   aggregateStatus,
   canStop,
+  DEFAULT_LAB_ID,
   scopedRuntimeEntry,
   hasDesktopActivation,
   isLive,
@@ -24,8 +25,11 @@ export function ProjectsView(
     onAdd: () => void;
     onEdit: (project: Project) => void;
     onDelete: (project: Project) => void;
+    onExport: (project: Project) => void;
     onLogs: (id: string) => void;
     pendingTrust: ReadonlySet<string>;
+    unresolvedServices: ReadonlySet<string>;
+    onPortableBindings: (id: string) => void;
     onReviewTrust: (id: string) => void;
     onBindings: (id: string) => void;
     onVersions: (id: string) => void;
@@ -97,7 +101,9 @@ export function ProjectsView(
                           <span>
                             <small>LOCAL STACK · {String(index + 1).padStart(2, "0")}</small>
                             <strong>{project.name}</strong>
-                            <code title={project.baseDir}>{project.baseDir}</code>
+                            <code title={project.baseDir}>
+                              {project.baseDir || "Local folder required"}
+                            </code>
                           </span>
                         </div>
                       </th>
@@ -111,6 +117,7 @@ export function ProjectsView(
                       <td className="table-actions">
                         <div className="manage-actions">
                           <button onClick={() => props.onEdit(project)}>Configure</button>
+                          <button onClick={() => props.onExport(project)}>Export project</button>
                           <button
                             className="danger-text"
                             disabled={canStopStack}
@@ -130,7 +137,13 @@ export function ProjectsView(
                         ) : (
                           <button
                             className="primary compact"
-                            disabled={!commands.length}
+                            disabled={
+                              !commands.length ||
+                              (props.labId === DEFAULT_LAB_ID &&
+                                commands.some((command) =>
+                                  props.unresolvedServices.has(command.id),
+                                ))
+                            }
                             onClick={() => props.onRun({ kind: "project", id: project.id })}
                           >
                             Run stack
@@ -167,7 +180,11 @@ export function ProjectsView(
                                 <span className={`service-light ${status}`} />
                                 <span>
                                   <strong>{command.name}</strong>
-                                  <code>{commandSummary(command)}</code>
+                                  <code>
+                                    {props.unresolvedServices.has(command.id)
+                                      ? "Local execution required"
+                                      : commandSummary(command)}
+                                  </code>
                                 </span>
                               </div>
                             </td>
@@ -183,7 +200,18 @@ export function ProjectsView(
                               <button onClick={() => props.onReadiness(command.id)}>
                                 Readiness
                               </button>
-                              {props.pendingTrust.has(command.id) ? (
+                              {props.labId !== DEFAULT_LAB_ID &&
+                                props.unresolvedServices.has(command.id) && (
+                                  <button onClick={() => props.onPortableBindings(command.id)}>
+                                    Local requirements
+                                  </button>
+                                )}
+                              {props.labId === DEFAULT_LAB_ID &&
+                              props.unresolvedServices.has(command.id) ? (
+                                <button onClick={() => props.onPortableBindings(command.id)}>
+                                  Local requirements
+                                </button>
+                              ) : props.pendingTrust.has(command.id) ? (
                                 <button onClick={() => props.onReviewTrust(command.id)}>
                                   Review execution
                                 </button>
@@ -234,12 +262,14 @@ export function ProjectEditor({
   config,
   onClose,
   onError,
+  unresolvedServices,
   ...editor
 }: {
   value?: Project;
   config: Config;
   onClose: () => void;
   onError: (error: unknown) => void;
+  unresolvedServices: ReadonlySet<string>;
 } & DefinitionEditorProps) {
   const [name, setName] = useState(value?.name ?? "");
   const [baseDir, setBaseDir] = useState(value?.baseDir ?? "");
@@ -263,6 +293,10 @@ export function ProjectEditor({
     if (!selected) return;
     setBaseDir(selected);
     if (!name) setName(selected.split(/[\\/]/).filter(Boolean).at(-1) ?? "Project");
+    if (value && (!value.baseDir || value.commandIds.some((id) => unresolvedServices.has(id)))) {
+      setSuggestions([]);
+      return;
+    }
     try {
       setSuggestions(await api.detect(selected));
     } catch (error) {
@@ -427,6 +461,23 @@ export function ProjectEditor({
                     command={{ ...command, execution: command.execution }}
                     onChange={(patch) => setCommands(updateAt(commands, index, patch))}
                   />
+                ) : unresolvedServices.has(command.id) ? (
+                  <div>
+                    <small>Local execution is missing.</small>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCommands(
+                          updateAt(commands, index, {
+                            command: "",
+                            execution: { start: { executable: "", args: [] } },
+                          }),
+                        )
+                      }
+                    >
+                      Set local executable
+                    </button>
+                  </div>
                 ) : (
                   <>
                     <input

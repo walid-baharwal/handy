@@ -4,6 +4,7 @@ import { Empty, Glyph, Modal, PageHeader, Status } from "../../components/ui";
 import {
   aggregateStatus,
   canStop,
+  DEFAULT_LAB_ID,
   scopedRuntimeEntry,
   hasDesktopActivation,
   describeTargets,
@@ -25,6 +26,9 @@ export function GroupsView(
     onAdd: () => void;
     onEdit: (group: Group) => void;
     onDelete: (group: Group) => void;
+    onExport: (group: Group) => void;
+    onImport: () => void;
+    unresolvedServices: ReadonlySet<string>;
     onPlan: (group: Group) => void;
   },
 ) {
@@ -36,9 +40,14 @@ export function GroupsView(
         title="Repeatable starts."
         description="Compose the services you reach for together into a single, dependable launch."
         action={
-          <button className="primary" onClick={props.onAdd}>
-            New recipe <Glyph name="launch" />
-          </button>
+          <div className="manage-actions">
+            <button type="button" onClick={props.onImport}>
+              Import recipe
+            </button>
+            <button className="primary" onClick={props.onAdd}>
+              New recipe <Glyph name="launch" />
+            </button>
+          </div>
         }
       />
       {groups.length === 0 ? (
@@ -102,6 +111,7 @@ export function GroupsView(
                       <td className="table-actions">
                         <div className="manage-actions">
                           <button onClick={() => props.onEdit(group)}>Configure</button>
+                          <button onClick={() => props.onExport(group)}>Export recipe</button>
                           <button onClick={() => props.onPlan(group)}>Preview launch</button>
                           <button
                             className="danger-text"
@@ -122,7 +132,11 @@ export function GroupsView(
                         ) : (
                           <button
                             className="primary compact"
-                            disabled={!ids.length}
+                            disabled={
+                              !ids.length ||
+                              (props.labId === DEFAULT_LAB_ID &&
+                                ids.some((id) => props.unresolvedServices.has(id)))
+                            }
                             onClick={() => props.onRun({ kind: "group", id: group.id })}
                           >
                             Run

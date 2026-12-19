@@ -94,7 +94,7 @@ pub(crate) async fn close_profile(app: Arc<HandyApplication>, directory: &std::p
     .expect("Windows did not release the fixture profile handles");
 }
 
-async fn shutdown_owner(app: Arc<HandyApplication>, directory: &std::path::Path) {
+pub(crate) async fn shutdown_owner(app: Arc<HandyApplication>, directory: &std::path::Path) {
     app.shutdown().await;
     drop(app);
     timeout(Duration::from_secs(5), async {

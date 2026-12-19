@@ -15,6 +15,7 @@ use crate::execution_bindings::image_catalog_app::{
 use crate::execution_bindings::registry_discovery::ImageDiscoverRequest;
 use crate::instance::DEFAULT_LAB_ID;
 use crate::lab_isolation::lab_records::LabCreateRequest;
+use crate::portable::{PortableExportRequest, PortableImportRequest};
 use rmcp::{
     model::*,
     service::{RequestContext, RoleServer},
@@ -338,6 +339,25 @@ impl HandyMcp {
                     let mut result = self.app.activation_readiness(&options.activation_id, lab)?;
                     self.app.runtime.environment.project_agent(&mut result);
                     result
+                }
+                "handy_recipe_export" => {
+                    let request: PortableExportRequest = typed_input(arguments)?;
+                    typed_result(self.app.export_portable_recipe(request)?)?
+                }
+                "handy_recipe_import_preview" => {
+                    let preview = self.access.with_definition_edits(&self.generation, || {
+                        let request: PortableImportRequest = typed_input(arguments)?;
+                        self.app
+                            .preview_portable_import(request, self.actor.clone())
+                    })?;
+                    typed_result(preview)?
+                }
+                "handy_recipe_import_apply" => {
+                    let applied = self.access.with_definition_edits(&self.generation, || {
+                        let request: DefinitionApplyRequest = typed_input(arguments)?;
+                        self.app.apply_portable_import(request, self.actor.clone())
+                    })?;
+                    typed_result(applied)?
                 }
                 "handy_definition_inspect" => {
                     let DefinitionInspect { kind, id } = typed_input(arguments)?;
@@ -721,6 +741,17 @@ pub fn tools() -> Vec<Tool> {
             "credentialRefs":{"type":"array","maxItems":0}
         },"required":["commit","context","dockerfile","platform","network","memoryBytes","cpuCount","useCache"],"additionalProperties":false}
     },"required":["labId","serviceId","bindingId","expectedSessionId","recipe"],"additionalProperties":false});
+    let portable_export = json!({"type":"object","properties":{
+        "target":{"type":"object","properties":{
+            "kind":{"type":"string","enum":["recipe","project"]},"id":{"type":"string"}
+        },"required":["kind","id"],"additionalProperties":false}
+    },"required":["target"],"additionalProperties":false});
+    let portable_import = json!({"type":"object","properties":{
+        "bundleJson":{"type":"string","maxLength":262144},
+        "reuse":{"type":"array","items":{"type":"object","properties":{
+            "bundleId":{"type":"string"},"localId":{"type":"string"}
+        },"required":["bundleId","localId"],"additionalProperties":false}}
+    },"required":["bundleJson"],"additionalProperties":false});
     [
         ("handy_lab_list", "List locally configured labs and their stable IDs.", empty.clone(), true),
         ("handy_lab_create", "Create isolated lab metadata without executing anything.", lab_create, false),
@@ -743,6 +774,9 @@ pub fn tools() -> Vec<Tool> {
         ("handy_binding_preview", "Preview a worktree switch or restart and report ownership or preflight blockers. Does not stop or launch any service.", binding_preview, true),
         ("handy_restart", "Restart exactly one managed instance with its selected binding and return a durable receipt.", binding_mutation(false), false),
         ("handy_switch", "Apply a previewed worktree binding switch to one managed instance and return a durable receipt.", binding_mutation(true), false),
+        ("handy_recipe_export", "Export the allowed fields of a recipe or project into a portable bundle. Returns omissions and binding requirements.", portable_export, true),
+        ("handy_recipe_import_preview", "Validate a portable bundle and preview new identities or explicit compatible reuse. Requires Allow definition edits.", portable_import, true),
+        ("handy_recipe_import_apply", "Apply a reviewed import with the original session, revision and request key. Imported execution requires local approval.", apply.clone(), false),
         ("handy_definition_inspect", "Read the sanitized definition for an exact service or recipe ID.", inspect, true),
         ("handy_definition_validate", "Check a typed definition change. Does not save or execute it.", change.clone(), true),
         ("handy_definition_preview", "Create a short-lived preview without saving or executing. Requires Allow definition edits.", change, true),
@@ -768,7 +802,7 @@ pub fn tools() -> Vec<Tool> {
         },"additionalProperties":false}), true),
     ].into_iter().map(|(name, description, schema, read_only)| {
         Tool::new(name, description, Arc::new(schema.as_object().unwrap().clone()))
-            .with_annotations(ToolAnnotations::new().read_only(read_only).idempotent(!matches!(name, "handy_definition_preview" | "handy_binding_preview" | "handy_image_preview" | "handy_image_build_preview")).destructive(!read_only).open_world(!read_only))
+            .with_annotations(ToolAnnotations::new().read_only(read_only).idempotent(!matches!(name, "handy_definition_preview" | "handy_binding_preview" | "handy_image_preview" | "handy_image_build_preview" | "handy_recipe_import_preview")).destructive(!read_only).open_world(!read_only))
     }).collect()
 }
 

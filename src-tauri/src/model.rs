@@ -28,6 +28,13 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_with_unbound_projects(|_| false)
+    }
+
+    pub(crate) fn validate_with_unbound_projects(
+        &self,
+        permits_unbound: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
         if self.schema_version != 1 {
             return Err(format!(
                 "Unsupported schema version {}",
@@ -39,7 +46,9 @@ impl Config {
             if id != &project.id || id.is_empty() || project.name.trim().is_empty() {
                 return Err("Every project needs a stable id and a name".into());
             }
-            if !Path::new(&project.base_dir).is_absolute() {
+            if !Path::new(&project.base_dir).is_absolute()
+                && !(project.base_dir.is_empty() && permits_unbound(id))
+            {
                 return Err(format!(
                     "Project '{}' must use an absolute folder",
                     project.name

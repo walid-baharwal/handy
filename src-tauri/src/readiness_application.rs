@@ -262,6 +262,14 @@ impl HandyApplication {
                 "The target contains no services",
             ));
         }
+        let desired_selections = if strict && data.is_isolated_lab(lab_id) {
+            data.lab_records
+                .desired_selections(lab_id)
+                .map_err(super::lab_application::lab_error)?
+        } else {
+            BTreeMap::new()
+        };
+        let mut pending_probes = BTreeSet::new();
         let inventory = definitions
             .definitions
             .services
@@ -273,6 +281,13 @@ impl HandyApplication {
                     .get(id)
                     .cloned()
                     .unwrap_or_default();
+                let imported = definitions.local.portable_services.get(id);
+                if !strict
+                    && policy.probe.is_none()
+                    && imported.is_some_and(|service| service.probe.is_some())
+                {
+                    pending_probes.insert(id.clone());
+                }
                 let kind = if matches!(&policy.probe, Some(ReadinessProbe::Remote { .. })) {
                     NodeKind::Remote
                 } else if definitions.local.containers.contains_key(id) {
@@ -312,15 +327,41 @@ impl HandyApplication {
                     ) => Some(endpoint_id),
                     _ => None,
                 };
+                let selected_worktree = (target.kind == TargetKind::Group)
+                    .then(|| definitions.local.bindings.recipes.get(&target.id))
+                    .flatten()
+                    .and_then(|bindings| bindings.get(&service.root_slot))
+                    .or_else(|| definitions.local.bindings.services.get(id))
+                    .map(String::as_str);
+                let isolated = isolation.as_ref().ok().and_then(Option::as_ref);
+                let selected_worktree = isolated.map_or(selected_worktree, |binding| {
+                    let id = match desired_selections.get(id) {
+                        Some(crate::lab_isolation::lab_snapshots::VersionReference::Worktree {
+                            binding_id,
+                            ..
+                        }) => binding_id,
+                        _ => &binding.worktree_binding_id,
+                    };
+                    Some(id.as_str())
+                });
+                let missing_portable = strict
+                    && !definitions.portable_launch_bindings_ready(id, selected_worktree, isolated);
                 let blocker = if isolation.is_err() {
                     Some(PreflightFailure::BindingMissing)
                 } else if endpoint
                     .is_some_and(|id| !definitions.local.approved_endpoints.contains_key(id))
                 {
                     Some(PreflightFailure::EndpointUnapproved)
-                } else if strict && kind != NodeKind::Remote && !record.approved() {
+                } else if missing_portable {
+                    Some(PreflightFailure::BindingMissing)
+                } else if strict
+                    && kind != NodeKind::Remote
+                    && !record.approved()
+                    && !definitions.portable_launch_approved(id)
+                {
                     Some(PreflightFailure::ExecutionUnapproved)
                 } else if strict
+                    && imported.is_none()
                     && kind != NodeKind::Remote
                     && !definitions.missing_bindings(service).is_empty()
                 {
@@ -371,7 +412,17 @@ impl HandyApplication {
                 }
             }
         }
-        dependency_graph::plan_graph(requested, &inventory, &occupied).map_err(|issue| {
+        let planned = if strict {
+            dependency_graph::plan_graph(requested, &inventory, &occupied)
+        } else {
+            dependency_graph::plan_graph_with_pending_probes(
+                requested,
+                &inventory,
+                &occupied,
+                &pending_probes,
+            )
+        };
+        planned.map_err(|issue| {
             let code = match &issue {
                 dependency_graph::GraphIssue::UndefinedReadiness { .. } => "READINESS_UNDEFINED",
                 dependency_graph::GraphIssue::Preflight {
@@ -1072,6 +1123,7 @@ fn has_status_command(record: &crate::definitions::ExecutionRecord) -> bool {
             .as_ref()
             .is_some_and(|value| !value.trim().is_empty()),
         LocalExecution::Process(execution) => execution.status.is_some(),
+        LocalExecution::Unresolved => false,
     }
 }
 

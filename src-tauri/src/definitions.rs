@@ -1,5 +1,8 @@
 use crate::application::{Actor, AppError};
 use crate::model::{Config, Group, HandyCommand, Project, TargetKind, TargetRef};
+use crate::portable::{BindingSlot, LaunchSpec, PortableImportApplied, ProbeSpec};
+#[path = "portable_slot_resolution.rs"]
+mod portable_slot_resolution;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -69,6 +72,7 @@ pub struct DesktopServiceChange {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum LocalExecution {
+    Unresolved,
     Legacy {
         start: String,
         status: Option<String>,
@@ -115,7 +119,8 @@ pub struct ExecutionRecord {
 
 impl ExecutionRecord {
     pub fn approved(&self) -> bool {
-        self.approved_revision == Some(self.execution_revision)
+        !matches!(self.execution, LocalExecution::Unresolved)
+            && self.approved_revision == Some(self.execution_revision)
     }
 
     fn new(execution: LocalExecution, origin: &str, revision: u64, approved: bool) -> Self {
@@ -155,12 +160,20 @@ pub(crate) struct PortableDefinitions {
     pub(crate) recipes: BTreeMap<String, Group>,
     pub(crate) binding_slots: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) portable_project_roots: BTreeMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) readiness: BTreeMap<String, crate::dependency_graph::ReadinessPolicy>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct LocalDefinitions {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) portable_slots: BTreeMap<String, BindingSlot>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) portable_slot_links: BTreeMap<String, crate::portable::PortableSlotLink>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) portable_services: BTreeMap<String, ImportedService>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) registry_sources:
         BTreeMap<String, Vec<crate::execution_bindings::registry_discovery::RegistrySource>>,
@@ -184,6 +197,25 @@ pub(crate) struct DefinitionDocument {
     pub(crate) definitions: PortableDefinitions,
     pub(crate) local: LocalDefinitions,
     pub(crate) applied_requests: BTreeMap<String, AppliedDefinitionRequest>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) portable_import_requests: BTreeMap<String, AppliedPortableImport>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ImportedService {
+    pub(crate) launch: LaunchSpec,
+    pub(crate) probe: Option<ProbeSpec>,
+    pub(crate) slots: Vec<String>,
+    pub(crate) bindings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct AppliedPortableImport {
+    pub(crate) actor_kind: String,
+    pub(crate) intent: DefinitionApplyRequest,
+    pub(crate) result: PortableImportApplied,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -270,6 +302,7 @@ impl DefinitionDocument {
             definitions: PortableDefinitions::default(),
             local: LocalDefinitions::default(),
             applied_requests: BTreeMap::new(),
+            portable_import_requests: BTreeMap::new(),
         };
         document.sync_desktop_config(config, 1);
         for record in document.local.execution.values_mut() {
@@ -282,27 +315,31 @@ impl DefinitionDocument {
         let previous_view = self.compatibility_view();
         let previous_roots = self.local.roots.clone();
         let previous_approved_roots = self.local.approved_roots.clone();
+        self.definitions
+            .portable_project_roots
+            .retain(|id, _| config.projects.contains_key(id));
         self.definitions.projects = config
             .projects
             .values()
             .map(|project| {
                 self.definitions.binding_slots.insert(project.id.clone());
-                self.local
-                    .roots
-                    .insert(project.id.clone(), project.base_dir.clone());
-                if previous_roots.get(&project.id) != Some(&project.base_dir)
-                    || !self.local.approved_roots.contains_key(&project.id)
-                {
-                    let approved = Path::new(&project.base_dir)
-                        .canonicalize()
-                        .ok()
-                        .filter(|path| path.is_dir());
-                    if let Some(approved) = approved {
-                        self.local
-                            .approved_roots
-                            .insert(project.id.clone(), approved);
-                    } else {
-                        self.local.approved_roots.remove(&project.id);
+                let root_slot = project.id.clone();
+                if !project.base_dir.is_empty() {
+                    self.local
+                        .roots
+                        .insert(root_slot.clone(), project.base_dir.clone());
+                    if previous_roots.get(&root_slot) != Some(&project.base_dir)
+                        || !self.local.approved_roots.contains_key(&root_slot)
+                    {
+                        let approved = Path::new(&project.base_dir)
+                            .canonicalize()
+                            .ok()
+                            .filter(|path| path.is_dir());
+                        if let Some(approved) = approved {
+                            self.local.approved_roots.insert(root_slot, approved);
+                        } else {
+                            self.local.approved_roots.remove(&root_slot);
+                        }
                     }
                 }
                 (
@@ -316,6 +353,9 @@ impl DefinitionDocument {
             })
             .collect();
         self.definitions.recipes = config.groups.into_iter().collect();
+        self.local
+            .portable_services
+            .retain(|id, _| config.commands.contains_key(id));
         self.definitions
             .readiness
             .retain(|id, _| config.commands.contains_key(id));
@@ -369,7 +409,7 @@ impl DefinitionDocument {
                         },
                         "desktop",
                         revision,
-                        true,
+                        !self.local.portable_services.contains_key(&command.id),
                     ),
                 );
             } else if location_changed {
@@ -446,6 +486,9 @@ impl DefinitionDocument {
                         status,
                     } => (start.clone(), cleanup.clone(), status.clone()),
                     LocalExecution::Process(_) => ("[structured process]".into(), None, None),
+                    LocalExecution::Unresolved => {
+                        ("[unresolved local execution]".into(), None, None)
+                    }
                 };
                 Some((
                     service.id.clone(),
@@ -477,6 +520,42 @@ impl DefinitionDocument {
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.schema_version != CONFIG_VERSION || self.revision == 0 {
             return Err("Unsupported definition document version or revision".into());
+        }
+        if self
+            .definitions
+            .portable_project_roots
+            .iter()
+            .any(|(project, slot)| {
+                !self.definitions.projects.contains_key(project)
+                    || slot.as_ref().is_some_and(|slot| {
+                        self.local.portable_slots.get(slot).is_none_or(|entry| {
+                            entry.kind != crate::portable::SlotKind::ProjectRoot
+                        })
+                    })
+            })
+            || self
+                .local
+                .portable_slots
+                .iter()
+                .any(|(id, slot)| id != &slot.id || !self.definitions.binding_slots.contains(id))
+            || self
+                .local
+                .portable_slot_links
+                .keys()
+                .any(|id| !self.local.portable_slots.contains_key(id))
+            || self
+                .local
+                .portable_services
+                .iter()
+                .any(|(service, imported)| {
+                    !self.definitions.services.contains_key(service)
+                        || imported
+                            .slots
+                            .iter()
+                            .any(|slot| !self.local.portable_slots.contains_key(slot))
+                })
+        {
+            return Err("A portable binding refers to an unknown project, service or slot".into());
         }
         if self
             .local
@@ -563,8 +642,14 @@ impl DefinitionDocument {
                 validate_process(process).map_err(|error| error.message)?;
             }
         }
-        self.compatibility_view().validate()?;
+        self.validate_compatibility(&self.compatibility_view())?;
         Ok(())
+    }
+
+    pub(crate) fn validate_compatibility(&self, config: &Config) -> Result<(), String> {
+        config.validate_with_unbound_projects(|id| {
+            self.definitions.portable_project_roots.contains_key(id)
+        })
     }
 
     pub(crate) fn inspect(&self, target: &DefinitionRef) -> Result<Value, AppError> {
@@ -585,7 +670,7 @@ impl DefinitionDocument {
                     "cwd": service.cwd,
                     "rootSlot": service.root_slot,
                     "requiredBindings": service.required_bindings,
-                    "executionKind": match record.execution { LocalExecution::Legacy { .. } => "legacy", LocalExecution::Process(_) => "process" },
+                    "executionKind": match record.execution { LocalExecution::Legacy { .. } => "legacy", LocalExecution::Process(_) => "process", LocalExecution::Unresolved => "unresolved" },
                     "executionRevision": record.execution_revision,
                     "approved": record.approved(),
                     "missingBindings": self.missing_bindings(service),
@@ -693,7 +778,7 @@ impl DefinitionDocument {
                             next_execution,
                             &actor.kind,
                             next.revision,
-                            actor.kind == "ui",
+                            actor.kind == "ui" && !next.local.portable_services.contains_key(&id),
                         ),
                     );
                 }
@@ -766,13 +851,20 @@ impl DefinitionDocument {
             .iter()
             .map(|(id, service)| {
                 let record = &self.local.execution[id];
-                let settings = if !record.approved() {
+                let settings = if matches!(record.execution, LocalExecution::Unresolved) {
+                    RuntimeDefinition::Blocked("BINDING_UNRESOLVED")
+                } else if !self.portable_process_runtime_allowed(id) {
+                    RuntimeDefinition::Blocked("BINDING_UNRESOLVED")
+                } else if !record.approved() {
                     RuntimeDefinition::Blocked("EXECUTION_UNAPPROVED")
                 } else if !self.missing_bindings(service).is_empty() {
                     RuntimeDefinition::Blocked("BINDING_UNRESOLVED")
                 } else {
                     match &record.execution {
-                        LocalExecution::Legacy { .. } if record.origin == "mcp" => {
+                        LocalExecution::Legacy { .. }
+                            if record.origin == "mcp"
+                                || self.local.portable_services.contains_key(id) =>
+                        {
                             match self.local.approved_roots.get(&service.root_slot) {
                                 Some(approved_root) => RuntimeDefinition::ReviewedLegacy {
                                     root: PathBuf::from(&self.local.roots[&service.root_slot]),
@@ -783,6 +875,9 @@ impl DefinitionDocument {
                             }
                         }
                         LocalExecution::Legacy { .. } => RuntimeDefinition::Legacy,
+                        LocalExecution::Unresolved => {
+                            RuntimeDefinition::Blocked("BINDING_UNRESOLVED")
+                        }
                         LocalExecution::Process(process) => {
                             match self.local.approved_roots.get(&service.root_slot) {
                                 Some(approved_root) => RuntimeDefinition::Process {
@@ -802,6 +897,30 @@ impl DefinitionDocument {
     }
 
     pub(crate) fn missing_bindings(&self, service: &ServiceDefinition) -> Vec<String> {
+        if let Some(imported) = self.local.portable_services.get(&service.id) {
+            let mut missing: BTreeSet<_> = imported
+                .slots
+                .iter()
+                .filter(|slot| {
+                    self.local
+                        .portable_slots
+                        .get(*slot)
+                        .is_none_or(|slot| !self.portable_slot_resolved(&service.id, slot))
+                })
+                .cloned()
+                .collect();
+            if matches!(imported.launch, LaunchSpec::Local { .. })
+                && !self.local.approved_roots.contains_key(&service.root_slot)
+                && self
+                    .definitions
+                    .portable_project_roots
+                    .get(&service.project_id)
+                    .is_none_or(Option::is_none)
+            {
+                missing.insert(service.root_slot.clone());
+            }
+            return missing.into_iter().collect();
+        }
         std::iter::once(&service.root_slot)
             .chain(&service.required_bindings)
             .filter(|slot| !self.local.roots.contains_key(*slot))
