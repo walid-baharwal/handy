@@ -269,7 +269,9 @@ pub fn revalidate<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution_bindings::image_source::{verify_running_image, Provenance, RuntimeVerification};
+    use crate::execution_bindings::image_source::{
+        verify_running_image, Provenance, RuntimeVerification,
+    };
 
     const API: Scope<'static> = Scope {
         lab_id: "fixture-lab",

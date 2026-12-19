@@ -1,11 +1,11 @@
 #[cfg(feature = "core")]
 pub mod application;
 #[cfg(feature = "core")]
+pub mod bindings;
+#[cfg(feature = "core")]
 pub mod cli;
 #[cfg(all(test, feature = "core"))]
 mod core_tests;
-#[cfg(feature = "core")]
-pub mod bindings;
 #[cfg(feature = "core")]
 mod definition_store;
 #[cfg(feature = "core")]
@@ -108,9 +108,7 @@ mod desktop {
         service_id: String,
         state: State<'_, AppState>,
     ) -> Result<Vec<BindingView>, AppError> {
-        state
-            .core
-            .list_desktop_bindings(&lab_id, Some(&service_id))
+        state.core.list_desktop_bindings(&lab_id, Some(&service_id))
     }
 
     #[tauri::command]

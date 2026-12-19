@@ -219,7 +219,9 @@ impl<'a> DockerLifecycle<'a> {
         pull_requested: bool,
         cache: &SelectorCache<'_>,
     ) -> Result<PreparedImage, LifecycleError> {
-        let mut image = self.prepare(plan.selection(pull_requested), cache, &[]).await?;
+        let mut image = self
+            .prepare(plan.selection(pull_requested), cache, &[])
+            .await?;
         image.compose = Some(ComposeIdentity {
             project: plan.project_name().into(),
             service: plan.service_id().into(),
@@ -243,8 +245,17 @@ impl<'a> DockerLifecycle<'a> {
         let instance_label = format!("{INSTANCE_LABEL}={instance}");
         let generation_label = format!("{GENERATION_LABEL}={generation}");
         let mut args = vec![
-            "container", "run", "--detach", "--pull=never", "--network=none",
-            "--name", &name, "--label", &instance_label, "--label", &generation_label,
+            "container",
+            "run",
+            "--detach",
+            "--pull=never",
+            "--network=none",
+            "--name",
+            &name,
+            "--label",
+            &instance_label,
+            "--label",
+            &generation_label,
         ];
         let compose_labels = image.compose.as_ref().map(|compose| {
             [
@@ -310,9 +321,17 @@ impl<'a> DockerLifecycle<'a> {
             return Err(LifecycleError::InvalidLogLimit);
         }
         self.inspect_claim(claim).await?;
-        Ok(self.docker.run_capture_streams(&[
-            "container", "logs", "--tail", &tail.to_string(), "--", &claim.id,
-        ]).await?)
+        Ok(self
+            .docker
+            .run_capture_streams(&[
+                "container",
+                "logs",
+                "--tail",
+                &tail.to_string(),
+                "--",
+                &claim.id,
+            ])
+            .await?)
     }
 
     pub async fn cleanup_pending(&self, claim: &PendingContainerClaim) -> Result<(), LifecycleError> {
@@ -460,13 +479,14 @@ fn valid_generation(generation: &str) -> bool {
     if generation.len() == 32 {
         return lower_hex(generation);
     }
-    generation.len() == 36 && generation.bytes().enumerate().all(|(index, byte)| {
-        if matches!(index, 8 | 13 | 18 | 23) {
-            byte == b'-'
-        } else {
-            byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
-        }
-    })
+    generation.len() == 36
+        && generation.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+            }
+        })
 }
 
 fn valid_container_id(id: &str) -> bool {
@@ -612,18 +632,29 @@ mod tests {
         use crate::execution_bindings::compose::{inspect_compose, ComposeInputs};
         let (fixture, docker) = Fixture::new("ok").await;
         std::fs::write(fixture.0.join("compose.yml"), "# fixture only").unwrap();
-        let plan = inspect_compose(&docker, ComposeInputs {
-            approved_root: &fixture.0,
-            compose_path: std::path::Path::new("compose.yml"),
-            project_name: "handy-fixture",
-            service_id: "api",
-            explicit_services: &["api"],
-            selected_platform: PLATFORM,
-        }).await.unwrap();
+        let plan = inspect_compose(
+            &docker,
+            ComposeInputs {
+                approved_root: &fixture.0,
+                compose_path: std::path::Path::new("compose.yml"),
+                project_name: "handy-fixture",
+                service_id: "api",
+                explicit_services: &["api"],
+                selected_platform: PLATFORM,
+            },
+        )
+        .await
+        .unwrap();
         let lifecycle = DockerLifecycle::new(&docker);
         let images = [docker.inspect(OLD).await.unwrap()];
-        let prepared = lifecycle.prepare_compose(&plan, false, &SelectorCache::new(&images)).await.unwrap();
-        let claim = lifecycle.launch("compose-api", FIRST, prepared).await.unwrap();
+        let prepared = lifecycle
+            .prepare_compose(&plan, false, &SelectorCache::new(&images))
+            .await
+            .unwrap();
+        let claim = lifecycle
+            .launch("compose-api", FIRST, prepared)
+            .await
+            .unwrap();
         assert_eq!(claim.image_id(), OLD);
         assert!(fixture.calls().iter().any(|call| {
             call.starts_with(&["container".into(), "run".into()])
