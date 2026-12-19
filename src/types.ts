@@ -68,6 +68,12 @@ export interface RuntimeEntry extends InstanceIdentity {
   cleanupPending: boolean;
   health: "unknown" | "healthy" | "unhealthy";
   worktree?: { bindingId: string; revision: string; dirty: boolean };
+  container?: {
+    runtimeId?: string;
+    imageId: string;
+    platform: string;
+    verified: boolean;
+  };
   exitCode?: number;
   startedAt?: number;
 }
@@ -147,7 +153,11 @@ export interface DefinitionPreview {
   diff: { field: string; before?: unknown; after?: unknown }[];
   missingBindings: string[];
   affectedActiveInstances: string[];
-  trustChanges: { serviceId: string; executionRevision: number; approved: boolean }[];
+  trustChanges: {
+    serviceId: string;
+    executionRevision: number;
+    approved: boolean;
+  }[];
   expiresAt: number;
 }
 
@@ -198,7 +208,12 @@ export interface DefinitionTrustReview {
   approved: boolean;
   execution:
     | ({ kind: "process" } & StructuredExecution)
-    | { kind: "legacy"; start: string; status?: string | null; cleanup?: string | null };
+    | {
+        kind: "legacy";
+        start: string;
+        status?: string | null;
+        cleanup?: string | null;
+      };
   workingDirectory: string;
 }
 

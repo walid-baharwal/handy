@@ -1,3 +1,5 @@
+#[path = "container_runtime.rs"]
+mod container_runtime;
 use crate::bindings::WorktreeEvidence;
 use crate::definitions::{Program, RuntimeDefinition};
 use crate::events::Changes;
@@ -5,6 +7,8 @@ use crate::execution_bindings::worktree::FrozenLaunch;
 use crate::instance::{InstanceKey, DEFAULT_LAB_ID};
 use crate::model::{Config, HandyCommand, Project};
 use crate::security::Environment;
+pub(crate) use container_runtime::ContainerLaunchSettings;
+use container_runtime::{ContainerEvidence, ContainerRuntime};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -42,6 +46,8 @@ pub struct RuntimeEntry {
     pub generation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<ContainerEvidence>,
     pub status: ProcessStatus,
     pub managed: bool,
     pub cleanup_pending: bool,
@@ -230,6 +236,7 @@ struct RuntimeState {
     entries: HashMap<InstanceKey, RuntimeEntry>,
     controls: HashMap<InstanceKey, ProcessControl>,
     launches: HashMap<InstanceKey, Arc<LaunchRecord>>,
+    containers: HashMap<InstanceKey, ContainerRuntime>,
     cleanup: HashMap<InstanceKey, Cleanup>,
     releasing: HashSet<InstanceKey>,
     status_warnings: HashSet<InstanceKey>,
@@ -289,6 +296,7 @@ impl RuntimeManager {
                 entries: HashMap::new(),
                 controls: HashMap::new(),
                 launches: HashMap::new(),
+                containers: HashMap::new(),
                 cleanup: HashMap::new(),
                 releasing: HashSet::new(),
                 probes: HashMap::new(),
@@ -394,6 +402,7 @@ impl RuntimeManager {
         let active: HashSet<_> = state
             .launches
             .keys()
+            .chain(state.containers.keys())
             .chain(state.releasing.iter())
             .cloned()
             .collect();
@@ -477,6 +486,9 @@ impl RuntimeManager {
     ) -> Result<(), String> {
         let (launch, probe, definition) = {
             let mut state = self.state.lock().unwrap();
+            if state.containers.contains_key(key) {
+                return Ok(());
+            }
             let launch = state.launches.get(key).cloned();
             if (launch.is_none() && state.config_revision != revision)
                 || state.controls.contains_key(key)
@@ -605,6 +617,9 @@ impl RuntimeManager {
         observe_existing: bool,
     ) -> Result<StartDisposition, String> {
         let mut state = self.state.lock().unwrap();
+        if state.containers.contains_key(key) {
+            return Err("INSTANCE_CONFLICT: the instance already uses the Docker backend".into());
+        }
         if state.releasing.contains(key) {
             return Err(
                 "CLEANUP_PENDING: wait for the existing release before starting this service"
@@ -867,6 +882,10 @@ impl RuntimeManager {
         project: &Project,
         explicit_desktop: bool,
     ) -> Result<bool, String> {
+        let container = self.state.lock().unwrap().containers.contains_key(key);
+        if container {
+            return self.release_container(key).await;
+        }
         let desktop = if explicit_desktop {
             let definition = self
                 .state
@@ -896,6 +915,10 @@ impl RuntimeManager {
         key: &InstanceKey,
         desktop: Option<LaunchSettings>,
     ) -> Result<bool, String> {
+        let container = self.state.lock().unwrap().containers.contains_key(key);
+        if container {
+            return self.release_container(key).await;
+        }
         let (control, cleanup, generation) = {
             let mut state = self.state.lock().unwrap();
             if state.releasing.contains(key) {
@@ -1136,6 +1159,7 @@ impl RuntimeManager {
         status: ProcessStatus,
         exit_code: Option<i32>,
     ) {
+        let container = state.containers.get(key).map(ContainerRuntime::evidence);
         let cleanup = state.cleanup.get(key);
         let running = state.controls.contains_key(key);
         let worktree = state
@@ -1149,15 +1173,20 @@ impl RuntimeManager {
         if entry.generation_id != generation.map(|id| id.to_string()) {
             entry.started_at = None;
         }
-        if running && status == ProcessStatus::Running && entry.started_at.is_none() {
+        if (running || container.is_some())
+            && status == ProcessStatus::Running
+            && entry.started_at.is_none()
+        {
             entry.started_at = Some(now());
         }
         entry.generation_id = generation.map(|id| id.to_string());
         entry.worktree = worktree;
         entry.status = status;
         entry.exit_code = exit_code;
-        entry.managed = running || cleanup.is_some_and(|cleanup| cleanup.owned);
-        entry.cleanup_pending = cleanup.is_some();
+        entry.managed =
+            running || container.is_some() || cleanup.is_some_and(|cleanup| cleanup.owned);
+        entry.cleanup_pending = container.is_some() || cleanup.is_some();
+        entry.container = container;
         self.changes.notify();
     }
 
@@ -1338,6 +1367,7 @@ fn stopped_entry(key: &InstanceKey) -> RuntimeEntry {
         instance_id: key.encoded(),
         generation_id: None,
         worktree: None,
+        container: None,
         health: "unknown".into(),
         status: ProcessStatus::Stopped,
         managed: false,

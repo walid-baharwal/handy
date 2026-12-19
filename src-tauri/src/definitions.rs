@@ -159,6 +159,8 @@ pub(crate) struct PortableDefinitions {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct LocalDefinitions {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) containers: BTreeMap<String, crate::application::ContainerBinding>,
     #[serde(default)]
     pub(crate) bindings: crate::bindings::LocalBindings,
     pub(crate) roots: BTreeMap<String, String>,
@@ -313,6 +315,9 @@ impl DefinitionDocument {
         self.local
             .execution
             .retain(|id, _| config.commands.contains_key(id));
+        self.local
+            .containers
+            .retain(|id, _| config.commands.contains_key(id));
         for command in config.commands.into_values() {
             let service = self
                 .definitions
@@ -459,6 +464,14 @@ impl DefinitionDocument {
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.schema_version != CONFIG_VERSION || self.revision == 0 {
             return Err("Unsupported definition document version or revision".into());
+        }
+        if self
+            .local
+            .containers
+            .iter()
+            .any(|(id, binding)| !self.definitions.services.contains_key(id) || !binding.validate())
+        {
+            return Err("A local container binding has invalid image or service settings".into());
         }
         for (id, project) in &self.definitions.projects {
             if id != &project.id || !self.definitions.binding_slots.contains(id) {

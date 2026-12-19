@@ -36,6 +36,7 @@ const HELP: &str = "Handy local automation\n\
   bindings              List, inspect or preview worktree bindings\n\
   restart               Restart one instance with its selected binding\n\
   switch                Apply a previewed binding switch\n\
+  images                List, refresh, preview, switch or restore images\n\
   mcp                   Forward MCP over standard input and output\n\
 \nHandy must be open with local automation enabled. Help and version work offline.\n\
 Use --json for a single JSON result. Run handy COMMAND --help for options.\n\
@@ -65,6 +66,11 @@ enum Command {
     BindingPreview,
     Restart,
     Switch,
+    ImageList,
+    ImageRefresh,
+    ImagePreview,
+    ImageSwitch,
+    ImageRestore,
 }
 
 impl Command {
@@ -122,6 +128,16 @@ impl Command {
                     "Usage: handy bindings list|inspect|preview",
                 )),
             },
+            "images" => match arguments.next().as_deref().and_then(|arg| arg.to_str()) {
+                Some("list") => Ok(Self::ImageList),
+                Some("refresh") => Ok(Self::ImageRefresh),
+                Some("preview") => Ok(Self::ImagePreview),
+                Some("switch") => Ok(Self::ImageSwitch),
+                Some("restore") => Ok(Self::ImageRestore),
+                _ => Err(Failure::arguments(
+                    "Usage: handy images list|refresh|preview|switch|restore",
+                )),
+            },
             "restart" => Ok(Self::Restart),
             "switch" => Ok(Self::Switch),
             "start" => Ok(Self::Start),
@@ -143,6 +159,8 @@ impl Command {
                     | Self::Activations
                     | Self::Operations
                     | Self::Logs
+                    | Self::ImageList
+                    | Self::ImageRefresh
             );
         }
         if self.writes()
@@ -159,6 +177,15 @@ impl Command {
             Self::BindingPreview => matches!(option, "--instance" | "--binding"),
             Self::Restart => matches!(option, "--instance" | "--preview"),
             Self::Switch => matches!(option, "--instance" | "--binding" | "--preview"),
+            Self::ImageList | Self::ImageRefresh => matches!(
+                option,
+                "--lab" | "--service" | "--source" | "--pr" | "--commit"
+            ),
+            Self::ImagePreview => matches!(
+                option,
+                "--lab" | "--service" | "--session" | "--candidate" | "--restore" | "--allow-pull"
+            ),
+            Self::ImageSwitch | Self::ImageRestore => option == "--preview",
             Self::Services => matches!(
                 option,
                 "--project"
@@ -211,13 +238,23 @@ impl Command {
             Self::BindingPreview => "handy_binding_preview",
             Self::Restart => "handy_restart",
             Self::Switch => "handy_switch",
+            Self::ImageList => "handy_image_list",
+            Self::ImageRefresh => "handy_image_refresh",
+            Self::ImagePreview => "handy_image_preview",
+            Self::ImageSwitch => "handy_image_switch",
+            Self::ImageRestore => "handy_image_restore",
         }
     }
 
     fn writes(self) -> bool {
         matches!(
             self,
-            Self::Start | Self::Stop | Self::Restart | Self::Switch
+            Self::Start
+                | Self::Stop
+                | Self::Restart
+                | Self::Switch
+                | Self::ImageSwitch
+                | Self::ImageRestore
         )
     }
 }
@@ -321,7 +358,7 @@ fn required<'a>(flags: &'a BTreeMap<String, String>, name: &str) -> Result<&'a s
         .ok_or_else(|| Failure::arguments(format!("Provide {name}")))
 }
 
-fn binding_args(
+fn binding_or_image_args(
     command: Command,
     flags: &BTreeMap<String, String>,
     request: &mut Map<String, Value>,
@@ -329,6 +366,8 @@ fn binding_args(
     let required_flags: &[&str] = match command {
         Command::BindingInspect => &["--binding"],
         Command::BindingPreview => &["--instance"],
+        Command::ImageList | Command::ImageRefresh => &["--service"],
+        Command::ImagePreview => &["--service"],
         _ => &[],
     };
     for flag in required_flags {
@@ -339,10 +378,48 @@ fn binding_args(
         ("--service", "serviceId"),
         ("--binding", "bindingId"),
         ("--instance", "instanceId"),
+        ("--candidate", "candidateId"),
+        ("--source", "sourceId"),
+        ("--commit", "commit"),
+        ("--cursor", "cursor"),
+        ("--session", "expectedSessionId"),
     ] {
         if let Some(value) = flags.get(flag) {
             request.insert(key.into(), json!(value));
         }
+    }
+    if matches!(
+        command,
+        Command::ImageList | Command::ImageRefresh | Command::ImagePreview
+    ) {
+        request
+            .entry("labId".to_owned())
+            .or_insert_with(|| json!("default"));
+    }
+    if matches!(command, Command::ImageList | Command::ImageRefresh) {
+        request.insert(
+            "limit".into(),
+            json!(integer(flags, "--limit", 50, 1, 200)?),
+        );
+        if flags.contains_key("--pr") {
+            request.insert(
+                "pullRequest".into(),
+                json!(integer(flags, "--pr", 0, 1, u64::MAX)?),
+            );
+        }
+    }
+    if command == Command::ImagePreview {
+        let restore = flags.contains_key("--restore");
+        if restore == flags.contains_key("--candidate") {
+            return Err(Failure::arguments(
+                "Provide exactly one of --candidate or --restore",
+            ));
+        }
+        request.insert("restore".into(), json!(restore));
+        request.insert(
+            "pullRequested".into(),
+            json!(flags.contains_key("--allow-pull")),
+        );
     }
     Ok(())
 }
@@ -385,8 +462,10 @@ fn parse(
             continue;
         }
         let value = match (flag, inline) {
-            ("--wait" | "--verbose" | "--stdin", None) => "true".into(),
-            ("--wait" | "--verbose" | "--stdin", Some(_)) => {
+            ("--wait" | "--verbose" | "--stdin" | "--restore" | "--allow-pull", None) => {
+                "true".into()
+            }
+            ("--wait" | "--verbose" | "--stdin" | "--restore" | "--allow-pull", Some(_)) => {
                 return Err(Failure::arguments(format!("{flag} does not take a value")));
             }
             ("--contains", Some(value)) => value.to_owned(),
@@ -496,7 +575,9 @@ fn parse(
                 .ok_or_else(|| Failure::arguments("Provide the exact --activation ID"))?;
             request.insert("activationId".into(), json!(activation));
         } else {
-            request.insert("instanceId".into(), json!(required(&flags, "--instance")?));
+            if matches!(command, Command::Restart | Command::Switch) {
+                request.insert("instanceId".into(), json!(required(&flags, "--instance")?));
+            }
             if command == Command::Switch {
                 request.insert("bindingId".into(), json!(required(&flags, "--binding")?));
             }
@@ -508,9 +589,14 @@ fn parse(
         }
     } else if matches!(
         command,
-        Command::BindingList | Command::BindingInspect | Command::BindingPreview
+        Command::BindingList
+            | Command::BindingInspect
+            | Command::BindingPreview
+            | Command::ImageList
+            | Command::ImageRefresh
+            | Command::ImagePreview
     ) {
-        binding_args(command, &flags, &mut request)?;
+        binding_or_image_args(command, &flags, &mut request)?;
     } else {
         match command {
             Command::Status
@@ -629,6 +715,7 @@ fn command_help(name: &str) -> Option<&'static str> {
         "bindings" => "Usage: handy bindings list [--lab ID] [--service ID] [--json]\n       handy bindings inspect --binding ID [--lab ID] [--json]\n       handy bindings preview --instance ID [--binding ID] [--json]",
         "restart" => "Usage: handy restart --instance ID [--preview ID] [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]",
         "switch" => "Usage: handy switch --instance ID --binding ID --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]",
+        "images" => "Usage: handy images list|refresh --service ID [--lab ID] [--source ID] [--pr N] [--commit SHA] [--limit N] [--cursor CURSOR] [--json]\n       handy images preview --service ID [--lab ID] (--candidate ID | --restore) [--session ID] [--allow-pull] [--json]\n       handy images switch|restore --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]\nRun images refresh explicitly to update the catalog. Image pulls require a preview with --allow-pull.",
         "mcp" => "Usage: handy mcp [--connection PATH]\nConnect an MCP client over standard input and output.",
         _ => return None,
     })
@@ -777,6 +864,8 @@ impl Failure {
             | "INVALID_ACTIVATION_ID"
             | "INVALID_INSTANCE_ID"
             | "BINDING_INVALID"
+            | "INVALID_TARGET"
+            | "INVALID_IMAGE_CANDIDATE"
             | "PREVIEW_REQUIRED"
             | "INVALID_REQUEST_ID"
             | "INVALID_FILTER"
@@ -793,7 +882,9 @@ impl Failure {
             | "HANDY_UNAVAILABLE"
             | "RUNTIME_UNAVAILABLE"
             | "DEFINITION_EDITS_DISABLED"
-            | "EXECUTION_UNAPPROVED" => 3,
+            | "EXECUTION_UNAPPROVED"
+            | "DOCKER_UNAVAILABLE"
+            | "PULL_APPROVAL_REQUIRED" => 3,
             "STALE_SESSION"
             | "SESSION_CHANGED"
             | "STALE_REVISION"
@@ -814,6 +905,9 @@ impl Failure {
             | "INSTANCE_NOT_OWNED"
             | "INSTANCE_NOT_RUNNING"
             | "INSTANCE_SHARED"
+            | "IMAGE_UNAVAILABLE"
+            | "IMAGE_PREVIEW_CHANGED"
+            | "CONTAINER_BINDING_REQUIRED"
             | "SERVICE_IN_USE"
             | "RECIPE_IN_USE"
             | "OPERATION_IN_PROGRESS" => 4,
@@ -965,7 +1059,7 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
     }
 
     let mut recovery = Reply::default();
-    if command.writes() {
+    if command.writes() || command == Command::ImagePreview {
         if !arguments.contains_key("expectedSessionId") {
             let status = call(
                 &client,

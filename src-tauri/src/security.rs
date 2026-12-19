@@ -97,7 +97,7 @@ impl Environment {
                         }
                     } else if matches!(
                         key.as_str(),
-                        "name" | "baseDir" | "cwd" | "message" | "startupWarning" | "text"
+                        "name" | "baseDir" | "cwd" | "message" | "startupWarning" | "text" | "tag"
                     ) {
                         if let Value::String(text) = value {
                             *text = self.redact(text);
@@ -157,6 +157,8 @@ pub fn safe_agent_routes(value: &Value) -> bool {
                     | "labId"
                     | "serviceId"
                     | "bindingId"
+                    | "candidateId"
+                    | "sourceId"
             ) {
                 value
                     .as_str()

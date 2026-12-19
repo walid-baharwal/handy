@@ -31,3 +31,16 @@ handy switch --instance INSTANCE_ID --binding BINDING_ID --preview PREVIEW_ID \
 ```
 
 Use the session and preview IDs returned by the preview. A switch requires a sole activation owner. Release competing activations through their owners before retrying. The receipt reports the replacement and any restoration outcome. Reuse the original request UUID after uncertain delivery. Use `handy restart --instance INSTANCE_ID` to restart with the instance's selected binding.
+
+## Select one container image
+
+Use the lab and service IDs for a container service that has an approved Docker binding. Listing reads the current catalog. Refresh explicitly to inspect the local engine and configured image records.
+
+```sh
+handy images list --lab LAB_ID --service SERVICE_ID --json
+handy images refresh --lab LAB_ID --service SERVICE_ID --json
+handy images preview --lab LAB_ID --service SERVICE_ID --candidate CANDIDATE_ID --json
+handy images switch --preview PREVIEW_ID --session SESSION_ID --request-id REQUEST_UUID --wait --json
+```
+
+The preview identifies the exact artifact and platform. If a published digest needs a pull, create a preview with `--allow-pull` and review that disclosure before applying. To return to the previous selection, preview with `--restore` in place of `--candidate`, then apply that preview with `images restore`. Both operations are scoped to one service and require a sole activation owner.
