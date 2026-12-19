@@ -609,12 +609,17 @@ mod tests {
             ));
             std::fs::create_dir(&root).unwrap();
             std::fs::write(root.join("mode"), mode).unwrap();
+            let fixture = Self(root);
+            let docker = fixture.open().await;
+            (fixture, docker)
+        }
+
+        async fn open(&self) -> LocalDockerImages {
             let executable = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("src/execution_bindings/docker_lifecycle_fixture.py");
-            let docker = LocalDockerImages::open(executable, root.clone(), "fixture")
+            LocalDockerImages::open(executable, self.0.clone(), "fixture")
                 .await
-                .unwrap();
-            (Self(root), docker)
+                .unwrap()
         }
 
         fn calls(&self) -> Vec<Vec<String>> {
@@ -957,10 +962,7 @@ mod tests {
         let claim = launch_first(&lifecycle, &docker).await;
         let retained = claim.durable_identity(docker.daemon_id().await.unwrap());
         let id = claim.runtime_id().to_owned();
-        let restarted =
-            LocalDockerImages::open(fixture.0.join("docker-fake"), fixture.0.clone(), "fixture")
-                .await
-                .unwrap();
+        let restarted = fixture.open().await;
         let cleanup = DockerLifecycle::new(&restarted);
         assert_eq!(
             cleanup.observe_durable(&id, &retained).await,
