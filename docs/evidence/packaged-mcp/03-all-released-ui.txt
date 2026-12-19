@@ -1,0 +1,55 @@
+handy
+Handy
+Handy
+H
+handy
+LOCAL SERVICE SWITCHBOARD
+01 Stacks
+02 Recipes
+03 Console
+ON DEVICE
+v0.1
+Shared runtime activity
+MCP enabled
+Disable access
+Rotate access
+Connection file: /tmp/handy-smoke-fafn5u3z/data/app.handy.desktop/ipc/connection.json
+Operations · 0 in progress
+￼Operations · 0 in progress
+CONTROL ROOM / LIVE OUTPUT
+The machine is talking.
+The machine is talking.
+Everything Handy starts in this session, collected without asking you to hunt through terminal tabs.
+All services 3 VISIBLE
+Shared fixture STOPPED · UNKNOWN HEALTH
+API fixture STOPPED · UNKNOWN HEALTH
+Worker fixture STOPPED · UNKNOWN HEALTH
+Search session logs…
+
+Following
+Copy
+Clear
+7:54:12 PM
+Shared fixture
+7:54:12 PM
+API fixture
+7:54:12 PM
+Shared fixture
+7:54:12 PM
+Shared fixture
+7:54:12 PM
+API fixture
+7:54:12 PM
+API fixture
+7:54:12 PM
+Worker fixture
+7:54:12 PM
+Worker fixture
+7:54:12 PM
+Worker fixture
+7:54:13 PM
+API fixture
+7:54:13 PM
+Shared fixture
+7:54:13 PM
+Worker fixture

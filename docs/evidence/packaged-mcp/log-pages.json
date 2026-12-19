@@ -1,0 +1,158 @@
+[
+  {
+    "cursor": {
+      "sequence": 2,
+      "sessionId": "f951d2d6-15e2-4477-8cfd-52285595840e"
+    },
+    "earliestSequence": 1,
+    "entries": [
+      {
+        "commandId": "1ae37142-87e6-4453-9f1c-e8a0902df5d4",
+        "sequence": 1,
+        "stream": "system",
+        "text": "Started in /tmp/handy-smoke-fafn5u3z/lab",
+        "timestamp": 1793544852162
+      },
+      {
+        "commandId": "bda75761-4d3a-4a36-afcd-c64ff54550bc",
+        "sequence": 2,
+        "stream": "system",
+        "text": "Started in /tmp/handy-smoke-fafn5u3z/lab",
+        "timestamp": 1793544852227
+      }
+    ],
+    "gap": false,
+    "hasMore": true,
+    "reset": false
+  },
+  {
+    "cursor": {
+      "sequence": 4,
+      "sessionId": "f951d2d6-15e2-4477-8cfd-52285595840e"
+    },
+    "earliestSequence": 1,
+    "entries": [
+      {
+        "commandId": "1ae37142-87e6-4453-9f1c-e8a0902df5d4",
+        "sequence": 3,
+        "stream": "stdout",
+        "text": "1 ready",
+        "timestamp": 1793544852227
+      },
+      {
+        "commandId": "1ae37142-87e6-4453-9f1c-e8a0902df5d4",
+        "sequence": 4,
+        "stream": "stdout",
+        "text": "[redacted]",
+        "timestamp": 1793544852227
+      }
+    ],
+    "gap": false,
+    "hasMore": true,
+    "reset": false
+  },
+  {
+    "cursor": {
+      "sequence": 6,
+      "sessionId": "f951d2d6-15e2-4477-8cfd-52285595840e"
+    },
+    "earliestSequence": 1,
+    "entries": [
+      {
+        "commandId": "bda75761-4d3a-4a36-afcd-c64ff54550bc",
+        "sequence": 5,
+        "stream": "stdout",
+        "text": "0 ready",
+        "timestamp": 1793544852284
+      },
+      {
+        "commandId": "bda75761-4d3a-4a36-afcd-c64ff54550bc",
+        "sequence": 6,
+        "stream": "stdout",
+        "text": "[redacted]",
+        "timestamp": 1793544852284
+      }
+    ],
+    "gap": false,
+    "hasMore": true,
+    "reset": false
+  },
+  {
+    "cursor": {
+      "sequence": 8,
+      "sessionId": "f951d2d6-15e2-4477-8cfd-52285595840e"
+    },
+    "earliestSequence": 1,
+    "entries": [
+      {
+        "commandId": "c75ba61f-0bc9-4586-8949-b8cb592415a4",
+        "sequence": 7,
+        "stream": "system",
+        "text": "Started in /tmp/handy-smoke-fafn5u3z/lab",
+        "timestamp": 1793544852366
+      },
+      {
+        "commandId": "c75ba61f-0bc9-4586-8949-b8cb592415a4",
+        "sequence": 8,
+        "stream": "stdout",
+        "text": "2 ready",
+        "timestamp": 1793544852412
+      }
+    ],
+    "gap": false,
+    "hasMore": true,
+    "reset": false
+  },
+  {
+    "cursor": {
+      "sequence": 10,
+      "sessionId": "f951d2d6-15e2-4477-8cfd-52285595840e"
+    },
+    "earliestSequence": 1,
+    "entries": [
+      {
+        "commandId": "c75ba61f-0bc9-4586-8949-b8cb592415a4",
+        "sequence": 9,
+        "stream": "stdout",
+        "text": "[redacted]",
+        "timestamp": 1793544852412
+      },
+      {
+        "commandId": "bda75761-4d3a-4a36-afcd-c64ff54550bc",
+        "sequence": 10,
+        "stream": "system",
+        "text": "Stopped",
+        "timestamp": 1793544853106
+      }
+    ],
+    "gap": false,
+    "hasMore": true,
+    "reset": false
+  },
+  {
+    "cursor": {
+      "sequence": 12,
+      "sessionId": "f951d2d6-15e2-4477-8cfd-52285595840e"
+    },
+    "earliestSequence": 1,
+    "entries": [
+      {
+        "commandId": "1ae37142-87e6-4453-9f1c-e8a0902df5d4",
+        "sequence": 11,
+        "stream": "system",
+        "text": "Stopped",
+        "timestamp": 1793544853597
+      },
+      {
+        "commandId": "c75ba61f-0bc9-4586-8949-b8cb592415a4",
+        "sequence": 12,
+        "stream": "system",
+        "text": "Stopped",
+        "timestamp": 1793544853618
+      }
+    ],
+    "gap": false,
+    "hasMore": false,
+    "reset": false
+  }
+]

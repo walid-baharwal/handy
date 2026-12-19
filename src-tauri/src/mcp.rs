@@ -1,0 +1,311 @@
+use crate::application::{Actor, AppError, HandyApplication, LogRequest, OperationRequest};
+use rmcp::{
+    model::*,
+    service::{RequestContext, RoleServer},
+    ErrorData, ServerHandler,
+};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct HandyMcp {
+    pub app: Arc<HandyApplication>,
+    pub actor: Actor,
+    pub access: crate::ipc::Access,
+    pub generation: String,
+}
+
+impl HandyMcp {
+    pub fn invoke(&self, name: &str, arguments: Value) -> Result<Value, AppError> {
+        if !self.access.authorized(&self.generation) {
+            return Err(AppError::new(
+                "ACCESS_REVOKED",
+                "MCP access was disabled or rotated in Handy",
+            ));
+        }
+        let result = match name {
+            "handy_snapshot" | "handy_effective_config" => self.app.agent_snapshot(),
+            "handy_list_projects" => {
+                json!({"sessionId": self.app.changes.session_id, "projects": self.app.agent_snapshot()["config"]["projects"]})
+            }
+            "handy_list_recipes" => {
+                json!({"sessionId": self.app.changes.session_id, "recipes": self.app.agent_snapshot()["config"]["groups"]})
+            }
+            "handy_list_services" | "handy_health" => {
+                let snapshot = self.app.agent_snapshot();
+                json!({"sessionId": snapshot["sessionId"], "revision": snapshot["revision"], "services": snapshot["config"]["commands"], "runtime": snapshot["runtime"], "activations": snapshot["activations"]})
+            }
+            "handy_start" | "handy_stop" => {
+                let mut arguments = arguments;
+                let object = arguments
+                    .as_object_mut()
+                    .ok_or_else(|| AppError::new("INVALID_ARGUMENTS", "Expected an object"))?;
+                object.insert(
+                    "action".into(),
+                    json!(if name == "handy_start" {
+                        "start"
+                    } else {
+                        "stop"
+                    }),
+                );
+                let request: OperationRequest = serde_json::from_value(arguments).map_err(|_| AppError::new("INVALID_ARGUMENTS", "Provide requestId, expectedSessionId and target for start or activationId for stop"))?;
+                serde_json::to_value(self.app.submit(request, self.actor.clone())?).unwrap()
+            }
+            "handy_operation" => {
+                let id = arguments.get("id").and_then(Value::as_str).ok_or_else(|| {
+                    AppError::new(
+                        "INVALID_ARGUMENTS",
+                        "id must be an operation ID or request key",
+                    )
+                })?;
+                serde_json::to_value(self.app.operation(id)?).unwrap()
+            }
+            "handy_logs" => {
+                let request: LogRequest = serde_json::from_value(arguments).map_err(|_| {
+                    AppError::new("INVALID_ARGUMENTS", "Invalid log cursor or limits")
+                })?;
+                serde_json::to_value(self.app.logs(request)?).unwrap()
+            }
+            _ => return Err(AppError::new("TOOL_NOT_FOUND", "Unknown Handy tool")),
+        };
+        if !crate::security::safe_agent_routes(&result) {
+            return Err(AppError::new("UNSAFE_IDENTIFIER", "A saved identifier cannot be exposed to automation. Repair it in Handy before using MCP."));
+        }
+        let mut result = result;
+        if matches!(name, "handy_start" | "handy_stop" | "handy_operation") {
+            self.app.runtime.environment.project_agent(&mut result);
+        }
+        Ok(result)
+    }
+}
+
+pub fn tools() -> Vec<Tool> {
+    let empty = json!({"type":"object","properties":{},"additionalProperties":false});
+    let target = json!({"type":"object","properties":{"kind":{"enum":["project","command","group"]},"id":{"type":"string"}},"required":["kind","id"],"additionalProperties":false});
+    let mutation = |is_start| {
+        json!({"type":"object","properties":{
+        "requestId":{"type":"string","format":"uuid","description":"Stable UUID for this action; reuse on timeout or reconnect"},
+        "expectedSessionId":{"type":"string","description":"sessionId from the current authoritative snapshot"},
+        if is_start {"target"} else {"activationId"}: if is_start {target.clone()} else {json!({"type":"string"})}
+    },"required":["requestId","expectedSessionId",if is_start {"target"} else {"activationId"}],"additionalProperties":false})
+    };
+    [
+        ("handy_snapshot", "Fresh authoritative state, activations and operations. Read after reconnect or an event gap. Shell text and secrets are withheld.", empty.clone(), true),
+        ("handy_effective_config", "Inspect the current configuration and runtime. Inherited environment values and legacy shell text are withheld.", empty.clone(), true),
+        ("handy_list_projects", "List saved projects from Handy's shared configuration.", empty.clone(), true),
+        ("handy_list_services", "List the same service definitions and states shown in Handy.", empty.clone(), true),
+        ("handy_list_recipes", "List saved groups as recipes. This does not execute them.", empty.clone(), true),
+        ("handy_health", "Inspect lifecycle, ownership and health. Legacy status checks establish liveness; health is unknown without a readiness probe.", empty.clone(), true),
+        ("handy_start", "Acquire a new activation and queue startup. Configured commands can have destructive side effects. Returns an operation immediately. Identical requestId retries cannot create another activation.", mutation(true), false),
+        ("handy_stop", "Release exactly one activation. Keep services needed by other activations. Returns an operation immediately. Configured cleanup commands can have destructive side effects.", mutation(false), false),
+        ("handy_operation", "Query progress by operation ID or original requestId, including after a timeout. Accepted operations outlive connections.", json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}), true),
+        ("handy_logs", "Read redacted bounded logs with a session cursor. gap/reset signals clearing, eviction or restart. Oversized entries are truncated to fit the byte budget.", json!({"type":"object","properties":{
+            "cursor":{"type":"object","properties":{"sessionId":{"type":"string"},"sequence":{"type":"integer","minimum":0}},"required":["sessionId","sequence"],"additionalProperties":false},
+            "commandId":{"type":"string"},"maxEntries":{"type":"integer","minimum":1,"maximum":1000},"maxBytes":{"type":"integer","minimum":1024,"maximum":1048576}
+        },"additionalProperties":false}), true),
+    ].into_iter().map(|(name, description, schema, read_only)| {
+        Tool::new(name, description, Arc::new(schema.as_object().unwrap().clone()))
+            .with_annotations(ToolAnnotations::new().read_only(read_only).idempotent(true).destructive(!read_only).open_world(!read_only))
+    }).collect()
+}
+
+impl ServerHandler for HandyMcp {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("handy", env!("CARGO_PKG_VERSION")))
+            .with_instructions("Handy must already be running. Read handy_snapshot first and after reconnect. Use stable requestId UUIDs for retries; track operation IDs. Disconnecting never releases services. Stop explicit activation IDs only. No definition editing, bindings or import/export in phase one.")
+    }
+
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult {
+            tools: tools(),
+            ..Default::default()
+        })
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let result = self.invoke(
+            &request.name,
+            Value::Object(request.arguments.unwrap_or_default()),
+        );
+        let result = match result {
+            Ok(value) => CallToolResult::structured(value),
+            Err(mut error) => {
+                error.message = self.app.runtime.environment.redact(&error.message);
+                let mut result = CallToolResult::structured(json!({"error":error}));
+                result.is_error = Some(true);
+                result
+            }
+        };
+        Ok(result.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::{Action, OperationRequest};
+    use crate::ipc::{connect, LocalEndpoint};
+    use crate::model::{HandyCommand, Project, TargetKind, TargetRef};
+    use rmcp::ServiceExt;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn real_mcp_preserves_long_identifiers_and_refuses_unsafe_ones() {
+        let directory = std::env::temp_dir().join(format!("h-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let app = HandyApplication::open(directory.clone()).unwrap();
+        let id = "a".repeat(380);
+        let project = Project {
+            id: "p".into(),
+            name: "Example".into(),
+            base_dir: directory.to_string_lossy().into_owned(),
+            command_ids: vec![],
+        };
+        let command = HandyCommand {
+            id: id.clone(),
+            project_id: "p".into(),
+            name: "Service".into(),
+            command: "echo secret".into(),
+            cwd: ".".into(),
+            stop_command: None,
+            status_command: None,
+        };
+        app.save_project(project.clone(), vec![command.clone()], 1)
+            .unwrap();
+        let endpoint = LocalEndpoint::start(app.clone(), &directory).unwrap();
+        let status = endpoint.set_enabled(true).unwrap();
+        let client = ()
+            .serve(
+                connect(&PathBuf::from(status.connection_file))
+                    .await
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let response = client
+            .call_tool(CallToolRequestParams::new("handy_snapshot"))
+            .await
+            .unwrap();
+        let data = response.structured_content.unwrap();
+        assert_eq!(data["config"]["commands"][&id]["id"], id);
+        assert_eq!(
+            data["config"]["commands"][&id]["command"],
+            "[legacy shell text withheld]"
+        );
+        let response = client
+            .call_tool(
+                CallToolRequestParams::new("handy_logs")
+                    .with_arguments(json!({"maxBytes":1024}).as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        assert!(
+            serde_json::to_vec(response.structured_content.as_ref().unwrap())
+                .unwrap()
+                .len()
+                <= 1024
+        );
+        let mut unsafe_command = command.clone();
+        unsafe_command.id = "token=private".into();
+        app.save_project(
+            project.clone(),
+            vec![unsafe_command],
+            app.snapshot().config_revision,
+        )
+        .unwrap();
+        let response = client
+            .call_tool(CallToolRequestParams::new("handy_snapshot"))
+            .await
+            .unwrap();
+        assert_eq!(response.is_error, Some(true));
+        let error = response.structured_content.unwrap();
+        assert_eq!(error["error"]["code"], "UNSAFE_IDENTIFIER");
+        assert!(!error.to_string().contains("token=private"));
+        // Retain an unsafe historical receipt, then repair the definition. Unrelated
+        // safe starts and releases must remain usable even though a full snapshot is withheld.
+        let start = app
+            .submit(
+                OperationRequest {
+                    request_id: Uuid::new_v4().to_string(),
+                    expected_session_id: app.changes.session_id.clone(),
+                    action: Action::Start,
+                    target: Some(TargetRef {
+                        kind: TargetKind::Command,
+                        id: "token=private".into(),
+                    }),
+                    activation_id: None,
+                },
+                Actor::desktop(),
+            )
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while matches!(
+                app.operation(&start.id).unwrap().state.as_str(),
+                "queued" | "running"
+            ) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let stop = app
+            .submit(
+                OperationRequest {
+                    request_id: Uuid::new_v4().to_string(),
+                    expected_session_id: app.changes.session_id.clone(),
+                    action: Action::Stop,
+                    target: None,
+                    activation_id: start.activation_id.clone(),
+                },
+                Actor::desktop(),
+            )
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while matches!(
+                app.operation(&stop.id).unwrap().state.as_str(),
+                "queued" | "running"
+            ) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        app.save_project(project, vec![command], app.snapshot().config_revision)
+            .unwrap();
+        let args = json!({"requestId":Uuid::new_v4().to_string(), "expectedSessionId":app.changes.session_id, "target":{"kind":"command","id":id}});
+        let started = client
+            .call_tool(
+                CallToolRequestParams::new("handy_start")
+                    .with_arguments(args.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        assert_ne!(started.is_error, Some(true));
+        let activation = started.structured_content.unwrap()["activationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let args = json!({"requestId":Uuid::new_v4().to_string(), "expectedSessionId":app.changes.session_id, "activationId":activation});
+        let stopped = client
+            .call_tool(
+                CallToolRequestParams::new("handy_stop")
+                    .with_arguments(args.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        assert_ne!(stopped.is_error, Some(true));
+        client.cancel().await.unwrap();
+        app.shutdown().await;
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}

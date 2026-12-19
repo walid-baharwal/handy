@@ -1,0 +1,5 @@
+Source commit 92fdb5b5e63adfd102b6e6f13045df6bf1e69d97
+Fedora release 45 (Forty Five)
+Package handy-0.1.2-1.x86_64
+RPM SHA-256 fd1f7f3585fdc6e2f84c53d463c6d131eb9ff4698f2650bb837648a608a60ba4
+Binary SHA-256 19af39dd522499f5c3b6b2acbfa1cf37e6736dffa73b645c8d6f424a0989a1d0

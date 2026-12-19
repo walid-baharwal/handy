@@ -1,0 +1,73 @@
+# Handy development plan
+
+**Start here.** This is the implementation roadmap for the desktop app, CLI and MCP integration. It replaces the delivery order in the [original proposal](mcp-architecture-proposal.md). The [existing MCP guide](mcp-phase-one.md) describes the November build. The commands in the [CLI contract](plan/cli.md) are planned until their checks pass.
+
+**Next action** · When implementation begins, start [1.1](plan/01-runtime.md#11-reproduce-the-failures) on `feature/shared-runtime-mcp`. Preserve the five existing feature commits. No phase has passed the merge gate yet.
+
+## What we are building
+
+A developer can start a recipe in the desktop app. A coding agent can start a second recipe from the terminal, inspect failures and release its own run. Both see the same services. If they share a database, Handy starts it once and stops it after the last owner releases it. Changing one API's worktree leaves the worker, database and other labs alone.
+
+The last acceptance test runs that workflow with two Git worktrees, a pinned container and a remote dependency, then transfers the recipe to a fresh profile without credentials or machine paths.
+
+## Roadmap and progress
+
+Use the row for the current phase and its linked checklist. The phase numbers below apply throughout this plan. The original three stages map to 1, 2–4 and 5–7.
+
+| Phase | Deliverable | Starting point | Default branch |
+| --- | --- | --- | --- |
+| [1 · Shared runtime](plan/01-runtime.md) | Correct releases, retries, snapshots and bounded logs. Merge the existing MCP work. | In review, local only | `feature/shared-runtime-mcp` |
+| [2 · Service instances and CLI](plan/02-instances.md) | Stable instance identity, sustainable receipt history and a compact [agent CLI](plan/cli.md) | Planned | `feature/instances-cli` |
+| [3 · Recipe editing](plan/03-editing.md) | Preview and apply validated definitions from the UI, CLI or MCP | Planned | `feature/recipe-editing` |
+| [4 · Execution bindings](plan/04-bindings.md) | Switch one worktree, run pinned containers and inspect approved remote dependencies | Planned | `feature/execution-bindings` |
+| [5 · Dependency readiness](plan/05-readiness.md) | Start in dependency order, wait with deadlines and recover from partial failure | Planned | `feature/dependency-readiness` |
+| [6 · Isolated labs](plan/06-isolation.md) | Run the same recipe twice with independent resources and explicit cleanup | Planned | `feature/isolated-labs` |
+| [7 · Portability](plan/07-portability.md) | Export, preview and import recipes. Demonstrate the packaged workflow end to end. | Planned | `feature/portable-recipes` |
+
+## Baseline verified on 19 December 2026
+
+- The personal repository is `walid-baharwal/handy`. Local feature tip `8f3f9fd` contains the desktop runtime, ten MCP tools and the [Linux smoke report](packaged-mcp-smoke.md). The remote had no feature branch or matching PR. [PR #6](https://github.com/walid-baharwal/handy/pull/6) covered the platform foundation.
+- Remote `main` was `abbe413`. Its tree matched the feature base `5e420b5`. There was no code to bring in from that merge. Check again before publishing. The local `main` branch lagged its remote.
+- The production frontend build, four frontend tests and three portable Rust tests passed. The first core run passed 30/31. The shared-recipe test read its launch marker too early. It passed alone and the second full run passed 31/31. A separate synthetic environment test reproduced an MCP identifier mismatch.
+- The saved RPM hash matched the November report. The December review did not repeat native desktop or package testing. Rust formatting, GTK/WebKit/D-Bus development files, Xvfb and xdotool need restoring on this host. Treat the recorded November success as historical evidence.
+
+## Decisions that span phases
+
+| Decision | Practical consequence |
+| --- | --- |
+| The tray app owns the runtime | Tauri and authenticated local requests go through `HandyApplication`. Only it writes configuration, tracks operations and controls services. A missing desktop produces a clear error. |
+| CLI first for automation | Let scripts and agent hosts compose commands, select fields and filter logs. Keep `handy mcp` for clients that use MCP. Reuse its authenticated IPC and Rust client. Do not add a daemon, HTTP listener, scripting engine or model dependency. |
+| Keep ownership explicit | A request identifies one intent. An operation records progress. An activation holds acquired instances. An instance identifies one runnable service in a lab. A generation identifies one launch. A PID, port or connection alone confers no ownership. |
+| Use a shared local trust boundary | Authenticated automation clients can explicitly release a known activation across reconnects. Clients should keep and release their own IDs. Session attribution does not enforce per-agent permissions. Definition edits require separate opt-in. |
+| Make state recoverable | Persist acceptance before effects. Exact retries return the prior result. Reconnect reads current state. Restart interrupts unfinished work without replay. Keep old configuration, backups and prior receipts readable through upgrades. |
+| Keep local data local | Store roots, credentials and machine-specific bindings outside portable recipes. Resolve references per execution. Use synthetic fixtures for testing. Keep organization-specific commands in lab definitions. |
+| Make changes visible | Each phase ships the relevant desktop controls, CLI help, structured responses, tests and usage docs together. Keep lifecycle, readiness, active owners and pending cleanup distinct. |
+
+**Proposed storage change.** Phase 2 uses embedded SQLite for operation history because the current JSON journal both grows on each request and stops admitting starts after 4,096 receipts. This changes the README's database-free implementation detail. Configuration and portable recipes stay in JSON. No database server is required. Verify migration and packaging before changing the default store.
+
+## How to run the work
+
+After the user starts implementation, continue from the first incomplete item through the roadmap. No routine switch back to planning is needed. The plan describes delivery defaults. The user's current instructions govern the run.
+
+1. **Resume from evidence.** Read this page, the active checklist and the [verification guide](plan/verification.md). Check the origin, branch, working tree, current remote tips, open PRs and last CI result. Reconcile the tracker with Git before starting. Preserve unrelated work and existing checkpoints.
+2. **Delegate development.** The coordinator assigns implementation and test changes to GPT-6.2 Sol subagents at medium effort. Give each worker the phase, acceptance cases, base commit, files it owns and explicit exclusions. The coordinator owns planning, integration, verification and delivery. Let a fresh Sol Medium reviewer inspect each candidate. Route fixes back to workers.
+3. **Keep changes independent.** Agree on shared types before parallel work. Give one writer responsibility for shared files and lockfiles. Parallelize independent tests, desktop work and review. Use isolated worktrees if two workers need overlapping files. Workers report changed files, tests and unresolved risks. Only the coordinator publishes or merges.
+4. **Ship in order.** Use one PR per phase by default. Split the numbered checkpoints into sequential PRs when they can ship independently. Preserve commits and target `main`. Follow the [merge gate](plan/verification.md#merge-and-resume) for each PR. Begin subsequent phases from the verified merged code.
+5. **Record progress as you go.** Tick a task only when its proof exists. Update the row, next action and handoff below at each tested checkpoint. Include the preceding merge SHA in the next checkpoint, or in the final handoff after the last merge. Do not create an extra PR just to record its own SHA.
+6. **Handle interruptions.** Fix reproducible failures and retry transient checks. If credentials, a product decision or a destructive action outside the plan blocks progress, record the exact blocker and continue independent work. Leave a precise resume point. Never claim a merge, release or test without evidence.
+
+## Current handoff
+
+| Field | Value |
+| --- | --- |
+| Last verified feature commit | `92fdb5b` (packaged Linux smoke); later changes adjust test fixtures and evidence only. |
+| Active work | Phase 1 runtime repairs and independent review are complete; final cross-platform CI and merge verification remain pending. |
+| Next proof | Verify current-head CI on all four runners, merge PR #7 and inspect the post-merge workflow. |
+| PR / CI / merge | [PR #7](https://github.com/walid-baharwal/handy/pull/7); current-head CI and merge pending. |
+| Environment | [19 December packaged Linux evidence](evidence/2026-12-19-phase1/README.md); see also [local prerequisites](plan/verification.md#local-prerequisites). |
+
+**Finish line.** All seven checklists pass, the product changes reach `main`, and the final handoff links the PRs, merge commits, CI and packaged evidence. Signing, auto-update distribution, release publication, connecting a real agent account and changes to cloud infrastructure are separate work.
+
+## UI continuity
+
+Preserve Handy’s existing theme, styling, colors, typography, spacing, icons, controls, layout and visual character throughout the roadmap. Phase 1 UI changes should improve the legibility of ownership, cleanup, retry and pending states without a redesign.

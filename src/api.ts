@@ -5,9 +5,11 @@ import type {
   Config,
   Group,
   HandyCommand,
-  LogEntry,
+  LogCursor,
+  LogPage,
+  Operation,
+  ConnectionStatus,
   Project,
-  RuntimeEntry,
   Snapshot,
   TargetRef,
 } from "./types";
@@ -15,16 +17,154 @@ import type {
 export const api = {
   snapshot: () => invoke<Snapshot>("get_snapshot"),
   detect: (baseDir: string) => invoke<CommandSuggestion[]>("detect_commands", { baseDir }),
-  saveProject: (project: Project, commands: HandyCommand[]) =>
-    invoke<Config>("save_project", { project, commands }),
-  deleteProject: (id: string) => invoke<Config>("delete_project", { id }),
-  saveGroup: (group: Group) => invoke<Config>("save_group", { group }),
-  deleteGroup: (id: string) => invoke<Config>("delete_group", { id }),
-  start: (target: TargetRef) => invoke<void>("start_target", { target }),
-  stop: (target: TargetRef) => invoke<void>("stop_target", { target }),
+  saveProject: (project: Project, commands: HandyCommand[], expectedRevision: number) =>
+    invoke<Config>("save_project", { project, commands, expectedRevision }),
+  deleteProject: (id: string, expectedRevision: number) =>
+    invoke<Config>("delete_project", { id, expectedRevision }),
+  saveGroup: (group: Group, expectedRevision: number) =>
+    invoke<Config>("save_group", { group, expectedRevision }),
+  deleteGroup: (id: string, expectedRevision: number) =>
+    invoke<Config>("delete_group", { id, expectedRevision }),
+  start: (target: TargetRef, expectedSessionId: string) =>
+    submit("start_target", { target }, expectedSessionId),
+  stop: (target: TargetRef, expectedSessionId: string) =>
+    submit("stop_target", { target }, expectedSessionId).then((operation) => [operation]),
+  stopActivation: (activationId: string, expectedSessionId: string) =>
+    submit("stop_activation", { activationId }, expectedSessionId),
+  operation: (id: string) => invoke<Operation>("get_operation", { id }),
+  logs: (cursor?: LogCursor) =>
+    invoke<LogPage>("read_logs", { request: { cursor, maxEntries: 200, maxBytes: 262144 } }),
+  setMcpAccess: (enabled: boolean) => invoke<ConnectionStatus>("set_mcp_access", { enabled }),
   clearLogs: () => invoke<number>("clear_logs"),
-  onRuntime: (handler: (entries: RuntimeEntry[]) => void): Promise<UnlistenFn> =>
-    listen<RuntimeEntry[]>("runtime-changed", (event) => handler(event.payload)),
-  onLogs: (handler: (entries: LogEntry[]) => void): Promise<UnlistenFn> =>
-    listen<LogEntry[]>("log-batch", (event) => handler(event.payload)),
+  onChange: (handler: () => void): Promise<UnlistenFn> => listen("application-changed", handler),
 };
+
+interface PendingRequest {
+  requestId: string;
+  sessionId: string;
+}
+
+const pending = new Map<string, PendingRequest>();
+const inFlight = new Map<string, Promise<Operation>>();
+const storagePrefix = "handy.pending-operation.";
+
+function readPending(fingerprint: string): PendingRequest | undefined {
+  const active = pending.get(fingerprint);
+  if (active) return active;
+  try {
+    const saved = localStorage.getItem(storagePrefix + fingerprint);
+    if (!saved) return undefined;
+    const request = JSON.parse(saved);
+    if (typeof request?.requestId === "string" && typeof request?.sessionId === "string") {
+      return request;
+    }
+  } catch {
+    // The in-memory key is still available if WebView storage is unavailable.
+  }
+  return undefined;
+}
+
+function recordPending(fingerprint: string, request?: PendingRequest) {
+  if (request) pending.set(fingerprint, request);
+  else pending.delete(fingerprint);
+  try {
+    if (request) localStorage.setItem(storagePrefix + fingerprint, JSON.stringify(request));
+    else localStorage.removeItem(storagePrefix + fingerprint);
+  } catch {
+    // The in-memory key is still available if WebView storage is unavailable.
+  }
+}
+
+function errorCode(error: unknown) {
+  return error && typeof error === "object" && "code" in error && typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
+async function findReceipt(requestId: string): Promise<Operation | undefined> {
+  try {
+    return await api.operation(requestId);
+  } catch (error) {
+    if (errorCode(error) === "OPERATION_NOT_FOUND") return undefined;
+    throw error;
+  }
+}
+
+function clearPending(fingerprint: string, request: PendingRequest) {
+  const current = readPending(fingerprint);
+  if (current?.requestId === request.requestId && current.sessionId === request.sessionId) {
+    recordPending(fingerprint);
+  }
+}
+
+function submit(
+  command: "start_target" | "stop_target" | "stop_activation",
+  target: { target: TargetRef } | { activationId: string },
+  sessionId: string,
+): Promise<Operation> {
+  const fingerprint = JSON.stringify([command, target]);
+  const existing = inFlight.get(fingerprint);
+  if (existing) return existing;
+  const promise = submitOnce(command, target, sessionId).finally(() => {
+    if (inFlight.get(fingerprint) === promise) inFlight.delete(fingerprint);
+  });
+  inFlight.set(fingerprint, promise);
+  return promise;
+}
+
+async function submitOnce(
+  command: "start_target" | "stop_target" | "stop_activation",
+  target: { target: TargetRef } | { activationId: string },
+  sessionId: string,
+): Promise<Operation> {
+  const fingerprint = JSON.stringify([command, target]);
+  const previous = readPending(fingerprint);
+  const request = previous ?? { requestId: crypto.randomUUID(), sessionId };
+  if (previous) {
+    const receipt = await findReceipt(request.requestId);
+    if (receipt) {
+      clearPending(fingerprint, request);
+      return receipt;
+    }
+    if (request.sessionId !== sessionId) {
+      clearPending(fingerprint, request);
+      throw {
+        code: "SESSION_CHANGED",
+        message: `No receipt was found for request ${request.requestId} from the previous runtime. Review the current snapshot before starting a new operation.`,
+      };
+    }
+  }
+
+  const current = readPending(fingerprint);
+  if (
+    current &&
+    (current.requestId !== request.requestId || current.sessionId !== request.sessionId)
+  ) {
+    throw {
+      code: "REQUEST_SUPERSEDED",
+      message: "Another request is already pending for this action.",
+    };
+  }
+  recordPending(fingerprint, request);
+  const args = { ...target, requestId: request.requestId, expectedSessionId: request.sessionId };
+  try {
+    const result =
+      command === "stop_target"
+        ? (await invoke<Operation[]>(command, args))[0]
+        : await invoke<Operation>(command, args);
+    clearPending(fingerprint, request);
+    return result;
+  } catch (error) {
+    const code = errorCode(error);
+    if (code && code !== "RECEIPT_DURABILITY_UNCERTAIN") {
+      clearPending(fingerprint, request);
+    } else {
+      const receipt = await findReceipt(request.requestId).catch(() => undefined);
+      if (receipt) {
+        clearPending(fingerprint, request);
+        return receipt;
+      }
+    }
+    throw error;
+  }
+}

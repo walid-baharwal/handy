@@ -1,0 +1,96 @@
+# CLI contract for coding agents
+
+[Roadmap](../DEVELOPMENT_PLAN.md) · [Phase 2](02-instances.md) · [Verification](verification.md)
+
+**Design target, not installed commands.** At the December baseline, launching Handy opens the desktop and `handy mcp` forwards MCP over standard input/output. The typed commands below ship in phase 2 unless a later phase is named.
+
+## Process and access model
+
+An agent host can run a script that calls Handy, checks exit codes and returns just the failures to the model. Programmatic tool calling runs in the agent host. It requires access to a local command runner or a compatible connected tool. Handy has no model runtime or code evaluation endpoint.
+
+1. Parse native arguments in [main.rs](../../src-tauri/src/main.rs) before GUI setup. Preserve desktop launches, platform launch arguments and `handy mcp [--connection PATH]`. Unknown CLI commands exit with usage. Help and version work offline.
+2. For typed commands use the same [authenticated connection](../../src-tauri/src/ipc.rs) as the bridge. Create an in-process Rust MCP client as demonstrated in [core tests](../../src-tauri/src/core_tests.rs). Consume structured results and check protocol and tool errors. Keep the application store and process manager inside the desktop.
+3. Discover the connection using the existing app data directory or explicit `--connection PATH`. Read the token from its protected file. Never print the token or accept it as an argument. Respect disabled access, rotation and revocation. A CLI command must not enable access or launch the desktop.
+4. Use server-issued automation session IDs for attribution. Display these in the UI as local automation alongside desktop actions. A client-supplied name is only a display hint. Opening and closing a CLI process changes no activation ownership.
+5. Keep existing MCP tools callable with their original parameters. Add optional filters and compact response modes to the tools that need them. Add focused tools for later operations. Replace hard-coded tool counts in tests with required-name and schema checks when the catalog expands.
+
+## Phase 2 command surface
+
+| Command | Behavior |
+| --- | --- |
+| `handy --help`, `handy <command> --help`, `handy --version` | Discover commands, examples, limits, exit codes and required access. |
+| `handy status --json` | Return session, revision, config revision, service counts by lifecycle and health, and active acquisition count. No command text, history or logs. |
+| `handy projects list`, `handy recipes list` | Return stable IDs and names. Resolve a recipe through the application when membership is requested. |
+| `handy services list` | Support `--project`, `--recipe`, `--service`, `--status`, `--health`, `--managed` and `--fields`. Default to ID, name, status, health and ownership summary. |
+| `handy activations list` | Return active and unresolved acquisitions, their targets, initiators and held instance IDs. |
+| `handy start --recipe ID` | Accept exactly one of `--project`, `--recipe` or `--service`. Return a receipt containing operation and activation IDs. A recipe is the batch unit. |
+| `handy stop --activation ID` | Release one acquisition. Return per-instance stopped, retained, failed or already released outcomes when complete. |
+| `handy operation get ID`, `handy operation wait ID` | Accept operation ID or original request UUID. Get returns the recorded state. Wait stops at a terminal state or deadline. |
+| `handy operations list` | List recent operations, with optional state, target and initiator filters and a history cursor. |
+| `handy logs --service ID` | Read one bounded page. Support `--stream stdout\|stderr\|system`, `--since`, `--contains`, `--limit`, `--max-bytes` and `--cursor`. Omit service to read merged logs. |
+
+Use exact IDs for mutations. List commands provide names for discovery. Multiple filters narrow results together. Resolve nested recipes on the server and return each matching instance once. Reject unrecognized fields and unsupported filters. Preserve status, IDs and pagination metadata even when a caller selects fields.
+
+List commands accept `--limit` and `--cursor`. Return 50 records by default, up to 200. Order history by descending creation time and operation ID. Order other lists by stable ID. Bind continuation to the original scope and filters. Reject incompatible cursors and signal a reset if the underlying configuration changed.
+
+**Logs.** Count the UTF-8 bytes of serialized page JSON. Default to 50 entries and 16 KiB for the CLI. Keep the existing server ranges of 1–1,000 entries and 1 KiB–1 MiB. Match literal text after redaction. Interpret `--since` as RFC 3339 or a relative duration such as `5m` anchored on the first page. Treat stderr as a stream, not a severity. Defer `--level` until a source supplies structured severity. Encode the session, sequence and filter identity in the CLI cursor. Changing filters needs a new cursor. Report `hasMore`, `gap` and `reset` explicitly.
+
+Measure the minified page under `data` after redaction and bounded cursor encoding. The CLI envelope, trailing newline and MCP frame have separate overhead. Preserve the original MCP page budget. Advance over nonmatches, never past a matching entry left out of the page. Return `LOG_BUDGET_TOO_SMALL` if the smallest valid page cannot fit.
+
+## Machine contract
+
+With `--json`, write one UTF-8 JSON object to stdout, including on failure. Use stderr only for optional human diagnostics. Do not print ANSI, spinners or debug logs to stdout. Keep human output short without the flag. The examples below show the proposed CLI envelope. The existing MCP wire format stays separate.
+
+```json
+{"version":1,"ok":true,"sessionId":"<session>","revision":42,"data":{"operationId":"<operation>","activationId":"<activation>","requestId":"<request>","state":"queued"}}
+```
+
+```json
+{"version":1,"ok":false,"sessionId":"<session>","error":{"code":"WAIT_TIMEOUT","message":"Operation is still running"},"data":{"operationId":"<operation>","requestId":"<request>","state":"running"}}
+```
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Read succeeded, intent accepted, or requested wait succeeded. Inspect `state` for a non-waiting operation. |
+| 2 | Invalid arguments, invalid definition or unsupported option |
+| 3 | Runtime unavailable, disconnected or access denied |
+| 4 | Missing target, stale session/revision, ambiguous binding or request conflict |
+| 5 | Failed, interrupted or partially completed operation when waiting |
+| 6 | Wait deadline expired. The accepted operation may still be running. |
+| 1 | Other failure, including an invalid response or storage error |
+
+- All machine lifecycle writes require `--request-id UUID` and `--session ID`. The caller saves both with the arguments before submitting. Interactive use can generate them and display the recovery key. Capture one fresh session from `status`. Allow the same arguments on a new connection to that desktop.
+- On an uncertain response, look up the original request. Retry exactly with the saved session and key. A new runtime may return an existing receipt. Never turn a stale or unknown request into a fresh start without reconciling current state. A fresh attempt after a terminal failure uses a new UUID.
+- Bound connection and initialization to 10 seconds total and individual tool calls to 30 seconds. `--wait` on start/stop uses the same bounded operation wait as `operation wait`. Default to 30 seconds using a monotonic clock, with a positive `--timeout` duration. Clip all in-flight requests, setup and backoff to the remaining deadline. Poll by ID inside the CLI. Return the last known IDs on timeout or disconnect. Exiting a wait does not cancel the action. Phase 2 acknowledges launch. [Phase 5](05-readiness.md) adds the explicit readiness condition.
+- On a partial failure return the receipt, outstanding activation if any, and failed or blocked results. Show all results with `--verbose`. Keep error codes stable across human and JSON output. Omit unavailable session or operation fields on errors before connection or admission.
+
+## Example agent workflow
+
+The shell example uses `jq`. The host supplies a recipe ID, a fresh request UUID and a separate release UUID. Persist the session and request arguments in the caller's task state before starting. The failure branch leaves the run available for inspection. Reconcile the saved activation before cleanup.
+
+```sh
+set -eu
+session=$(handy status --json | jq -er '.sessionId')
+receipt=$(handy start --recipe "$recipe_id" --session "$session" --request-id "$start_uuid" --json)
+operation=$(printf '%s' "$receipt" | jq -er '.data.operationId')
+activation=$(printf '%s' "$receipt" | jq -er '.data.activationId')
+if result=$(handy operation wait "$operation" --timeout 60s --json)
+then
+  printf '%s\n' "$result" | jq '.data.state'
+else
+  wait_status=$?
+  printf '%s\n' "$result" | jq '{error, operation: .data.operationId, state: .data.state}'
+  handy services list --recipe "$recipe_id" --status failed --fields id,name,status --json
+  exit "$wait_status"
+fi
+handy stop --activation "$activation" --session "$session" --request-id "$stop_uuid" --wait --json
+```
+
+Use a failed service ID with `handy logs --service ID --since 5m --limit 20 --max-bytes 8192 --json`. Return the failing service, reason and relevant lines to the model. Keep intermediate pages in the host. Do not infer readiness from an empty failed list.
+
+## Verification
+
+- [ ] Run the built binary through core integration tests with an authenticated endpoint. Assert a single parseable document, exit codes, help without a desktop, access rotation, unknown arguments, repeated keys, conflicting requests, timeout and reconnect.
+- [ ] Run the same read and mutation paths through the desktop, CLI and a separate MCP client. Check that filtering happens before transfer, default projections omit history, and missing permissions cannot be bypassed.
+- [ ] Compare minified UTF-8 response bytes for full snapshot, status, one failed service and one filtered log page on the same fixture. Repeat with thousands of old receipts. Status and a fixed-size filtered page must stay bounded as history grows. Report payload bytes separately from any agent host's measured tokens.
+- [ ] Document real install locations and how to use an explicit binary path on Linux, macOS and Windows. Verify paths with spaces, default discovery and long Unix home directories. Check packaged terminal invocation, exit status and stdout on each platform where a runner is available.

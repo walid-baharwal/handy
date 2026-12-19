@@ -1,0 +1,241 @@
+{
+  "activations": [
+    {
+      "actor": {
+        "kind": "mcp",
+        "sessionId": "2a58be00-3535-4a43-8719-e5a6c1565ab7"
+      },
+      "id": "281855c7-c6af-4e7c-a91b-af59594f2f85",
+      "serviceIds": [
+        "45d0f3ec-0008-4fa6-a338-0d9f9ff85947",
+        "d321120f-cb71-43dd-bc18-cfe43ca51eb2"
+      ],
+      "state": "active",
+      "target": {
+        "id": "29d7d7db-d25f-426f-907c-e4a64117d2e4",
+        "kind": "group"
+      }
+    },
+    {
+      "actor": {
+        "kind": "ui",
+        "sessionId": "desktop"
+      },
+      "id": "ed23c874-9469-4605-870b-607146b16f78",
+      "serviceIds": [],
+      "state": "stopped",
+      "target": {
+        "id": "16054bed-5d55-469e-a3f5-194639c74d9e",
+        "kind": "group"
+      }
+    }
+  ],
+  "config": {
+    "commands": {
+      "45d0f3ec-0008-4fa6-a338-0d9f9ff85947": {
+        "command": "[legacy shell text withheld]",
+        "cwd": ".",
+        "id": "45d0f3ec-0008-4fa6-a338-0d9f9ff85947",
+        "name": "Worker fixture",
+        "projectId": "6566d23c-ba2d-40c7-bbfb-2c3108690efa"
+      },
+      "a193e76d-e0e3-4235-a887-9640ad9c149e": {
+        "command": "[legacy shell text withheld]",
+        "cwd": ".",
+        "id": "a193e76d-e0e3-4235-a887-9640ad9c149e",
+        "name": "API fixture",
+        "projectId": "6566d23c-ba2d-40c7-bbfb-2c3108690efa"
+      },
+      "d321120f-cb71-43dd-bc18-cfe43ca51eb2": {
+        "command": "[legacy shell text withheld]",
+        "cwd": ".",
+        "id": "d321120f-cb71-43dd-bc18-cfe43ca51eb2",
+        "name": "Shared fixture",
+        "projectId": "6566d23c-ba2d-40c7-bbfb-2c3108690efa"
+      }
+    },
+    "groups": {
+      "16054bed-5d55-469e-a3f5-194639c74d9e": {
+        "id": "16054bed-5d55-469e-a3f5-194639c74d9e",
+        "name": "UI recipe",
+        "targets": [
+          {
+            "id": "a193e76d-e0e3-4235-a887-9640ad9c149e",
+            "kind": "command"
+          },
+          {
+            "id": "d321120f-cb71-43dd-bc18-cfe43ca51eb2",
+            "kind": "command"
+          }
+        ]
+      },
+      "29d7d7db-d25f-426f-907c-e4a64117d2e4": {
+        "id": "29d7d7db-d25f-426f-907c-e4a64117d2e4",
+        "name": "Agent recipe",
+        "targets": [
+          {
+            "id": "d321120f-cb71-43dd-bc18-cfe43ca51eb2",
+            "kind": "command"
+          },
+          {
+            "id": "45d0f3ec-0008-4fa6-a338-0d9f9ff85947",
+            "kind": "command"
+          }
+        ]
+      }
+    },
+    "projects": {
+      "6566d23c-ba2d-40c7-bbfb-2c3108690efa": {
+        "baseDir": "$FIXTURE_ROOT/lab",
+        "commandIds": [
+          "a193e76d-e0e3-4235-a887-9640ad9c149e",
+          "d321120f-cb71-43dd-bc18-cfe43ca51eb2",
+          "45d0f3ec-0008-4fa6-a338-0d9f9ff85947"
+        ],
+        "id": "6566d23c-ba2d-40c7-bbfb-2c3108690efa",
+        "name": "Packaged smoke lab"
+      }
+    },
+    "schemaVersion": 1
+  },
+  "configRevision": 4,
+  "operations": [
+    {
+      "action": "start",
+      "activationId": "ed23c874-9469-4605-870b-607146b16f78",
+      "actor": {
+        "kind": "ui",
+        "sessionId": "desktop"
+      },
+      "createdAt": 1797704425925,
+      "error": null,
+      "id": "33f143d4-a910-41b3-85d7-efb1d10d7c03",
+      "requestId": "3c088c99-cbe9-4c65-a90a-227cb58875a7",
+      "results": [
+        {
+          "commandId": "a193e76d-e0e3-4235-a887-9640ad9c149e",
+          "message": null,
+          "outcome": "started",
+          "status": "running"
+        },
+        {
+          "commandId": "d321120f-cb71-43dd-bc18-cfe43ca51eb2",
+          "message": null,
+          "outcome": "started",
+          "status": "running"
+        }
+      ],
+      "runtimeSessionId": "93302029-01ec-41ae-af96-6af7d020f18c",
+      "serviceIds": [
+        "a193e76d-e0e3-4235-a887-9640ad9c149e",
+        "d321120f-cb71-43dd-bc18-cfe43ca51eb2"
+      ],
+      "state": "succeeded",
+      "target": {
+        "id": "16054bed-5d55-469e-a3f5-194639c74d9e",
+        "kind": "group"
+      }
+    },
+    {
+      "action": "start",
+      "activationId": "281855c7-c6af-4e7c-a91b-af59594f2f85",
+      "actor": {
+        "kind": "mcp",
+        "sessionId": "2a58be00-3535-4a43-8719-e5a6c1565ab7"
+      },
+      "createdAt": 1797704426078,
+      "error": null,
+      "id": "0ae44355-5813-4c2e-ad8e-625a422bd259",
+      "requestId": "c728a4d5-d248-40be-b3f8-ed99d3a4cafc",
+      "results": [
+        {
+          "commandId": "45d0f3ec-0008-4fa6-a338-0d9f9ff85947",
+          "message": null,
+          "outcome": "started",
+          "status": "running"
+        },
+        {
+          "commandId": "d321120f-cb71-43dd-bc18-cfe43ca51eb2",
+          "message": null,
+          "outcome": "started",
+          "status": "running"
+        }
+      ],
+      "runtimeSessionId": "93302029-01ec-41ae-af96-6af7d020f18c",
+      "serviceIds": [
+        "45d0f3ec-0008-4fa6-a338-0d9f9ff85947",
+        "d321120f-cb71-43dd-bc18-cfe43ca51eb2"
+      ],
+      "state": "succeeded",
+      "target": {
+        "id": "29d7d7db-d25f-426f-907c-e4a64117d2e4",
+        "kind": "group"
+      }
+    },
+    {
+      "action": "stop",
+      "activationId": "ed23c874-9469-4605-870b-607146b16f78",
+      "actor": {
+        "kind": "ui",
+        "sessionId": "desktop"
+      },
+      "createdAt": 1797704426977,
+      "error": null,
+      "id": "ec3100ff-f616-4b86-a91a-887b59bb1579",
+      "requestId": "ca1b8f58-fdde-4ba8-8162-95464aab019d",
+      "results": [
+        {
+          "commandId": "a193e76d-e0e3-4235-a887-9640ad9c149e",
+          "message": null,
+          "outcome": "stopped",
+          "status": "stopped"
+        },
+        {
+          "commandId": "d321120f-cb71-43dd-bc18-cfe43ca51eb2",
+          "message": null,
+          "outcome": "retained",
+          "status": "running"
+        }
+      ],
+      "runtimeSessionId": "93302029-01ec-41ae-af96-6af7d020f18c",
+      "serviceIds": [
+        "a193e76d-e0e3-4235-a887-9640ad9c149e",
+        "d321120f-cb71-43dd-bc18-cfe43ca51eb2"
+      ],
+      "state": "succeeded",
+      "target": {
+        "id": "16054bed-5d55-469e-a3f5-194639c74d9e",
+        "kind": "group"
+      }
+    }
+  ],
+  "revision": 36,
+  "runtime": [
+    {
+      "cleanupPending": false,
+      "commandId": "45d0f3ec-0008-4fa6-a338-0d9f9ff85947",
+      "health": "unknown",
+      "managed": true,
+      "startedAt": 1797704426080,
+      "status": "running"
+    },
+    {
+      "cleanupPending": false,
+      "commandId": "a193e76d-e0e3-4235-a887-9640ad9c149e",
+      "health": "unknown",
+      "managed": false,
+      "startedAt": 1797704425927,
+      "status": "stopped"
+    },
+    {
+      "cleanupPending": false,
+      "commandId": "d321120f-cb71-43dd-bc18-cfe43ca51eb2",
+      "health": "unknown",
+      "managed": true,
+      "startedAt": 1797704425988,
+      "status": "running"
+    }
+  ],
+  "sessionId": "93302029-01ec-41ae-af96-6af7d020f18c",
+  "startupWarning": null
+}

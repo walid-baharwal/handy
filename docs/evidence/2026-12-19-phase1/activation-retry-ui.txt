@@ -1,0 +1,117 @@
+handy
+Handy
+Handy
+H
+handy
+LOCAL SERVICE SWITCHBOARD
+01 Stacks
+02 Recipes
+03 Console
+ON DEVICE
+v0.1
+Shared runtime activity
+MCP enabled
+Disable access
+Rotate access
+Connection file: $FIXTURE_ROOT/data/app.handy.desktop/ipc/connection.json
+UI recipe · partial · 1 services
+API fixture
+Desktop · activation 227b160b-b7d4-410f-835f-31bb0c1f1076
+Retry cleanup
+Operations · 0 in progress
+￼Operations · 0 in progress
+stop · partial · Desktop · 2/2 services
+b8d56dc1-dd18-4318-b23e-8e8bae4c50fb
+API fixture: failed — STOP_FAILED: Configured stop command failed
+Shared fixture: stopped
+start · succeeded · Desktop · 2/2 services
+71d26317-5074-4fcf-a02d-ad9136656ad9
+API fixture: started
+Shared fixture: started
+stop · succeeded · Agent · 2/2 services
+e2a264c0-67d4-4dc3-911e-89081a480668
+Worker fixture: stopped
+Shared fixture: stopped
+stop · succeeded · Desktop · 2/2 services
+6a3dc664-2f89-49e0-93e9-52c384bffa73
+API fixture: stopped
+Shared fixture: retained
+start · succeeded · Agent · 2/2 services
+98e942e3-6e3c-4f59-9727-f05183983312
+Worker fixture: started
+Shared fixture: started
+start · succeeded · Desktop · 2/2 services
+5e95421a-669f-49ff-851a-f2fd70551dc9
+API fixture: started
+Shared fixture: started
+CONTROL ROOM / RECIPES
+Repeatable starts.
+Repeatable starts.
+Compose the services you reach for together into a single, dependable launch.
+New recipe
+RECIPE
+INCLUDES
+STATE
+CONTROLS
+LAUNCH RECIPE
+Agent recipe
+Shared fixture · Worker fixture
+
+LAUNCH RECIPE
+Agent recipe
+Shared fixture · Worker fixture
+2 commands
+STOPPED
+
+STOPPED
+￼￼￼
+Configure
+Remove
+Run
+
+C
+Shared fixture
+
+C
+Shared fixture
+command
+
+
+C
+Worker fixture
+
+C
+Worker fixture
+command
+
+LAUNCH RECIPE
+UI recipe
+API fixture · Shared fixture
+
+LAUNCH RECIPE
+UI recipe
+API fixture · Shared fixture
+2 commands
+FAILED
+
+FAILED
+￼￼￼
+Configure
+Remove
+Stop
+
+C
+API fixture
+
+C
+API fixture
+command
+
+
+C
+Shared fixture
+
+C
+Shared fixture
+command
+

@@ -1,0 +1,425 @@
+#!/usr/bin/python3
+"""Drive an extracted Handy Linux package through native AT-SPI and its stdio MCP bridge.
+
+Run inside dbus-run-session. Requires PyGObject/AT-SPI, Xvfb, xdotool and ImageMagick.
+No test hooks, configuration-file edits, Vite server or alternative runtime are used.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import selectors
+import shlex
+import shutil
+import subprocess
+import tempfile
+import time
+import uuid
+
+import gi
+
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi, Gio, GLib
+
+
+def wait_for(description, check, seconds=25):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        while GLib.MainContext.default().pending():
+            GLib.MainContext.default().iteration(False)
+        result = check()
+        if result:
+            return result
+        time.sleep(0.15)
+    raise AssertionError("Timed out: " + description)
+
+
+def descendants(node, depth=0):
+    if node is None or depth > 35:
+        return
+    yield node
+    try:
+        for index in range(node.get_child_count()):
+            yield from descendants(node.get_child_at_index(index), depth + 1)
+    except GLib.Error:
+        return
+
+
+def text(node):
+    parts = []
+    for child in descendants(node):
+        try:
+            name = child.get_name()
+            if name:
+                parts.append(name)
+            if "Text" in child.get_interfaces():
+                parts.append(Atspi.Text.get_text(child, 0, -1))
+        except GLib.Error:
+            pass
+    return "\n".join(parts)
+
+
+class NativeUI:
+    def __init__(self, app, xdotool):
+        self.app = app
+        self.xdotool = xdotool
+
+    def find(self, role, label, scope=None, exact=True):
+        return next((node for node in descendants(scope or self.app)
+                     if node.get_role_name() == role
+                     and (node.get_name() == label if exact else label in node.get_name())), None)
+
+    def click(self, label, scope=None, role="button", exact=True):
+        node = wait_for(label, lambda: self.find(role, label, scope, exact))
+        node.get_component_iface().scroll_to(Atspi.ScrollType.ANYWHERE)
+        assert node.get_action_iface().do_action(0), "Could not activate " + label
+        time.sleep(0.15)
+
+    def fill(self, label, value, index=0, exact=True):
+        def find_entry():
+            entries = [node for node in descendants(self.app)
+                       if node.get_role_name() == "entry"
+                       and (node.get_name() == label if exact else label in node.get_name())]
+            return entries[index] if len(entries) > index else None
+        entry = wait_for(label, find_entry)
+        entry.get_component_iface().scroll_to(Atspi.ScrollType.ANYWHERE)
+        assert entry.get_component_iface().grab_focus(), "Could not focus " + label
+        time.sleep(0.1)
+        env = os.environ.copy()
+        env["LD_LIBRARY_PATH"] = str(self.xdotool.parent.parent / "lib64")
+        subprocess.run([str(self.xdotool), "key", "--clearmodifiers", "ctrl+a"], env=env, check=True)
+        subprocess.run([str(self.xdotool), "type", "--clearmodifiers", "--delay", "0", "--", value], env=env, check=True)
+        wait_for("entered " + label, lambda: Atspi.Text.get_text(entry, 0, -1) == value)
+
+    def containing(self, label, button):
+        for node in descendants(self.app):
+            if node.get_name() == label or ("Text" in node.get_interfaces()
+                                           and Atspi.Text.get_text(node, 0, -1) == label):
+                current = node
+                for _ in range(12):
+                    if self.find("button", button, current):
+                        return current
+                    current = current.get_parent()
+                    if current is None:
+                        break
+        return None
+
+
+class McpClient:
+    def __init__(self, binary, connection, log):
+        self.process = subprocess.Popen([str(binary), "mcp", "--connection", str(connection)],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=log, text=True, bufsize=1)
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(self.process.stdout, selectors.EVENT_READ)
+        self.next_id = 0
+        initialized = self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                              "clientInfo": {"name": "handy-packaged-smoke", "version": "1"}})
+        assert initialized["serverInfo"]["name"] == "handy"
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def send(self, message):
+        self.process.stdin.write(json.dumps(message) + "\n")
+        self.process.stdin.flush()
+
+    def rpc(self, method, params):
+        self.next_id += 1
+        request_id = self.next_id
+        self.send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if not self.selector.select(max(0, deadline - time.monotonic())):
+                break
+            line = self.process.stdout.readline()
+            assert line, "Packaged MCP bridge closed unexpectedly"
+            message = json.loads(line)
+            if message.get("id") == request_id:
+                assert "error" not in message, message
+                return message["result"]
+        raise AssertionError("MCP response timed out: " + method)
+
+    def tool(self, name, arguments=None):
+        result = self.rpc("tools/call", {"name": name, "arguments": arguments or {}})
+        assert not result.get("isError"), result
+        return result["structuredContent"]
+
+    def operation(self, receipt):
+        def terminal():
+            operation = self.tool("handy_operation", {"id": receipt["id"]})
+            return operation if operation["state"] not in ["queued", "running"] else None
+        result = wait_for("operation " + receipt["id"], terminal)
+        assert result["state"] == "succeeded", result
+        return result
+
+    def close(self):
+        self.process.terminate()
+        self.process.wait(timeout=10)
+        self.selector.close()
+
+
+class TrayHost:
+    """Provide the standard tray watcher in the isolated test desktop."""
+    def __init__(self):
+        self.connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.items = []
+        interface = Gio.DBusNodeInfo.new_for_xml("""
+            <node><interface name="org.kde.StatusNotifierWatcher">
+              <method name="RegisterStatusNotifierItem"><arg type="s" direction="in"/></method>
+              <method name="RegisterStatusNotifierHost"><arg type="s" direction="in"/></method>
+              <property name="RegisteredStatusNotifierItems" type="as" access="read"/>
+              <property name="IsStatusNotifierHostRegistered" type="b" access="read"/>
+              <property name="ProtocolVersion" type="i" access="read"/>
+              <signal name="StatusNotifierItemRegistered"><arg type="s"/></signal>
+            </interface></node>""").interfaces[0]
+        self.registration = self.connection.register_object("/StatusNotifierWatcher", interface, self.method, self.property, None)
+        self.connection.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",
+                                  GLib.Variant("(su)", ("org.kde.StatusNotifierWatcher", 0)), None,
+                                  Gio.DBusCallFlags.NONE, 3000, None)
+
+    def method(self, connection, sender, path, interface, method, parameters, invocation):
+        if method == "RegisterStatusNotifierItem":
+            service = parameters.unpack()[0]
+            self.items.append((sender, service) if service.startswith("/") else (service, "/StatusNotifierItem"))
+        invocation.return_value(GLib.Variant("()", ()))
+
+    def property(self, connection, sender, path, interface, name):
+        return {"RegisteredStatusNotifierItems": GLib.Variant("as", [service + path for service, path in self.items]),
+                "IsStatusNotifierHostRegistered": GLib.Variant("b", True),
+                "ProtocolVersion": GLib.Variant("i", 0)}[name]
+
+    def quit(self):
+        service, path = wait_for("native tray registration", lambda: self.items[-1] if self.items else None)
+        menu = self.connection.call_sync(service, path, "org.freedesktop.DBus.Properties", "Get",
+                                        GLib.Variant("(ss)", ("org.kde.StatusNotifierItem", "Menu")), None,
+                                        Gio.DBusCallFlags.NONE, 3000, None).unpack()[0]
+        layout = self.connection.call_sync(service, menu, "com.canonical.dbusmenu", "GetLayout",
+                                          GLib.Variant("(iias)", (0, -1, ["label"])), None,
+                                          Gio.DBusCallFlags.NONE, 3000, None).unpack()[1]
+        def find_quit(item):
+            if hasattr(item, "unpack"):
+                item = item.unpack()
+            item_id, properties, children = item
+            if properties.get("label") == "Quit Handy":
+                return item_id
+            for child in children:
+                found = find_quit(child)
+                if found is not None:
+                    return found
+            return None
+        item_id = find_quit(layout)
+        assert item_id is not None, "Native tray has no Quit Handy item"
+        self.connection.call_sync(service, menu, "com.canonical.dbusmenu", "Event",
+                                  GLib.Variant("(isvu)", (item_id, "clicked", GLib.Variant("s", ""), 0)),
+                                  None, Gio.DBusCallFlags.NONE, 3000, None)
+        self.items.clear()
+
+
+def run(args):
+    evidence = args.evidence.resolve()
+    evidence.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="handy-smoke-"))
+    (root / "run").mkdir(mode=0o700)
+    lab = root / "lab"
+    lab.mkdir()
+    native_log = (evidence / "native.log").open("w")
+    processes = []
+    client = None
+    app = None
+    secret = "handy-smoke-secret-" + uuid.uuid4().hex
+    report = {"binarySha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(), "checks": []}
+    try:
+        xvfb = subprocess.Popen([str(args.xvfb), "-displayfd", "1", "-screen", "0", "1440x1000x24", "-nolisten", "tcp"],
+                                stdout=subprocess.PIPE, stderr=native_log, text=True)
+        processes.append(xvfb)
+        display = xvfb.stdout.readline().strip()
+        assert display, "Xvfb failed to open a display"
+        os.environ.update(DISPLAY=":" + display, XDG_RUNTIME_DIR=str(root / "run"),
+                          XDG_DATA_HOME=str(root / "data"), XDG_CONFIG_HOME=str(root / "config"),
+                          XDG_CACHE_HOME=str(root / "cache"), GDK_BACKEND="x11", NO_AT_BRIDGE="0",
+                          GTK_MODULES="atk-bridge", SHELL="/bin/sh", LIBGL_ALWAYS_SOFTWARE="1", HANDY_SMOKE_SECRET=secret)
+        os.environ.pop("WAYLAND_DISPLAY", None)
+        for executable, options in [("/usr/libexec/at-spi-bus-launcher", ["--launch-immediately"]),
+                                    ("/usr/libexec/at-spi2-registryd", [])]:
+            processes.append(subprocess.Popen([executable] + options, stdout=native_log, stderr=native_log))
+            time.sleep(0.3)
+        tray = TrayHost()
+        desktop = Atspi.get_desktop(0)
+        app = subprocess.Popen([str(args.binary)], stdout=native_log, stderr=native_log)
+        application = wait_for("packaged desktop", lambda: next((node for node in descendants(desktop)
+                                if node.get_role_name() == "application" and node.get_name() == "handy"), None))
+        ui = NativeUI(application, args.xdotool)
+        ui.click("Enable MCP")
+        connection_file = root / "data/app.handy.desktop/ipc/connection.json"
+        wait_for("MCP enabled through UI", connection_file.exists)
+        client = McpClient(args.binary, connection_file, native_log)
+        assert len(client.rpc("tools/list", {})["tools"]) == 10
+
+        # Create all definitions through the packaged UI; MCP never writes configuration files.
+        service = lab / "service.py"
+        service.write_text("import json, os, pathlib, sys, time\n"
+                           "name = sys.argv[1]\n"
+                           "with pathlib.Path(name + '.starts').open('a') as f: f.write(json.dumps({'pid': os.getpid()}) + '\\n')\n"
+                           "print(name + ' ready', flush=True)\n"
+                           "print(os.environ['HANDY_SMOKE_SECRET'], flush=True)\n"
+                           "while True: time.sleep(1)\n")
+        ui.click("Add a stack")
+        ui.fill("Project folder", str(lab), exact=False)
+        ui.fill("Project name", "Packaged smoke lab")
+        services = ["API fixture", "Shared fixture", "Worker fixture"]
+        for index, name in enumerate(services):
+            ui.click("＋ Add manually")
+            ui.fill("Command name", name, index=index)
+            ui.fill("Shell command", "/usr/bin/python3 -u " + shlex.quote(str(service)) + " " + str(index), index=index)
+        (evidence / "project-editor.txt").write_text(text(application))
+        ui.click("Save project")
+        wait_for("saved project", lambda: len(client.tool("handy_snapshot")["config"]["commands"]) == 3)
+        ui.click("02 Recipes")
+        for name, selections in [("UI recipe", services[:2]), ("Agent recipe", services[1:])]:
+            ui.click("New recipe")
+            ui.fill("Group name", name)
+            for selection in selections:
+                checkbox = wait_for("target " + selection, lambda: ui.find("check box", selection, exact=False))
+                checkbox.get_action_iface().do_action(0)
+            ui.click("Save group")
+            wait_for("saved " + name, lambda: any(g["name"] == name for g in client.tool("handy_snapshot")["config"]["groups"].values()))
+        snapshot = client.tool("handy_snapshot")
+        groups = {group["name"]: group["id"] for group in snapshot["config"]["groups"].values()}
+        ids = {command["name"]: command["id"] for command in snapshot["config"]["commands"].values()}
+        assert not snapshot["activations"], "Definition creation executed services"
+        report["checks"].append("UI-created project and both recipes appeared immediately in MCP without executing")
+
+        def states():
+            snapshot = client.tool("handy_snapshot")
+            return snapshot, {entry["commandId"]: entry["status"] for entry in snapshot["runtime"]}
+
+        def assert_states(expected):
+            def match():
+                snapshot, statuses = states()
+                return snapshot if all(statuses[ids[name]] == state for name, state in expected.items()) else None
+            return wait_for("runtime " + repr(expected), match)
+
+        scope = wait_for("UI recipe row", lambda: ui.containing("UI recipe", "Run"))
+        ui.click("Run", scope)
+        assert_states({services[0]: "running", services[1]: "running", services[2]: "stopped"})
+        arguments = {"requestId": str(uuid.uuid4()), "expectedSessionId": snapshot["sessionId"],
+                     "target": {"kind": "group", "id": groups["Agent recipe"]}}
+        agent = client.tool("handy_start", arguments)
+        client.operation(agent)
+        assert client.tool("handy_start", arguments)["id"] == agent["id"]
+
+        def checkpoint(name, expected):
+            snapshot = assert_states(expected)
+            ui.click("03 Console", exact=False)
+            for service_name, state in expected.items():
+                wait_for("UI service " + service_name + " " + state,
+                         lambda service_name=service_name, state=state: ui.find("button", service_name, exact=False)
+                         and state in ui.find("button", service_name, exact=False).get_name().lower())
+            ui_text = text(application)
+            assert secret not in ui_text
+            (evidence / (name + ".json")).write_text(json.dumps(snapshot, indent=2) + "\n")
+            (evidence / (name + "-ui.txt")).write_text(ui_text + "\n")
+            subprocess.run(["magick", "import", "-display", os.environ["DISPLAY"], "-window", "root", str(evidence / (name + ".png"))],
+                           check=True, stderr=native_log)
+            return snapshot
+
+        both = checkpoint("01-both-recipes", dict.fromkeys(services, "running"))
+        owners = [activation for activation in both["activations"] if activation["state"] == "active"]
+        assert len(owners) == 2 and {owner["actor"]["kind"] for owner in owners} == {"ui", "mcp"}
+        for index in range(3):
+            assert len((lab / (str(index) + ".starts")).read_text().splitlines()) == 1
+        report["processLaunchCounts"] = dict.fromkeys(services, 1)
+        report["checks"].append("UI and MCP each acquired a recipe; UI and MCP showed all three services running; shared process launched once")
+        client.close()
+        client = McpClient(args.binary, connection_file, native_log)
+        assert_states(dict.fromkeys(services, "running"))
+        report["checks"].append("MCP retry and reconnect preserved both acquisitions without duplicate processes")
+        ui.click("02 Recipes")
+        ui.click("Stop", wait_for("UI recipe stop", lambda: ui.containing("UI recipe", "Stop")))
+        checkpoint("02-ui-released", {services[0]: "stopped", services[1]: "running", services[2]: "running"})
+        report["checks"].append("UI released its recipe; shared and worker processes remained running for the agent recipe")
+        client.operation(client.tool("handy_stop", {"requestId": str(uuid.uuid4()), "expectedSessionId": both["sessionId"],
+                                                  "activationId": agent["activationId"]}))
+        checkpoint("03-all-released", dict.fromkeys(services, "stopped"))
+        report["checks"].append("MCP released the final acquisition; UI and MCP showed every service stopped")
+        pages = []
+        while True:
+            arguments = {"maxEntries": 2, "maxBytes": 1024}
+            if pages:
+                arguments["cursor"] = pages[-1]["cursor"]
+            page = client.tool("handy_logs", arguments)
+            assert len(page["entries"]) <= 2 and secret not in json.dumps(page)
+            assert sum(len(json.dumps(entry, separators=(",", ":"), ensure_ascii=False).encode())
+                       for entry in page["entries"]) <= 1024
+            if pages:
+                assert page["cursor"]["sequence"] > pages[-1]["cursor"]["sequence"]
+            pages.append(page)
+            if not page["hasMore"]:
+                break
+            assert len(pages) < 100, "Unexpectedly unbounded fixture logs"
+        assert len(pages) > 1 and "[redacted]" in json.dumps(pages)
+        (evidence / "log-pages.json").write_text(json.dumps(pages, indent=2) + "\n")
+        report["checks"].append("Bounded log cursors advanced and inherited fixture secret was absent from UI and MCP logs")
+        client.close()
+        client = None
+        tray.quit()
+        assert app.wait(timeout=15) == 0
+        report["checks"].append("Quit Handy through the native tray menu exited cleanly")
+        app = subprocess.Popen([str(args.binary)], stdout=native_log, stderr=native_log)
+        wait_for("reopened packaged UI", lambda: any(node.get_role_name() == "button" and node.get_name() == "Enable MCP" for node in descendants(desktop)))
+        application = next(node for node in descendants(desktop) if node.get_role_name() == "application" and node.get_name() == "handy")
+        ui = NativeUI(application, args.xdotool)
+        ui.click("Enable MCP")
+        client = McpClient(args.binary, connection_file, native_log)
+        reopened = client.tool("handy_snapshot")
+        assert reopened["config"] == both["config"]
+        assert reopened["sessionId"] != both["sessionId"]
+        assert all(entry["status"] == "stopped" for entry in reopened["runtime"])
+        report["checks"].append("Reopened package retained both recipes, used a new runtime session, and did not restart services")
+        client.close()
+        client = None
+        tray.quit()
+        assert app.wait(timeout=15) == 0
+        report["passed"] = True
+    except Exception:
+        if "application" in locals():
+            (evidence / "failure-ui.txt").write_text(text(application))
+            subprocess.run(["magick", "import", "-display", os.environ["DISPLAY"], "-window", "root", str(evidence / "failure.png")],
+                           stderr=native_log)
+        raise
+    finally:
+        if app and app.poll() is None:
+            try:
+                if client is None:
+                    client = McpClient(args.binary, root / "data/app.handy.desktop/ipc/connection.json", native_log)
+                for activation in client.tool("handy_snapshot")["activations"]:
+                    if activation["state"] not in ["stopped", "interrupted"]:
+                        client.operation(client.tool("handy_stop", {"requestId": str(uuid.uuid4()),
+                                         "expectedSessionId": client.tool("handy_snapshot")["sessionId"], "activationId": activation["id"]}))
+            except Exception as cleanup_error:
+                report["cleanupError"] = str(cleanup_error)
+            finally:
+                if app.poll() is None:
+                    app.terminate()
+                    app.wait(timeout=10)
+        if client:
+            client.close()
+        for process in reversed(processes):
+            process.terminate()
+            process.wait(timeout=5)
+        native_log.close()
+        report["fixtureDirectory"] = str(root)
+        (evidence / "result.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path, help="Handy executable extracted from a built Linux package")
+    parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--xvfb", type=Path, default=Path(shutil.which("Xvfb") or "/usr/bin/Xvfb"))
+    parser.add_argument("--xdotool", type=Path, default=Path(shutil.which("xdotool") or "/usr/bin/xdotool"))
+    options = parser.parse_args()
+    options.binary = options.binary.resolve()
+    run(options)

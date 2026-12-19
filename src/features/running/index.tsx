@@ -33,6 +33,7 @@ export function RunningView(
     selectedEntry?.status,
     selectedCommand?.stopCommand,
     selectedEntry?.managed,
+    selectedEntry?.cleanupPending,
   );
   const allStatus = aggregateStatus(commands.map((command) => props.runtime[command.id]?.status))
     .toLowerCase()
@@ -102,7 +103,14 @@ export function RunningView(
                 <span className={`service-light ${status}`} />
                 <div>
                   <strong>{command.name}</strong>
-                  <small>{status}</small>
+                  <small>
+                    {status} · {props.runtime[command.id]?.health ?? "unknown"} health
+                    {status === "running"
+                      ? props.runtime[command.id]?.managed
+                        ? " · Handy owned"
+                        : " · external"
+                      : ""}
+                  </small>
                 </div>
               </button>
             );

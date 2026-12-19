@@ -1,0 +1,9 @@
+# Handy packaged runtime smoke
+
+Verified on 19 December 2026 using the x86_64 RPM built from `92fdb5b5e63adfd102b6e6f13045df6bf1e69d97`. Subsequent test-only changes shorten a synthetic IPC path and extend fixture lifetime for slow CI runners. They do not alter the packaged application.
+
+The package and executable hashes are in [package.txt](package.txt). The build ran `pnpm tauri build --bundles rpm --ci -- --locked` against an archive of the source commit. The RPM was extracted with `rpm2cpio` and `cpio`. The original smoke harness ran against the extracted binary in an isolated D-Bus and Xvfb session with a fresh profile. [The result](result.json) records the eight completed checks and one launch for each fixture. The runtime snapshots cover [both active owners](01-both-recipes.json), [desktop release](02-ui-released.json) and [final agent release](03-all-released.json). The [sample log pages](log-pages.json) show bounded cursors and secret redaction.
+
+A second run with a fresh profile added a one-time API cleanup failure and measured each complete structured MCP log page against the requested 1,024-byte bound. The desktop showed only the API still held, identified the Desktop owner and showed the stop failure. At the 880×600 minimum window size, the retry button was visible and focusable. Enter retried cleanup, released the final claim and did not relaunch a fixture. See the [result](activation-result.json), [accessibility text](activation-retry-ui.txt) and [screenshot](activation-retry-880x600.png).
+
+The host used Fedora 45, GTK 3.24.52, WebKitGTK 2.54.3 at runtime with 2.54.5 development metadata, D-Bus 1.16.6, Xvfb 21.1.26 and xdotool 4.20260303.1. Fedora development packages and test tools were extracted into a disposable user-owned directory. The two screenshots show synthetic fixture paths on an isolated desktop.

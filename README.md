@@ -104,6 +104,12 @@ For a desktop smoke test on each platform, install Handy, add a project with a l
 
 Configuration is stored as `config.v1.json` under Tauri's application data directory. Commands are executed through the user's login shell and have the same permissions as Handy, so only add or import commands you trust.
 
+## Local MCP access
+
+Enable MCP in the desktop application, then connect an agent using `handy mcp`. The command forwards to the running desktop's shared runtime and returns a clear error when Handy is unavailable. The UI shows active acquisitions, operation progress and errors for both desktop and agent actions. See [MCP phase one](docs/mcp-phase-one.md) for connection settings, retry and ownership behavior, bounded logs and the shared-service demonstration.
+
+Run `pnpm test:core` to verify the shared application layer and real local MCP connections without GTK/WebKit or other desktop libraries. The existing configuration schema and backup behavior are preserved.
+
 ## External service status
 
 Set a command's optional status command when you want Handy to recognize a service started from another terminal or before Handy opened. Handy runs the check from the command's working directory when it starts, then every 15 seconds.
@@ -119,7 +125,7 @@ Handy keeps direct child-process tracking for commands without a status command.
 
 ## Next slices
 
-Selective `.handy.json` import/export, tray/quit behavior, single-instance handling, signed installers, and GitHub-based updates remain on the v1 roadmap.
+Recipe editing through MCP, worktree and cloud bindings, dependency readiness, isolated labs, selective import/export, signed installers and GitHub-based updates remain on the roadmap. Tray/quit behavior and single-runtime ownership are implemented.
 
 ## License
 
