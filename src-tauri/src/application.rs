@@ -173,6 +173,8 @@ pub struct Activation {
     pub lab_id: String,
     #[serde(default)]
     pub instance_ids: Vec<String>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub current_instance_ids: Option<Vec<String>>,
     pub target: TargetRef,
     pub actor: Actor,
     pub state: String,
@@ -188,6 +190,28 @@ pub struct Activation {
 impl Activation {
     fn owns(&self) -> bool {
         !self.service_ids.is_empty() && self.state != "interrupted"
+    }
+
+    fn project_current_instances(&mut self, runtime: &[RuntimeEntry]) {
+        if !self.owns() || self.acquired_generations.is_empty() {
+            self.current_instance_ids = Some(Vec::new());
+            return;
+        }
+        self.current_instance_ids = Some(
+            runtime
+                .iter()
+                .filter(|entry| {
+                    entry.managed
+                        && self
+                            .acquired_generations
+                            .get(&entry.command_id)
+                            .is_some_and(|generation| {
+                                entry.generation_id.as_ref() == Some(generation)
+                            })
+                })
+                .map(|entry| entry.instance_id.clone())
+                .collect(),
+        );
     }
 }
 
@@ -455,10 +479,99 @@ impl HandyApplication {
         Ok(self.build_snapshot(&data, lab, activations, operations.into_values().collect()))
     }
 
-    pub(crate) fn legacy_inventory_snapshot(&self) -> Result<Snapshot, AppError> {
+    pub(crate) fn bounded_agent_snapshot(
+        &self,
+        include_operations: bool,
+        envelope_budget: usize,
+    ) -> Result<Value, AppError> {
         let data = self.data.lock().unwrap();
-        let activations = Self::legacy_activations(&data)?;
-        Ok(self.build_snapshot(&data, DEFAULT_LAB_ID, activations, Vec::new()))
+        let lab = DEFAULT_LAB_ID;
+        let base = self.build_snapshot(&data, lab, Vec::new(), Vec::new());
+        let mut snapshot = self.agent_projection(&base)?;
+        // CallToolResult carries both structured JSON and its escaped text representation.
+        // Leave room for the fixed envelope in addition to the projected JSON itself.
+        let mut remaining = envelope_budget
+            .checked_sub(256)
+            .ok_or_else(snapshot_too_large)?;
+        consume_snapshot_budget(&mut remaining, &snapshot, false)?;
+
+        let mut activations = BTreeMap::new();
+        for activation in data
+            .activations
+            .values()
+            .filter(|activation| activation.lab_id == lab)
+        {
+            let mut activation = activation.clone();
+            activation.project_current_instances(&base.runtime);
+            let projected = self.agent_projection(&activation)?;
+            consume_snapshot_budget(&mut remaining, &projected, !activations.is_empty())?;
+            activations.insert(activation.id.clone(), projected);
+        }
+        data.receipts
+            .visit_lab_activations(lab, envelope_budget, |id, payload| {
+                if !activations.contains_key(id) {
+                    let mut activation: Activation =
+                        serde_json::from_str(payload).map_err(|_| {
+                            AppError::new(
+                                "RECEIPT_READ_FAILED",
+                                "Stored activation metadata is unreadable",
+                            )
+                        })?;
+                    activation.project_current_instances(&base.runtime);
+                    let projected = self.agent_projection(activation)?;
+                    consume_snapshot_budget(&mut remaining, &projected, !activations.is_empty())?;
+                    activations.insert(id.to_owned(), projected);
+                }
+                Ok(())
+            })?;
+        snapshot["activations"] = Value::Array(activations.into_values().collect());
+
+        if include_operations {
+            let mut operations = BTreeMap::new();
+            for operation in data
+                .operations
+                .values()
+                .filter(|operation| operation.lab_id == lab)
+            {
+                let projected = self.agent_projection(data.project_progress(operation))?;
+                consume_snapshot_budget(&mut remaining, &projected, !operations.is_empty())?;
+                operations.insert(operation.request_id.clone(), projected);
+            }
+            data.receipts
+                .visit_lab_operations(lab, envelope_budget, |key, payload| {
+                    if !operations.contains_key(key) {
+                        let projected = self.agent_receipt_projection(payload)?;
+                        consume_snapshot_budget(
+                            &mut remaining,
+                            &projected,
+                            !operations.is_empty(),
+                        )?;
+                        operations.insert(key.to_owned(), projected);
+                    }
+                    Ok(())
+                })?;
+            snapshot["operations"] = Value::Array(operations.into_values().collect());
+        }
+        Ok(snapshot)
+    }
+
+    fn agent_projection(&self, value: impl Serialize) -> Result<Value, AppError> {
+        let mut value = serde_json::to_value(value).map_err(|_| {
+            AppError::new("INTERNAL_ERROR", "Could not encode the runtime snapshot")
+        })?;
+        self.runtime.environment.project_agent(&mut value);
+        Ok(value)
+    }
+
+    fn agent_receipt_projection(&self, payload: &str) -> Result<Value, AppError> {
+        let mut value = serde_json::from_str(payload).map_err(|_| {
+            AppError::new(
+                "RECEIPT_READ_FAILED",
+                "Stored receipt metadata is unreadable",
+            )
+        })?;
+        self.runtime.environment.project_agent(&mut value);
+        Ok(value)
     }
 
     fn legacy_activations(data: &Data) -> Result<Vec<Activation>, AppError> {
@@ -511,13 +624,13 @@ impl HandyApplication {
         ))
     }
 
-    pub(crate) fn operation_history_for_lab(
+    pub(crate) fn operation_history_view(
         &self,
         lab: &str,
-        cursor: Option<&HistoryCursor>,
+        after: Option<(&HistoryCursor, u64)>,
         limit: usize,
         filter: &HistoryFilter,
-    ) -> Result<HistoryPage, AppError> {
+    ) -> Result<(HistoryPage, crate::events::Change, u64, bool), AppError> {
         validate_lab(lab)?;
         if !(1..=200).contains(&limit) {
             return Err(AppError::new(
@@ -536,23 +649,28 @@ impl HandyApplication {
                 "Unknown operation state filter",
             ));
         }
-        self.data
-            .lock()
-            .unwrap()
+        let data = self.data.lock().unwrap();
+        let reset = after.is_some_and(|(_, revision)| revision != data.config_revision);
+        let cursor = after.filter(|_| !reset).map(|(cursor, _)| cursor);
+        let page = data
             .receipts
             .history_for_lab(lab, cursor, limit, filter)
-            .map_err(receipt_read_error)
+            .map_err(receipt_read_error)?;
+        Ok((page, self.changes.current(), data.config_revision, reset))
     }
 
     fn build_snapshot(
         &self,
         data: &Data,
         lab_id: &str,
-        activations: Vec<Activation>,
+        mut activations: Vec<Activation>,
         operations: Vec<Operation>,
     ) -> Snapshot {
         let (mut runtime, change) = self.runtime.view_lab(lab_id, data.config.commands.keys());
         runtime.sort_by(|a, b| a.command_id.cmp(&b.command_id));
+        for activation in &mut activations {
+            activation.project_current_instances(&runtime);
+        }
         Snapshot {
             session_id: change.session_id,
             lab_id: lab_id.into(),
@@ -784,6 +902,7 @@ impl HandyApplication {
                     id: id.clone(),
                     lab_id: lab_id.into(),
                     instance_ids: Vec::new(),
+                    current_instance_ids: None,
                     target: target.clone(),
                     actor: actor.clone(),
                     state: "starting".into(),
@@ -1478,4 +1597,47 @@ fn resolve_operation_target(config: &Config, target: &TargetRef) -> Result<Vec<S
         .ensure_target_exists(target)
         .map_err(|error| AppError::new("TARGET_NOT_FOUND", error))?;
     Ok(config.resolve(target)?.into_iter().collect())
+}
+
+fn snapshot_too_large() -> AppError {
+    AppError::new(
+        "RESPONSE_TOO_LARGE",
+        "Use a compact view or paged history to retrieve this result",
+    )
+}
+
+fn consume_snapshot_budget(
+    remaining: &mut usize,
+    value: &Value,
+    needs_comma: bool,
+) -> Result<(), AppError> {
+    struct EnvelopeBytes(usize);
+
+    impl std::io::Write for EnvelopeBytes {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            // The minified object is copied verbatim into structuredContent. In text,
+            // its quotation marks and backslashes acquire one more escape byte.
+            let escaped = bytes
+                .iter()
+                .filter(|byte| matches!(**byte, b'"' | b'\\'))
+                .count();
+            self.0 = self
+                .0
+                .saturating_add(bytes.len().saturating_mul(2))
+                .saturating_add(escaped);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut bytes = EnvelopeBytes(if needs_comma { 2 } else { 0 });
+    serde_json::to_writer(&mut bytes, value)
+        .map_err(|_| AppError::new("INTERNAL_ERROR", "Could not size the runtime snapshot"))?;
+    *remaining = remaining
+        .checked_sub(bytes.0)
+        .ok_or_else(snapshot_too_large)?;
+    Ok(())
 }

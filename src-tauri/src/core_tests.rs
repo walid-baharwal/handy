@@ -531,6 +531,30 @@ async fn migrated_full_journal_accepts_fresh_ui_and_mcp_work_and_retries_after_r
     assert_eq!(fixture.app.snapshot().operations.len(), 4099);
     assert_eq!(fixture.app.compact_snapshot().unwrap().operations.len(), 12);
 
+    let envelope_budget = 64 * 1024;
+    let legacy_error = fixture
+        .app
+        .bounded_agent_snapshot(true, envelope_budget)
+        .unwrap_err();
+    assert_eq!(legacy_error.code, "RESPONSE_TOO_LARGE");
+    let inventory = fixture
+        .app
+        .bounded_agent_snapshot(false, envelope_budget)
+        .unwrap();
+    assert!(inventory["operations"].as_array().unwrap().is_empty());
+    let full_budget = 16 * 1024 * 1024 - 4096;
+    let complete = fixture
+        .app
+        .bounded_agent_snapshot(true, full_budget)
+        .unwrap();
+    assert_eq!(complete["operations"].as_array().unwrap().len(), 4099);
+    assert!(
+        serde_json::to_vec(&rmcp::model::CallToolResult::structured(complete))
+            .unwrap()
+            .len()
+            < full_budget
+    );
+
     let ui_stop_key = Uuid::new_v4().to_string();
     let ui_stop = fixture
         .app
@@ -1818,6 +1842,23 @@ async fn a_stale_activation_cannot_retain_a_replacement_generation() {
         older.results[0].generation_id,
         newer.results[0].generation_id
     );
+    let snapshot = fixture.app.compact_snapshot().unwrap();
+    let current = |operation: &Operation| {
+        snapshot
+            .activations
+            .iter()
+            .find(|activation| Some(&activation.id) == operation.activation_id.as_ref())
+            .unwrap()
+            .current_instance_ids
+            .as_ref()
+            .unwrap()
+    };
+    assert!(current(&older).is_empty());
+    assert_eq!(
+        current(&newer),
+        &[newer.results[0].instance_id.clone().unwrap()]
+    );
+
     let stopped = release(
         &fixture.app,
         newer.activation_id.as_deref().unwrap(),

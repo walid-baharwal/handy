@@ -441,6 +441,67 @@ impl ReceiptStore {
         )
     }
 
+    pub(crate) fn visit_lab_operations(
+        &self,
+        lab: &str,
+        max_row_bytes: usize,
+        visit: impl FnMut(&str, &str) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        self.visit_lab_rows(
+            "SELECT request_id, CASE WHEN length(CAST(payload AS BLOB)) <= ?2 THEN payload END
+                FROM operations WHERE lab_id = ?1 ORDER BY request_id",
+            lab,
+            max_row_bytes,
+            visit,
+        )
+    }
+
+    pub(crate) fn visit_lab_activations(
+        &self,
+        lab: &str,
+        max_row_bytes: usize,
+        visit: impl FnMut(&str, &str) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        self.visit_lab_rows(
+            "SELECT id, CASE WHEN length(CAST(payload AS BLOB)) <= ?2 THEN payload END
+                FROM activations WHERE lab_id = ?1 ORDER BY id",
+            lab,
+            max_row_bytes,
+            visit,
+        )
+    }
+
+    fn visit_lab_rows(
+        &self,
+        sql: &str,
+        lab: &str,
+        max_row_bytes: usize,
+        mut visit: impl FnMut(&str, &str) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let failure = || AppError::new("RECEIPT_READ_FAILED", "Could not stream receipt history");
+        let row_limit = i64::try_from(max_row_bytes).unwrap_or(i64::MAX);
+        let mut statement = self.db.prepare_cached(sql).map_err(|_| failure())?;
+        let mut rows = statement
+            .query(params![lab, row_limit])
+            .map_err(|_| failure())?;
+        while let Some(row) = rows.next().map_err(|_| failure())? {
+            let key = row
+                .get_ref(0)
+                .map_err(|_| failure())?
+                .as_str()
+                .map_err(|_| failure())?;
+            let payload = row.get_ref(1).map_err(|_| failure())?;
+            if payload == rusqlite::types::ValueRef::Null {
+                return Err(AppError::new(
+                    "RESPONSE_TOO_LARGE",
+                    "Use a compact view or paged history to retrieve this result",
+                ));
+            }
+            visit(key, payload.as_str().map_err(|_| failure())?)?;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn history(&self, cursor: Option<&HistoryCursor>, limit: usize) -> Result<HistoryPage, String> {
         self.history_filtered(cursor, limit, &HistoryFilter::default())

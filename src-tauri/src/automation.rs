@@ -104,20 +104,22 @@ fn scope(arguments: &Value, tool: &str) -> u64 {
     fingerprint((tool, Value::Object(query.clone()).to_string()))
 }
 
-fn decode_cursor<'a>(
-    cursor: Option<&'a str>,
-    snapshot: &Snapshot,
-    scope: u64,
-) -> Result<(bool, Option<&'a str>), AppError> {
+struct PageCursor<'a> {
+    session: &'a str,
+    config_revision: u64,
+    last: &'a str,
+}
+
+fn decode_cursor(cursor: Option<&str>, scope: u64) -> Result<Option<PageCursor<'_>>, AppError> {
     let Some(cursor) = cursor else {
-        return Ok((false, None));
+        return Ok(None);
     };
     let mut cursor = cursor.splitn(5, ':');
     if cursor.next() != Some("1") {
         return Err(cursor_error());
     }
     let session = cursor.next().ok_or_else(cursor_error)?;
-    let revision: u64 = cursor
+    let config_revision = cursor
         .next()
         .and_then(|text| text.parse().ok())
         .ok_or_else(cursor_error)?;
@@ -132,15 +134,15 @@ fn decode_cursor<'a>(
     if bound != scope {
         return Err(cursor_error());
     }
-    let reset = session != snapshot.session_id || snapshot.config_revision != revision;
-    Ok((reset, (!reset).then_some(last)))
+    Ok(Some(PageCursor {
+        session,
+        config_revision,
+        last,
+    }))
 }
 
-fn cursor(snapshot: &Snapshot, scope: u64, last: &str) -> String {
-    format!(
-        "1:{}:{}:{scope:016x}:{last}",
-        snapshot.session_id, snapshot.config_revision
-    )
+fn cursor(session: &str, config_revision: u64, scope: u64, last: &str) -> String {
+    format!("1:{session}:{config_revision}:{scope:016x}:{last}")
 }
 
 fn wrap(snapshot: &Snapshot, data: Value) -> Value {
@@ -269,7 +271,10 @@ fn services(snapshot: &Snapshot, request: &ListRequest) -> Result<Vec<Value>, Ap
             .iter()
             .filter(|activation| {
                 !matches!(activation.state.as_str(), "stopped" | "interrupted")
-                    && activation.instance_ids.contains(&entry.instance_id)
+                    && activation
+                        .current_instance_ids
+                        .as_ref()
+                        .is_some_and(|instances| instances.contains(&entry.instance_id))
             })
             .count();
         let mut item = json!({
@@ -311,29 +316,30 @@ pub(super) fn read(
             .as_str()
             .ok_or_else(|| invalid("labId must be a string"))?,
         None => DEFAULT_LAB_ID,
-    };
-    let snapshot = app.compact_snapshot_for_lab(lab)?;
-    if tool == "handy_health" {
-        return Ok(status(&snapshot));
     }
-    if tool == "handy_snapshot" {
-        return serde_json::to_value(snapshot)
-            .map_err(|_| AppError::new("INTERNAL_ERROR", "Could not encode the compact snapshot"));
-    }
+    .to_owned();
     let scope = scope(&arguments, tool);
     let request: ListRequest = decode(arguments)?;
     let limit = request.limit.unwrap_or(50);
     if !(1..=200).contains(&limit) {
         return Err(invalid("List limit must be between 1 and 200"));
     }
-    let (reset, last) = decode_cursor(request.cursor.as_deref(), &snapshot, scope)?;
+    let previous = decode_cursor(request.cursor.as_deref(), scope)?;
     if tool == "handy_list_operations" {
-        let after = last
-            .map(|last| serde_json::from_str::<HistoryCursor>(last).map_err(|_| cursor_error()))
+        let session_reset = previous
+            .as_ref()
+            .is_some_and(|cursor| cursor.session != app.changes.session_id);
+        let after = previous
+            .filter(|_| !session_reset)
+            .map(|cursor| {
+                let point = serde_json::from_str::<HistoryCursor>(cursor.last)
+                    .map_err(|_| cursor_error())?;
+                Ok::<_, AppError>((point, cursor.config_revision))
+            })
             .transpose()?;
-        let page = app.operation_history_for_lab(
-            &snapshot.lab_id,
-            after.as_ref(),
+        let (page, change, config_revision, config_reset) = app.operation_history_view(
+            &lab,
+            after.as_ref().map(|(point, revision)| (point, *revision)),
             limit,
             &HistoryFilter {
                 state: request.state,
@@ -341,14 +347,31 @@ pub(super) fn read(
                 initiator: request.initiator,
             },
         )?;
-        let next = page
-            .next_cursor
-            .map(|next| cursor(&snapshot, scope, &serde_json::to_string(&next).unwrap()));
-        return Ok(wrap(
-            &snapshot,
-            json!({"operations":page.operations,"nextCursor":next,"reset":reset}),
-        ));
+        let next = page.next_cursor.map(|next| {
+            cursor(
+                &change.session_id,
+                config_revision,
+                scope,
+                &serde_json::to_string(&next).unwrap(),
+            )
+        });
+        return Ok(json!({
+            "sessionId":change.session_id,"revision":change.revision,
+            "data":{"operations":page.operations,"nextCursor":next,"reset":session_reset || config_reset}
+        }));
     }
+    let snapshot = app.compact_snapshot_for_lab(&lab)?;
+    if tool == "handy_health" {
+        return Ok(status(&snapshot));
+    }
+    if tool == "handy_snapshot" {
+        return serde_json::to_value(snapshot)
+            .map_err(|_| AppError::new("INTERNAL_ERROR", "Could not encode the compact snapshot"));
+    }
+    let reset = previous.as_ref().is_some_and(|cursor| {
+        cursor.session != snapshot.session_id || cursor.config_revision != snapshot.config_revision
+    });
+    let last = previous.filter(|_| !reset).map(|cursor| cursor.last);
     let (key, mut items): (_, Vec<Value>) = match tool {
         "handy_list_projects" => (
             "projects",
@@ -389,7 +412,14 @@ pub(super) fn read(
     }
     let has_more = items.len() > limit;
     items.truncate(limit);
-    let next = has_more.then(|| cursor(&snapshot, scope, &id(items.last().unwrap())));
+    let next = has_more.then(|| {
+        cursor(
+            &snapshot.session_id,
+            snapshot.config_revision,
+            scope,
+            &id(items.last().unwrap()),
+        )
+    });
     Ok(wrap(
         &snapshot,
         json!({key:items,"nextCursor":next,"reset":reset}),

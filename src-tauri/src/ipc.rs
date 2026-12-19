@@ -49,8 +49,8 @@ impl InstanceGuard {
 pub struct Access(Arc<Mutex<Option<String>>>);
 
 impl Access {
-    pub fn authorized(&self, token: &str) -> bool {
-        self.0.lock().unwrap().as_ref().is_some_and(|expected| {
+    fn token_matches(expected: Option<&String>, token: &str) -> bool {
+        expected.is_some_and(|expected| {
             let difference = expected
                 .as_bytes()
                 .iter()
@@ -58,6 +58,26 @@ impl Access {
                 .fold(0, |acc, (a, b)| acc | (a ^ b));
             expected.len() == token.len() && difference == 0
         })
+    }
+
+    pub fn authorized(&self, token: &str) -> bool {
+        Self::token_matches(self.0.lock().unwrap().as_ref(), token)
+    }
+
+    pub(crate) fn with_authorized<T>(
+        &self,
+        token: &str,
+        action: impl FnOnce() -> Result<T, crate::application::AppError>,
+    ) -> Result<T, crate::application::AppError> {
+        let access = self.0.lock().unwrap();
+        if !Self::token_matches(access.as_ref(), token) {
+            return Err(crate::application::AppError::new(
+                "ACCESS_REVOKED",
+                "Local automation access was revoked",
+            ));
+        }
+        // Admission must finish before this access can be disabled or rotated.
+        action()
     }
 }
 

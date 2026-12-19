@@ -779,7 +779,10 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
         Err(error)
             if command.writes()
                 && (matches!(error.exit, 3 | 6)
-                    || error.code == "RECEIPT_DURABILITY_UNCERTAIN") =>
+                    || matches!(
+                        error.code.as_str(),
+                        "INVALID_RESPONSE" | "RECEIPT_DURABILITY_UNCERTAIN"
+                    )) =>
         {
             return Err(error.with_reply(recovery))
         }

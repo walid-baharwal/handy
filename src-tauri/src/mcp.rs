@@ -1,9 +1,7 @@
 #[path = "automation.rs"]
 mod automation;
 
-use crate::application::{
-    Actor, AppError, HandyApplication, LogRequest, OperationRequest, Snapshot,
-};
+use crate::application::{Actor, AppError, HandyApplication, LogRequest, OperationRequest};
 use crate::instance::DEFAULT_LAB_ID;
 use rmcp::{
     model::*,
@@ -11,7 +9,24 @@ use rmcp::{
     ErrorData, ServerHandler,
 };
 use serde_json::{json, Value};
+use std::io::{self, Write};
 use std::sync::Arc;
+
+const FRAME_BUDGET: usize = 16 * 1024 * 1024 - 4096;
+
+#[derive(Default)]
+struct WireSize(usize);
+
+impl Write for WireSize {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 #[derive(Clone)]
 pub struct HandyMcp {
@@ -22,14 +37,6 @@ pub struct HandyMcp {
 }
 
 impl HandyMcp {
-    fn project_snapshot(&self, snapshot: Snapshot) -> Result<Value, AppError> {
-        let mut snapshot = serde_json::to_value(snapshot).map_err(|_| {
-            AppError::new("INTERNAL_ERROR", "Could not encode the runtime snapshot")
-        })?;
-        self.app.runtime.environment.project_agent(&mut snapshot);
-        Ok(snapshot)
-    }
-
     pub fn invoke(&self, name: &str, arguments: Value) -> Result<Value, AppError> {
         if !self.access.authorized(&self.generation) {
             return Err(AppError::new(
@@ -76,16 +83,20 @@ impl HandyMcp {
             }
             match name {
                 "handy_snapshot" | "handy_effective_config" => {
-                    self.project_snapshot(self.app.checked_snapshot()?)?
+                    self.app.bounded_agent_snapshot(true, FRAME_BUDGET)?
                 }
-                "handy_list_projects" => {
-                    json!({"sessionId": self.app.changes.session_id, "projects": self.project_snapshot(self.app.legacy_inventory_snapshot()?)?["config"]["projects"]})
-                }
-                "handy_list_recipes" => {
-                    json!({"sessionId": self.app.changes.session_id, "recipes": self.project_snapshot(self.app.legacy_inventory_snapshot()?)?["config"]["groups"]})
+                "handy_list_projects" | "handy_list_recipes" => {
+                    let snapshot = self.app.compact_snapshot()?;
+                    let mut result = if name == "handy_list_projects" {
+                        json!({"sessionId":snapshot.session_id,"projects":snapshot.config.projects})
+                    } else {
+                        json!({"sessionId":snapshot.session_id,"recipes":snapshot.config.groups})
+                    };
+                    self.app.runtime.environment.project_agent(&mut result);
+                    result
                 }
                 "handy_list_services" | "handy_health" => {
-                    let snapshot = self.project_snapshot(self.app.legacy_inventory_snapshot()?)?;
+                    let snapshot = self.app.bounded_agent_snapshot(false, FRAME_BUDGET)?;
                     json!({"sessionId": snapshot["sessionId"], "revision": snapshot["revision"], "services": snapshot["config"]["commands"], "runtime": snapshot["runtime"], "activations": snapshot["activations"]})
                 }
                 "handy_start" | "handy_stop" => {
@@ -110,12 +121,10 @@ impl HandyMcp {
                                 })
                             })?;
                     let request: OperationRequest = serde_json::from_value(arguments).map_err(|_| AppError::new("INVALID_ARGUMENTS", "Provide requestId, expectedSessionId and target for start or activationId for stop"))?;
-                    serde_json::to_value(self.app.submit_in_lab(
-                        request,
-                        self.actor.clone(),
-                        &lab,
-                    )?)
-                    .unwrap()
+                    let operation = self.access.with_authorized(&self.generation, || {
+                        self.app.submit_in_lab(request, self.actor.clone(), &lab)
+                    })?;
+                    serde_json::to_value(operation).unwrap()
                 }
                 "handy_operation" => {
                     let id = arguments.get("id").and_then(Value::as_str).ok_or_else(|| {
@@ -225,8 +234,10 @@ impl ServerHandler for HandyMcp {
         // wire result before transport so oversized history fails explicitly.
         let result = result.and_then(|value| {
             let result = CallToolResult::structured(value);
-            const FRAME_LIMIT: usize = 16 * 1024 * 1024 - 4096;
-            if serde_json::to_vec(&result).unwrap().len() > FRAME_LIMIT {
+            let mut size = WireSize::default();
+            serde_json::to_writer(&mut size, &result)
+                .map_err(|_| AppError::new("INTERNAL_ERROR", "Could not encode the tool result"))?;
+            if size.0 > FRAME_BUDGET {
                 return Err(AppError::new(
                     "RESPONSE_TOO_LARGE",
                     "Use a compact view or paged history to retrieve this result",
