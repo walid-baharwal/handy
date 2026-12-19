@@ -365,7 +365,7 @@ fn configured_candidate(artifact: &ImageArtifactRef) -> ImageCandidateRecord {
 }
 
 fn cache_catalog_configuration(
-    operations: &ImageOperations,
+    data: &Data,
     scope: &ImageCatalogScope,
     binding: &ContainerBinding,
 ) -> Result<(), AppError> {
@@ -384,11 +384,34 @@ fn cache_catalog_configuration(
             .push(candidate.clone());
     }
     for (source, candidates) in sources {
-        operations
+        data.image_operations
             .catalog
             .refresh_source(scope.clone(), source, candidates)
             .map_err(image_error)?;
     }
+    let recent = data
+        .receipts
+        .local_build_receipts(&scope.lab_id, &scope.service_id, None)
+        .map_err(receipt_read_error)?;
+    let mut restored = BTreeMap::new();
+    for receipt in recent {
+        if let Some(artifact) = receipt.build_artifact {
+            let candidate = trusted_build_candidate(
+                &artifact.image_id,
+                &artifact.revision,
+                &artifact.recipe_digest,
+                &artifact.platform,
+                receipt.created_at,
+            );
+            restored
+                .entry(candidate.candidate_id.clone())
+                .or_insert(candidate);
+        }
+    }
+    data.image_operations
+        .catalog
+        .refresh_source(scope.clone(), "local-build", restored.into_values())
+        .map_err(image_error)?;
     Ok(())
 }
 
@@ -429,7 +452,7 @@ impl HandyApplication {
     ) -> Result<ImageCandidatePage, AppError> {
         let data = self.data.lock().unwrap();
         let binding = scope_binding(&data, &request.scope)?;
-        cache_catalog_configuration(&data.image_operations, &request.scope, &binding)?;
+        cache_catalog_configuration(&data, &request.scope, &binding)?;
         data.image_operations
             .catalog
             .list(&request, &versions(&data, &request.scope))
@@ -511,7 +534,7 @@ impl HandyApplication {
             let key = instance(&request.scope);
             self.sole_binding_owner(&data, &key)?;
             self.require_verified_image_instance(&key)?;
-            cache_catalog_configuration(&data.image_operations, &request.scope, &binding)?;
+            cache_catalog_configuration(&data, &request.scope, &binding)?;
             let artifact = data
                 .image_operations
                 .catalog
@@ -550,13 +573,8 @@ impl HandyApplication {
         {
             return Err(image_error(ImageCatalogError::StalePreview));
         }
-        let build_records = data
-            .image_operations
-            .trusted_builds
-            .get(&scope)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let builds = matching_builds(build_records, &artifact);
+        let build_records = trusted_artifact_records(&data, &scope, &artifact)?;
+        let builds = matching_builds(&build_records, &artifact);
         data.image_operations
             .catalog
             .preview(
@@ -740,15 +758,7 @@ impl HandyApplication {
         let engine = self.local_container_engine(binding).await?;
         let observed = observe_image(&engine, artifact).await?;
         let cache = SelectorCache::new(&observed);
-        let records = self
-            .data
-            .lock()
-            .unwrap()
-            .image_operations
-            .trusted_builds
-            .get(scope)
-            .cloned()
-            .unwrap_or_default();
+        let records = trusted_artifact_records(&self.data.lock().unwrap(), scope, artifact)?;
         let builds = matching_builds(&records, artifact);
         let lifecycle = DockerLifecycle::new(&engine);
         let prepared = match &compose {
@@ -1090,6 +1100,86 @@ impl HandyApplication {
     }
 }
 
+fn trusted_build_candidate(
+    image_id: &str,
+    revision: &str,
+    recipe_digest: &str,
+    platform: &str,
+    recorded_at: u64,
+) -> ImageCandidateRecord {
+    use crate::execution_bindings::image_catalog_app::ExactBuildInputs;
+    let artifact = ImageArtifactRef::Local {
+        image_id: image_id.into(),
+        platform: platform.into(),
+        exact_build: Some(ExactBuildInputs {
+            revision: revision.into(),
+            recipe_digest: recipe_digest.into(),
+        }),
+    };
+    ImageCandidateRecord {
+        candidate_id: format!(
+            "build-{:x}",
+            Sha256::digest(format!("{image_id}:{revision}:{recipe_digest}").as_bytes())
+        ),
+        source_id: "local-build".into(),
+        pull_request: None,
+        commit: Some(revision.into()),
+        tag: None,
+        recorded_at,
+        evidence: ImageEvidence::ExactLocalBuild,
+        artifact: Some(artifact),
+    }
+}
+
+fn trusted_artifact_records(
+    data: &Data,
+    scope: &ImageCatalogScope,
+    requested: &ImageArtifactRef,
+) -> Result<Vec<ImageArtifactRef>, AppError> {
+    let ImageArtifactRef::Local {
+        image_id,
+        platform,
+        exact_build: Some(exact),
+    } = requested
+    else {
+        return Ok(Vec::new());
+    };
+    if data
+        .image_operations
+        .trusted_builds
+        .get(scope)
+        .is_some_and(|rows| rows.contains(requested))
+    {
+        return Ok(vec![requested.clone()]);
+    }
+    let mut receipts = data
+        .receipts
+        .local_build_receipts(
+            &scope.lab_id,
+            &scope.service_id,
+            Some((image_id, &exact.revision, &exact.recipe_digest, platform)),
+        )
+        .map_err(receipt_read_error)?;
+    let Some(operation) = receipts.pop() else {
+        return Ok(Vec::new());
+    };
+    let Some(artifact) = operation.build_artifact else {
+        return Ok(Vec::new());
+    };
+    let recovered = trusted_build_candidate(
+        &artifact.image_id,
+        &artifact.revision,
+        &artifact.recipe_digest,
+        &artifact.platform,
+        operation.created_at,
+    )
+    .artifact;
+    Ok(recovered
+        .filter(|recovered| recovered == requested)
+        .into_iter()
+        .collect())
+}
+
 fn matching_builds<'a>(
     records: &'a [ImageArtifactRef],
     artifact: &ImageArtifactRef,
@@ -1250,35 +1340,17 @@ impl HandyApplication {
         revision: String,
         recipe_digest: String,
         platform: String,
+        recorded_at: u64,
     ) -> Result<crate::execution_bindings::image_catalog_app::ImageCandidate, AppError> {
-        use crate::execution_bindings::image_catalog_app::ExactBuildInputs;
-        let artifact = ImageArtifactRef::Local {
-            image_id: image_id.clone(),
-            platform,
-            exact_build: Some(ExactBuildInputs {
-                revision: revision.clone(),
-                recipe_digest: recipe_digest.clone(),
-            }),
-        };
-        let candidate = ImageCandidateRecord {
-            candidate_id: format!(
-                "build-{:x}",
-                Sha256::digest(format!("{image_id}:{revision}:{recipe_digest}").as_bytes())
-            ),
-            source_id: "local-build".into(),
-            pull_request: None,
-            commit: Some(revision),
-            tag: None,
-            recorded_at: timestamp_millis(),
-            evidence: ImageEvidence::ExactLocalBuild,
-            artifact: Some(artifact.clone()),
-        };
+        let candidate =
+            trusted_build_candidate(&image_id, &revision, &recipe_digest, &platform, recorded_at);
+        let artifact = candidate
+            .artifact
+            .as_ref()
+            .expect("an exact build candidate has an artifact")
+            .clone();
         let mut data = self.data.lock().unwrap();
         scope_binding(&data, &scope)?;
-        let current = data.image_operations.trusted_builds.get(&scope);
-        if current.is_some_and(|records| records.len() >= 200 && !records.contains(&artifact)) {
-            return Err(image_error(ImageCatalogError::TooManyCandidates));
-        }
         data.image_operations
             .catalog
             .merge_source(
@@ -1293,6 +1365,9 @@ impl HandyApplication {
             .entry(scope)
             .or_default();
         if !builds.contains(&artifact) {
+            if builds.len() >= 200 {
+                builds.remove(0);
+            }
             builds.push(artifact);
         }
         Ok(candidate.project())
@@ -1602,6 +1677,7 @@ impl HandyApplication {
                 artifact.revision.clone(),
                 artifact.recipe_digest.clone(),
                 artifact.platform.clone(),
+                operation.created_at,
             )?;
             Ok::<_, AppError>(artifact)
         }

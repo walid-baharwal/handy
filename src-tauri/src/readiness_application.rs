@@ -468,25 +468,56 @@ impl HandyApplication {
                     ) => Some(endpoint_id),
                     _ => None,
                 };
-                let selected_worktree = (target.kind == TargetKind::Group)
-                    .then(|| definitions.local.bindings.recipes.get(&target.id))
-                    .flatten()
-                    .and_then(|bindings| bindings.get(&service.root_slot))
-                    .or_else(|| definitions.local.bindings.services.get(id))
-                    .map(String::as_str);
+                let key = InstanceKey::new(lab_id, id);
+                let selected_worktree =
+                    data.selected_standard_worktree(definitions, Some(target), &key);
                 let isolated = isolation.as_ref().ok().and_then(Option::as_ref);
+                let active = isolated.and_then(|_| {
+                    let entry = self.runtime.entry_instance(&key);
+                    entry.worktree.filter(|_| entry.managed)
+                });
                 let selected_worktree = isolated.map_or(selected_worktree, |binding| {
-                    let id = match desired_selections.get(id) {
-                        Some(crate::lab_isolation::lab_snapshots::VersionReference::Worktree {
-                            binding_id,
-                            ..
-                        }) => binding_id,
-                        _ => &binding.worktree_binding_id,
-                    };
-                    Some(id.as_str())
+                    active
+                        .as_ref()
+                        .map(|worktree| worktree.binding_id.as_str())
+                        .or_else(|| data.binding_overrides.get(&key).map(String::as_str))
+                        .or_else(|| match desired_selections.get(id) {
+                            Some(
+                                crate::lab_isolation::lab_snapshots::VersionReference::Worktree {
+                                    binding_id,
+                                    ..
+                                },
+                            ) => Some(binding_id.as_str()),
+                            _ => None,
+                        })
+                        .or(Some(binding.worktree_binding_id.as_str()))
                 });
                 let missing_portable = strict
                     && !definitions.portable_launch_bindings_ready(id, selected_worktree, isolated);
+                let scoped_http_mismatch = strict
+                    && data.is_isolated_lab(lab_id)
+                    && match &policy.probe {
+                        Some(ReadinessProbe::Http { endpoint_id }) => definitions
+                            .local
+                            .approved_endpoints
+                            .get(endpoint_id)
+                            .is_some_and(|approval| {
+                                let endpoint = approval.view(endpoint_id, true);
+                                isolated.is_none()
+                                    || !endpoint.host.parse::<std::net::IpAddr>().is_ok_and(
+                                        |host| {
+                                            host.is_loopback()
+                                                && policy.ports.iter().any(|port| {
+                                                    port.address == host
+                                                        && port.port == endpoint.port
+                                                        && port.transport
+                                                            == dependency_graph::Transport::Tcp
+                                                })
+                                        },
+                                    )
+                            }),
+                        _ => false,
+                    };
                 let unbound_dependency_port = isolation
                     .as_ref()
                     .ok()
@@ -499,33 +530,34 @@ impl HandyApplication {
                                 .any(|dependency| dependency.service_id == mapping.service_id)
                         })
                     });
-                let blocker = if isolation.is_err() || unbound_dependency_port {
-                    Some(PreflightFailure::BindingMissing)
-                } else if endpoint
-                    .is_some_and(|id| !definitions.local.approved_endpoints.contains_key(id))
-                {
-                    Some(PreflightFailure::EndpointUnapproved)
-                } else if missing_portable {
-                    Some(PreflightFailure::BindingMissing)
-                } else if strict
-                    && kind != NodeKind::Remote
-                    && !record.approved()
-                    && !definitions.portable_launch_approved(id)
-                {
-                    Some(PreflightFailure::ExecutionUnapproved)
-                } else if strict
-                    && imported.is_none()
-                    && kind != NodeKind::Remote
-                    && !definitions.missing_bindings(service).is_empty()
-                {
-                    Some(PreflightFailure::BindingMissing)
-                } else if matches!(&policy.probe, Some(ReadinessProbe::Command))
-                    && !has_status_command(record)
-                {
-                    Some(PreflightFailure::ExecutionUnapproved)
-                } else {
-                    None
-                };
+                let blocker =
+                    if isolation.is_err() || unbound_dependency_port || scoped_http_mismatch {
+                        Some(PreflightFailure::BindingMissing)
+                    } else if endpoint
+                        .is_some_and(|id| !definitions.local.approved_endpoints.contains_key(id))
+                    {
+                        Some(PreflightFailure::EndpointUnapproved)
+                    } else if missing_portable {
+                        Some(PreflightFailure::BindingMissing)
+                    } else if strict
+                        && kind != NodeKind::Remote
+                        && !record.approved()
+                        && !definitions.portable_launch_approved(id)
+                    {
+                        Some(PreflightFailure::ExecutionUnapproved)
+                    } else if strict
+                        && imported.is_none()
+                        && kind != NodeKind::Remote
+                        && !definitions.missing_bindings(service).is_empty()
+                    {
+                        Some(PreflightFailure::BindingMissing)
+                    } else if matches!(&policy.probe, Some(ReadinessProbe::Command))
+                        && !has_status_command(record)
+                    {
+                        Some(PreflightFailure::ExecutionUnapproved)
+                    } else {
+                        None
+                    };
                 (
                     id.clone(),
                     GraphNode {
@@ -750,7 +782,11 @@ impl HandyApplication {
         let activation_id = operation.activation_id.clone().unwrap();
         let cancelled = {
             let mut data = self.data.lock().unwrap();
-            if data.closing {
+            if data
+                .shutdown_cancelled_operations
+                .remove(&operation.request_id)
+                || data.closing
+            {
                 operation.state = "interrupted".into();
                 operation.error = Some(AppError::new(
                     "SHUTTING_DOWN",
@@ -909,21 +945,17 @@ impl HandyApplication {
     ) -> Result<ApplicationReadiness, AppError> {
         let (revision, config, selected, probe_slots, launch_slots) = {
             let data = self.data.lock().unwrap();
-            let defaults = operation
-                .target
-                .as_ref()
-                .filter(|target| target.kind == TargetKind::Group)
-                .and_then(|target| data.definitions.local.bindings.recipes.get(&target.id));
             let selected: BTreeMap<_, _> = graph
                 .nodes
                 .keys()
                 .filter_map(|id| {
-                    let slot = &data.definitions.definitions.services[id].root_slot;
-                    data.binding_overrides
-                        .get(&InstanceKey::new(&operation.lab_id, id))
-                        .or_else(|| defaults.and_then(|bindings| bindings.get(slot)))
-                        .or_else(|| data.definitions.local.bindings.services.get(id))
-                        .map(|binding| (id.clone(), binding.clone()))
+                    let key = InstanceKey::new(&operation.lab_id, id);
+                    data.selected_standard_worktree(
+                        &data.definitions,
+                        operation.target.as_ref(),
+                        &key,
+                    )
+                    .map(|binding| (id.clone(), binding.to_owned()))
                 })
                 .collect();
             (
@@ -1105,6 +1137,15 @@ impl ApplicationReadiness {
         let evidence = settings
             .worktree_evidence()
             .ok_or_else(|| failed_launch("BINDING_CHANGED"))?;
+        {
+            let data = self.app.data.lock().unwrap();
+            let (binding, _, _) =
+                HandyApplication::worktree_inputs(&data, key.command_id(), &evidence.binding_id)
+                    .map_err(|_| failed_launch("BINDING_CHANGED"))?;
+            self.app
+                .ensure_replacement_worktree_root(&data, key, &binding)
+                .map_err(|_| failed_launch("BINDING_CHANGED"))?;
+        }
         let current = tokio::time::timeout_at(
             deadline,
             self.app.prepare_binding(
@@ -1382,11 +1423,27 @@ async fn probe_once(
     match probe {
         ReadinessProbe::Tcp { host, port } => {
             match app.scoped_tcp_probe(key, generation, *host, *port) {
-                Some(endpoint) => tokio::net::TcpStream::connect(endpoint).await.is_ok(),
+                Some((endpoint, false)) => tokio::net::TcpStream::connect(endpoint).await.is_ok(),
+                Some((endpoint, true)) => {
+                    let Some(before) = app.owned_tcp_proof(key, generation, endpoint).await else {
+                        return false;
+                    };
+                    if tokio::net::TcpStream::connect(endpoint).await.is_err() {
+                        return false;
+                    }
+                    app.owned_tcp_proof(key, generation, endpoint)
+                        .await
+                        .as_ref()
+                        == Some(&before)
+                }
                 None => false,
             }
         }
-        ReadinessProbe::Http { endpoint_id } | ReadinessProbe::Remote { endpoint_id } => app
+        ReadinessProbe::Http { endpoint_id } => app
+            .observe_local_readiness_endpoint(endpoint_id, key, generation)
+            .await
+            .is_ok_and(|value| (200..300).contains(&value.status_code)),
+        ReadinessProbe::Remote { endpoint_id } => app
             .observe_approved_endpoint(endpoint_id)
             .await
             .is_ok_and(|value| (200..300).contains(&value.status_code)),

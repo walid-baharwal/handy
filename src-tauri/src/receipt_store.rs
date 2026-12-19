@@ -400,6 +400,48 @@ impl ReceiptStore {
             .map_err(|_| "Could not read an operation receipt".into())
     }
 
+    /// Only successful, scoped Build receipts grant exact build provenance.
+    /// A precise lookup bypasses catalog pagination for an older configured pin.
+    pub(crate) fn local_build_receipts(
+        &self,
+        lab_id: &str,
+        service_id: &str,
+        exact: Option<(&str, &str, &str, &str)>,
+    ) -> Result<Vec<Operation>, String> {
+        let (image, revision, recipe, platform) = match exact {
+            Some((image, revision, recipe, platform)) => {
+                (Some(image), Some(revision), Some(recipe), Some(platform))
+            }
+            None => (None, None, None, None),
+        };
+        let limit = if exact.is_some() { 1_i64 } else { 200_i64 };
+        let arguments: &[(&str, &dyn rusqlite::ToSql)] = &[
+            (":lab", &lab_id),
+            (":service", &service_id),
+            (":image", &image),
+            (":revision", &revision),
+            (":recipe", &recipe),
+            (":platform", &platform),
+            (":limit", &limit),
+        ];
+        self.select(
+            "SELECT operations.payload FROM operations
+             WHERE lab_id = :lab AND state = 'succeeded'
+               AND json_extract(payload, '$.action') = 'build'
+               AND json_extract(payload, '$.target.kind') = 'command'
+               AND json_extract(payload, '$.target.id') = :service
+               AND json_type(payload, '$.buildArtifact') = 'object'
+               AND (:image IS NULL OR (
+                   json_extract(payload, '$.buildArtifact.imageId') = :image
+                   AND json_extract(payload, '$.buildArtifact.revision') = :revision
+                   AND json_extract(payload, '$.buildArtifact.recipeDigest') = :recipe
+                   AND json_extract(payload, '$.buildArtifact.platform') = :platform
+               ))
+             ORDER BY created_at DESC, operation_id DESC LIMIT :limit",
+            arguments,
+        )
+    }
+
     pub(crate) fn activation(&self, id: &str) -> Result<Option<Activation>, String> {
         self.activation_payload(id)?
             .as_deref()
@@ -837,6 +879,66 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn exact_local_build_provenance_is_scoped_and_survives_reopen() {
+        use crate::application::Action;
+        use crate::execution_bindings::local_build::BuildArtifact;
+
+        let profile = Profile::new();
+        let store = profile.open();
+        let exact = BuildArtifact {
+            image_id: format!("sha256:{}", "1".repeat(64)),
+            revision: "2".repeat(40),
+            recipe_digest: format!("sha256:{}", "3".repeat(64)),
+            platform: "linux/amd64".into(),
+            archive_digest: format!("sha256:{}", "4".repeat(64)),
+            cache_allowed: false,
+        };
+        let mut success = operation(1, "succeeded", 1);
+        success.action = Action::Build;
+        success.build_artifact = Some(exact.clone());
+        store.accept(&success, None).unwrap();
+
+        let mut wrong_action = operation(2, "succeeded", 2);
+        wrong_action.build_artifact = Some(exact.clone());
+        store.accept(&wrong_action, None).unwrap();
+
+        let mut failed = operation(3, "failed", 3);
+        failed.action = Action::Build;
+        failed.build_artifact = Some(exact.clone());
+        store.accept(&failed, None).unwrap();
+        drop(store);
+
+        let store = profile.open();
+        let needle = Some((
+            exact.image_id.as_str(),
+            exact.revision.as_str(),
+            exact.recipe_digest.as_str(),
+            exact.platform.as_str(),
+        ));
+        let matches = store
+            .local_build_receipts("default", "api", needle)
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, success.id);
+        assert_eq!(matches[0].build_artifact.as_ref(), Some(&exact));
+        assert!(store
+            .local_build_receipts("default", "worker", needle)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .local_build_receipts("neighbor", "api", needle)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .local_build_receipts("default", "api", None)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     fn activation() -> Activation {

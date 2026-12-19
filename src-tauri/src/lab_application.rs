@@ -573,6 +573,19 @@ impl HandyApplication {
             },
         )
         .map_err(snapshot_error)?;
+        for change in &intent.changes {
+            if let VersionReference::Worktree { binding_id, .. } = &change.selected {
+                let key = InstanceKey::new(&intent.lab_id, &change.service_id);
+                let binding = data
+                    .definitions
+                    .local
+                    .bindings
+                    .worktrees
+                    .get(binding_id)
+                    .ok_or_else(|| snapshot_error(SnapshotError::PreviewChanged))?;
+                self.ensure_replacement_worktree_root(&data, &key, binding)?;
+            }
+        }
         commit(&data.lab_records, &intent)?;
         for change in &intent.changes {
             data.binding_overrides
@@ -932,6 +945,31 @@ impl Data {
         true
     }
 
+    pub(super) fn allows_local_http_endpoint(
+        &self,
+        key: &InstanceKey,
+        generation: &str,
+        endpoint: &crate::approved_endpoints::EndpointView,
+    ) -> bool {
+        if !self.is_isolated_lab(key.lab_id()) {
+            return true;
+        }
+        let Ok(address) = endpoint.host.parse::<std::net::IpAddr>() else {
+            return false;
+        };
+        address.is_loopback()
+            && self.isolated_allocations.get(key).is_some_and(|stored| {
+                stored.generation == generation
+                    && stored._leases.iter().any(|lease| {
+                        let allocation = lease.allocation();
+                        allocation.address == address
+                            && allocation.host_port == endpoint.port
+                            && allocation.transport
+                                == crate::lab_isolation::port_leases::Transport::Tcp
+                    })
+            })
+    }
+
     pub(super) fn transfer_isolated_allocation(
         &mut self,
         key: &InstanceKey,
@@ -1077,40 +1115,11 @@ impl HandyApplication {
                 "Legacy shell commands are available only in the default lab",
             ));
         }
-        let root = selected
-            .root
-            .canonicalize()
-            .map_err(|_| lab_error(LabError::ReadFailed))?;
-        for lab in data.lab_records.list().map_err(lab_error)? {
-            if lab.lab_id == request.lab_id {
-                continue;
-            }
-            for binding in data
-                .lab_records
-                .process_bindings(&lab.lab_id)
-                .map_err(lab_error)?
-                .values()
-            {
-                if let Some(other) = data
-                    .definitions
-                    .local
-                    .bindings
-                    .worktrees
-                    .get(&binding.worktree_binding_id)
-                {
-                    if other
-                        .root
-                        .canonicalize()
-                        .is_ok_and(|other| root.starts_with(&other) || other.starts_with(&root))
-                    {
-                        return Err(AppError::new(
-                            "LAB_RESOURCE_CONFLICT",
-                            "Another lab already declares this worktree root",
-                        ));
-                    }
-                }
-            }
-        }
+        self.ensure_worktree_root_available(
+            &data,
+            &InstanceKey::new(&request.lab_id, &request.service_id),
+            selected,
+        )?;
         data.lab_records
             .configure_process(
                 &request.lab_id,
@@ -1138,7 +1147,9 @@ impl HandyApplication {
         };
         use crate::lab_isolation::private_directories::create_private_directory;
         let previous = self.runtime.entry_instance(key);
-        let dependency_values = self.dependency_port_environment(key, declaration, dependencies)?;
+        let dependency_values = self
+            .dependency_port_environment(key, declaration, dependencies)
+            .await?;
         let (mut values, mut leases) = {
             let mut data = self.data.lock().unwrap();
             data.isolated_allocations.retain(|instance, stored| {
@@ -1247,7 +1258,7 @@ impl HandyApplication {
 }
 
 impl HandyApplication {
-    fn dependency_port_environment(
+    async fn dependency_port_environment(
         &self,
         key: &InstanceKey,
         declaration: &LabProcessBinding,
@@ -1259,31 +1270,34 @@ impl HandyApplication {
         if declaration.dependency_ports.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let data = self.data.lock().unwrap();
-        let mut providers = BTreeMap::new();
-        for dependency in dependencies {
-            let provider = InstanceKey::new(key.lab_id(), &dependency.service_id);
-            if let Some(stored) = data.isolated_allocations.get(&provider) {
-                let entry = self.runtime.entry_instance(&provider);
-                if entry.managed
-                    && entry.status == ProcessStatus::Running
-                    && entry.generation_id.as_deref() == Some(stored.generation.as_str())
-                {
-                    providers.insert(
-                        dependency.service_id.clone(),
-                        (
-                            provider.encoded(),
-                            stored.generation.clone(),
-                            stored
-                                ._leases
-                                .iter()
-                                .map(|lease| lease.allocation().clone())
-                                .collect::<Vec<_>>(),
-                        ),
-                    );
+        let providers = {
+            let data = self.data.lock().unwrap();
+            let mut providers = BTreeMap::new();
+            for dependency in dependencies {
+                let provider = InstanceKey::new(key.lab_id(), &dependency.service_id);
+                if let Some(stored) = data.isolated_allocations.get(&provider) {
+                    let entry = self.runtime.entry_instance(&provider);
+                    if entry.managed
+                        && entry.status == ProcessStatus::Running
+                        && entry.generation_id.as_deref() == Some(stored.generation.as_str())
+                    {
+                        providers.insert(
+                            dependency.service_id.clone(),
+                            (
+                                provider.encoded(),
+                                stored.generation.clone(),
+                                stored
+                                    ._leases
+                                    .iter()
+                                    .map(|lease| lease.allocation().clone())
+                                    .collect::<Vec<_>>(),
+                            ),
+                        );
+                    }
                 }
             }
-        }
+            providers
+        };
         let expected = providers
             .iter()
             .map(|(service, (instance_id, generation_id, _))| {
@@ -1296,7 +1310,7 @@ impl HandyApplication {
                 )
             })
             .collect();
-        bind_dependency_ports(
+        let values = bind_dependency_ports(
             key.lab_id(),
             &declaration.dependency_ports,
             &expected,
@@ -1310,7 +1324,35 @@ impl HandyApplication {
                     })
             },
         )
-        .map_err(|error| format!("LAB_DEPENDENCY_PORT_UNAVAILABLE: {error:?}"))
+        .map_err(|error| format!("LAB_DEPENDENCY_PORT_UNAVAILABLE: {error:?}"))?;
+        for mapping in &declaration.dependency_ports {
+            let (_, generation, allocations) = &providers[&mapping.service_id];
+            let selected = allocations
+                .iter()
+                .find(|allocation| allocation.name == mapping.port_name)
+                .ok_or("LAB_DEPENDENCY_PORT_UNAVAILABLE: missing declared allocation")?;
+            if selected.transport != crate::lab_isolation::port_leases::Transport::Tcp {
+                continue;
+            }
+            let address = match selected.address {
+                std::net::IpAddr::V4(address) if address.is_unspecified() => {
+                    std::net::Ipv4Addr::LOCALHOST.into()
+                }
+                std::net::IpAddr::V6(address) if address.is_unspecified() => {
+                    std::net::Ipv6Addr::LOCALHOST.into()
+                }
+                address => address,
+            };
+            let provider = InstanceKey::new(key.lab_id(), &mapping.service_id);
+            if self
+                .owned_tcp_proof(&provider, generation, (address, selected.host_port).into())
+                .await
+                .is_none()
+            {
+                return Err("LAB_DEPENDENCY_PORT_UNVERIFIED: the dependency's exact generation does not own the allocated TCP listener".into());
+            }
+        }
+        Ok(values)
     }
 
     pub(super) fn scoped_tcp_probe(
@@ -1319,10 +1361,11 @@ impl HandyApplication {
         generation: &str,
         host: std::net::IpAddr,
         port: u16,
-    ) -> Option<(std::net::IpAddr, u16)> {
+    ) -> Option<(std::net::SocketAddr, bool)> {
         let data = self.data.lock().unwrap();
+        let isolated = data.is_isolated_lab(key.lab_id());
         let Some(stored) = data.isolated_allocations.get(key) else {
-            return Some((host, port));
+            return (!isolated).then(|| ((host, port).into(), false));
         };
         if stored.generation != generation {
             return None;
@@ -1333,11 +1376,47 @@ impl HandyApplication {
             .map(|lease| lease.allocation().clone())
             .collect();
         crate::lab_isolation::dependency_ports::tcp_probe_endpoint(&allocations, port)
+            .map(|endpoint| (endpoint.into(), true))
+    }
+
+    pub(super) async fn owned_tcp_proof(
+        &self,
+        key: &InstanceKey,
+        generation: &str,
+        endpoint: std::net::SocketAddr,
+    ) -> Option<Vec<u64>> {
+        let runtime = Arc::clone(&self.runtime);
+        let key = key.clone();
+        let generation = generation.to_owned();
+        tokio::task::spawn_blocking(move || runtime.tcp_listener_proof(&key, &generation, endpoint))
+            .await
+            .ok()
+            .flatten()
     }
 }
 
 impl HandyApplication {
     pub(super) fn ensure_replacement_worktree_root(
+        &self,
+        data: &Data,
+        key: &InstanceKey,
+        binding: &WorktreeBinding,
+    ) -> Result<(), AppError> {
+        let isolated = data.isolated_process_binding(key.lab_id(), key.command_id())?;
+        if !data.definitions.portable_launch_bindings_ready(
+            key.command_id(),
+            Some(&binding.id),
+            isolated.as_ref(),
+        ) {
+            return Err(AppError::new(
+                "BINDING_UNRESOLVED",
+                "The selected worktree does not satisfy this service's portable bindings",
+            ));
+        }
+        self.ensure_worktree_root_available(data, key, binding)
+    }
+
+    fn ensure_worktree_root_available(
         &self,
         data: &Data,
         key: &InstanceKey,
@@ -1362,6 +1441,16 @@ impl HandyApplication {
                 .values()
                 .map(|binding| binding.worktree_binding_id.clone())
                 .collect::<BTreeSet<_>>();
+            worktrees.extend(
+                data.lab_records
+                    .desired_selections(&lab.lab_id)
+                    .map_err(lab_error)?
+                    .into_values()
+                    .filter_map(|version| match version {
+                        VersionReference::Worktree { binding_id, .. } => Some(binding_id),
+                        _ => None,
+                    }),
+            );
             worktrees.extend(
                 data.binding_overrides
                     .iter()
@@ -1395,5 +1484,96 @@ impl HandyApplication {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod configuration_tests {
+    use super::*;
+    use crate::definitions::Program;
+    use crate::lab_isolation::process_settings::LabProcessBinding;
+
+    #[tokio::test]
+    async fn initial_lab_process_binding_can_be_configured() {
+        let directory = std::env::temp_dir().join(format!("h-{}", Uuid::new_v4().simple()));
+        let app = HandyApplication::open(directory.clone()).unwrap();
+        app.save_project(
+            Project {
+                id: "project".into(),
+                name: "Project".into(),
+                base_dir: directory.to_string_lossy().into_owned(),
+                command_ids: Vec::new(),
+            },
+            vec![HandyCommand {
+                id: "service".into(),
+                project_id: "project".into(),
+                name: "Service".into(),
+                command: "unused".into(),
+                cwd: ".".into(),
+                stop_command: None,
+                status_command: None,
+            }],
+            app.snapshot().config_revision,
+        )
+        .unwrap();
+        let lab = app
+            .create_lab(LabCreateRequest {
+                name: "Fixture".into(),
+                expected_session_id: app.changes.session_id.clone(),
+                request_id: Uuid::new_v4().to_string(),
+            })
+            .unwrap();
+        {
+            // Supply inert structured metadata; configuring a lab must not run Git or the program.
+            let mut data = app.data.lock().unwrap();
+            data.definitions
+                .local
+                .execution
+                .get_mut("service")
+                .unwrap()
+                .execution = LocalExecution::Process(ProcessExecution {
+                start: Program {
+                    executable: "fixture-command".into(),
+                    args: Vec::new(),
+                },
+                status: None,
+                cleanup: None,
+            });
+            data.definitions.local.bindings.worktrees.insert(
+                "binding".into(),
+                WorktreeBinding {
+                    id: "binding".into(),
+                    name: "Fixture worktree".into(),
+                    slot: "project".into(),
+                    root: directory.clone(),
+                    git: directory.join("unused"),
+                    expected_head: None,
+                    environment: Vec::new(),
+                },
+            );
+        }
+        let binding = LabProcessBinding {
+            worktree_binding_id: "binding".into(),
+            data_variable: "FIXTURE_DATA".into(),
+            ports: Vec::new(),
+            dependency_ports: Vec::new(),
+        };
+        app.configure_lab_process(LabProcessBindingRequest {
+            lab_id: lab.lab_id.clone(),
+            service_id: "service".into(),
+            expected_session_id: app.changes.session_id.clone(),
+            expected_manifest_revision: app.lab_resource_manifest(&lab.lab_id).unwrap().revision,
+            binding: binding.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            app.data
+                .lock()
+                .unwrap()
+                .isolated_process_binding(&lab.lab_id, "service")
+                .unwrap(),
+            Some(binding),
+        );
+        crate::core_tests::close_profile(app, &directory).await;
     }
 }

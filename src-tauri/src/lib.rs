@@ -98,12 +98,14 @@ mod desktop {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::TrayIconBuilder;
     use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
     use tokio::time::{interval, Duration, MissedTickBehavior};
 
     struct AppState {
         core: Arc<HandyApplication>,
         endpoint: LocalEndpoint,
         quitting: AtomicBool,
+        shutdown_complete: AtomicBool,
     }
 
     #[tauri::command]
@@ -800,8 +802,22 @@ mod desktop {
         let core = state.core.clone();
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            core.shutdown().await;
-            app.exit(0);
+            if core.shutdown().await {
+                app.state::<AppState>()
+                    .shutdown_complete
+                    .store(true, Ordering::SeqCst);
+                app.exit(0);
+            } else {
+                app.state::<AppState>()
+                    .quitting
+                    .store(false, Ordering::SeqCst);
+                show_main(&app);
+                app.dialog()
+                    .message("One or more managed services still need cleanup. Check the Console in each lab, release any remaining activations, then try Quit again.")
+                    .title("Handy could not quit")
+                    .kind(MessageDialogKind::Error)
+                    .show(|_| {});
+            }
         });
     }
 
@@ -846,6 +862,7 @@ mod desktop {
                     core,
                     endpoint,
                     quitting: AtomicBool::new(false),
+                    shutdown_complete: AtomicBool::new(false),
                 });
                 let open = MenuItem::with_id(app, "open", "Open Handy", true, None::<&str>)?;
                 let quit = MenuItem::with_id(app, "quit", "Quit Handy", true, None::<&str>)?;
@@ -867,7 +884,11 @@ mod desktop {
             })
             .on_window_event(|window, event| {
                 if let WindowEvent::CloseRequested { api, .. } = event {
-                    if !window.state::<AppState>().quitting.load(Ordering::SeqCst) {
+                    if !window
+                        .state::<AppState>()
+                        .shutdown_complete
+                        .load(Ordering::SeqCst)
+                    {
                         api.prevent_close();
                         let _ = window.hide();
                     }
@@ -939,7 +960,11 @@ mod desktop {
             .expect("error while building Handy")
             .run(|app, event| {
                 if let tauri::RunEvent::ExitRequested { api, .. } = event {
-                    if !app.state::<AppState>().quitting.load(Ordering::SeqCst) {
+                    if !app
+                        .state::<AppState>()
+                        .shutdown_complete
+                        .load(Ordering::SeqCst)
+                    {
                         api.prevent_exit();
                         begin_quit(app);
                     }

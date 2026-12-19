@@ -270,7 +270,7 @@ def run(args):
         service = lab / "service.py"
         service.write_text("import json, os, pathlib, sys, time\n"
                            "name = sys.argv[1]\n"
-                           "with pathlib.Path(name + '.starts').open('a') as f: f.write(json.dumps({'pid': os.getpid()}) + '\\n')\n"
+                           "with pathlib.Path(name + '.starts').open('a') as f: f.write(json.dumps({'pid': os.getpid()}) + chr(10))\n"
                            "print(name + ' ready', flush=True)\n"
                            "print(os.environ['HANDY_SMOKE_SECRET'], flush=True)\n"
                            "while True: time.sleep(1)\n")

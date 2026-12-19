@@ -384,8 +384,8 @@ async fn portable_compose_requires_recipient_source_and_equal_public_pin() {
     let projection = author
         .export_portable_recipe(PortableExportRequest {
             target: TargetRef {
-                kind: TargetKind::Service,
-                id: author_service.into(),
+                kind: TargetKind::Project,
+                id: author_project.into(),
             },
         })
         .unwrap()
