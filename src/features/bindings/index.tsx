@@ -5,6 +5,7 @@ import { DEFAULT_LAB_ID, formatError } from "../../lib/runtime";
 import type {
   BindingDraft,
   BindingSwitchPreview,
+  Config,
   ExecutionBinding,
   Group,
   HandyCommand,
@@ -22,6 +23,7 @@ interface SwitchRequest {
 
 export function BindingPicker({
   command,
+  commands,
   labId,
   runtime,
   recipes,
@@ -30,6 +32,7 @@ export function BindingPicker({
   onClose,
 }: {
   command: HandyCommand;
+  commands: Config["commands"];
   labId: string;
   runtime?: RuntimeEntry;
   recipes: Group[];
@@ -107,6 +110,8 @@ export function BindingPicker({
         serviceId={command.id}
         serviceName={command.name}
         sessionId={sessionId}
+        configRevision={configRevision}
+        commands={commands}
         worktrees={bindings ?? []}
         onClose={() => setLabProcess(false)}
       />

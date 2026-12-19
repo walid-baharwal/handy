@@ -647,6 +647,7 @@ export default function App() {
           labId={labId}
           key={bindingServiceId}
           command={config.commands[bindingServiceId]}
+          commands={config.commands}
           runtime={runtimeByInstance.get(instanceId(labId, bindingServiceId))}
           recipes={Object.values(config.groups)}
           configRevision={configRevision}
