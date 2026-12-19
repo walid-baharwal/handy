@@ -1,6 +1,7 @@
 use super::docker_images::{DockerReadError, LocalDockerImages};
 use super::image_source::{valid_platform, valid_repository, valid_sha256, ImageSelection};
 use serde_json::{Map, Value};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,6 +35,10 @@ enum ComposeImage {
 impl ComposePlan {
     pub fn project_name(&self) -> &str {
         &self.project_name
+    }
+
+    pub(crate) fn platform(&self) -> &str {
+        &self.platform
     }
 
     pub fn service_id(&self) -> &str {
@@ -107,6 +112,41 @@ pub async fn inspect_compose(
     parse_selected(&output, inputs, source)
 }
 
+/// Read a self-contained local Compose JSON document into the same strict
+/// selected-service planner. No Compose subprocess, environment interpolation,
+/// includes, file extensions or transport occur in this path.
+pub(crate) fn inspect_compose_json(inputs: ComposeInputs<'_>) -> Result<ComposePlan, ComposeError> {
+    if !valid_project(inputs.project_name)
+        || !valid_platform(inputs.selected_platform)
+        || !valid_service(inputs.service_id)
+    {
+        return Err(ComposeError::InvalidProject);
+    }
+    let source = approved_source(inputs.approved_root, inputs.compose_path)?;
+    if source.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
+        return Err(ComposeError::UnsupportedConfiguration);
+    }
+    const MAX_INPUT: u64 = 256 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&source)
+        .map_err(|_| ComposeError::PathNotApproved)?
+        .take(MAX_INPUT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ComposeError::InvalidResponse)?;
+    if bytes.len() as u64 > MAX_INPUT {
+        return Err(ComposeError::InvalidResponse);
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| ComposeError::InvalidResponse)?;
+    if !value.as_object().is_some_and(|document| {
+        document
+            .keys()
+            .all(|key| matches!(key.as_str(), "services" | "networks" | "volumes"))
+    }) {
+        return Err(ComposeError::UnsupportedConfiguration);
+    }
+    parse_selected_value(value, inputs, source)
+}
+
 fn parse_selected(
     output: &[u8],
     inputs: ComposeInputs<'_>,
@@ -114,6 +154,14 @@ fn parse_selected(
 ) -> Result<ComposePlan, ComposeError> {
     let projection: Value =
         serde_json::from_slice(output).map_err(|_| ComposeError::InvalidResponse)?;
+    parse_selected_value(projection, inputs, source)
+}
+
+fn parse_selected_value(
+    projection: Value,
+    inputs: ComposeInputs<'_>,
+    source: PathBuf,
+) -> Result<ComposePlan, ComposeError> {
     let services = projection
         .get("services")
         .and_then(Value::as_object)
@@ -280,5 +328,48 @@ mod tests {
             fixture(service, &["api", "db"]),
             Err(ComposeError::DependencyOrderingUnavailable)
         ));
+    }
+}
+
+#[cfg(test)]
+mod local_json_tests {
+    use super::*;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    #[test]
+    fn approved_local_json_rejects_dynamic_or_external_configuration() {
+        let root = std::env::temp_dir().join(format!("handy-compose-json-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("compose.json");
+        let request = || ComposeInputs {
+            approved_root: &root,
+            compose_path: Path::new("compose.json"),
+            project_name: "handy-fixture",
+            service_id: "api",
+            explicit_services: &["api"],
+            selected_platform: "linux/amd64",
+        };
+        std::fs::write(
+            &source,
+            serde_json::to_vec(&json!({
+                "include": ["https://fixture.example.test/extra.json"],
+                "services": {"api": {"image": "ignored", "network_mode": "none"}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            inspect_compose_json(request()),
+            Err(ComposeError::UnsupportedConfiguration)
+        ));
+        std::fs::write(&source, serde_json::to_vec(&json!({
+            "services": {"api": {"image": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                                 "network_mode": "none"}}
+        })).unwrap()).unwrap();
+        let selected = inspect_compose_json(request()).unwrap();
+        assert_eq!(selected.project_name(), "handy-fixture");
+        assert_eq!(selected.service_id(), "api");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -249,6 +249,7 @@ export function VersionPicker({
   if (setup === "container") {
     return (
       <ContainerSetup
+        labId={labId}
         serviceId={serviceId}
         serviceName={command.name}
         configRevision={configRevision}

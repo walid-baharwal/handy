@@ -2601,6 +2601,35 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     )
     .unwrap();
     std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let compose_preview = app
+        .preview_binding_change(
+            crate::bindings::BindingChangeRequest {
+                id: Some("compose-fixture".into()),
+                name: "Compose fixture".into(),
+                slot: "p".into(),
+                root: fixture.directory.clone(),
+                git: fake_docker.clone(),
+                expected_head: None,
+                environment: Vec::new(),
+                service_id: None,
+                recipe_id: None,
+            },
+            app.snapshot().config_revision,
+        )
+        .unwrap();
+    app.apply_definition(definition_apply_request(&compose_preview), Actor::desktop())
+        .unwrap();
+    std::fs::write(
+        fixture.directory.join("compose.json"),
+        serde_json::to_vec(&json!({
+            "services": {
+                "db": {"image": OLD, "network_mode": "none"},
+                "neighbor": {"image": NEW, "network_mode": "none"}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let candidate = ImageCandidateRecord {
         candidate_id: "new-api".into(),
         source_id: "fixtures".into(),
@@ -2615,6 +2644,11 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
         app.save_container_binding(
             service,
             Some(ContainerBinding {
+                compose: (service == "db").then(|| crate::application::ComposeSourceBinding {
+                    worktree_binding_id: "compose-fixture".into(),
+                    compose_path: PathBuf::from("compose.json"),
+                    service_id: "db".into(),
+                }),
                 docker_executable: fake_docker.clone(),
                 docker_config: fake_config.clone(),
                 docker_context: "fixture".into(),
@@ -2672,6 +2706,13 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     };
     let original_api = observed(&key);
     let original_db = observed(&db);
+    let compose_manifest = app.lab_resource_manifest(&lab.lab_id).unwrap();
+    assert!(compose_manifest.resources.values().any(|resource| {
+        matches!(&resource.state, crate::lab_isolation::lab_resources::ResourceState::Owned { identity }
+            if identity.backend_id == original_db.1
+                && identity.docker.as_ref().and_then(|docker| docker.compose_service.as_deref()) == Some("db"))
+    }));
+
     let original_neighbor = observed(&neighbor);
     let saved = app.snapshot_lab(&lab.lab_id).unwrap();
     let scope = ImageCatalogScope {
