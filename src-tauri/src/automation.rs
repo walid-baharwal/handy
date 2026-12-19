@@ -620,6 +620,7 @@ mod tests {
                 activation("current-claim", vec!["7:defaultapi".into()]),
             ],
             operations: Vec::new(),
+            pending_trust_service_ids: Vec::new(),
             startup_warning: None,
         };
         assert_eq!(status(&snapshot)["data"]["activeAcquisitions"], 1);
