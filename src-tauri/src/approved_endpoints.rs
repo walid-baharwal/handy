@@ -275,7 +275,7 @@ impl ApprovedEndpoint {
     }
 }
 
-fn system_curl() -> Result<PathBuf, AppError> {
+pub(crate) fn system_curl() -> Result<PathBuf, AppError> {
     #[cfg(windows)]
     {
         use std::ffi::OsString;

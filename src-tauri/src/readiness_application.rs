@@ -247,7 +247,7 @@ impl HandyApplication {
         .then_some(graph))
     }
 
-    fn plan_graph_inner(
+    pub(super) fn plan_graph_inner(
         &self,
         data: &Data,
         definitions: &DefinitionDocument,

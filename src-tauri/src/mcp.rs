@@ -314,6 +314,26 @@ impl HandyMcp {
                         .await?;
                     typed_result(result)?
                 }
+                "handy_integration_preview" => {
+                    let scenario: crate::integration_review::IntegrationRequest =
+                        typed_input(arguments)?;
+                    let mut result =
+                        self.app
+                            .inspect_integration_scenario(scenario)
+                            .map_err(|mut error| {
+                                if error.code == "DEPENDENCY_GRAPH_INVALID" {
+                                    error.message =
+                                        "The nominated integration graph did not pass preflight"
+                                            .into();
+                                } else {
+                                    error.message =
+                                        self.app.runtime.environment.redact(&error.message);
+                                }
+                                error
+                            })?;
+                    self.app.runtime.environment.project_agent(&mut result);
+                    result
+                }
                 "handy_launch_plan" => {
                     let options: LaunchPlanArgs = typed_input(arguments)?;
                     let lab = options.lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID);
@@ -789,6 +809,7 @@ pub fn tools() -> Vec<Tool> {
         ("handy_list_services", "List the same service definitions and states shown in Handy. Opt into filters and pagination with compact.", services, true),
         ("handy_list_recipes", "List saved groups as recipes. This does not execute them. Use compact for paginated IDs and names.", list, true),
         ("handy_health", "Inspect lifecycle, ownership and health. Legacy status checks establish liveness; health is unknown without a readiness probe. Use compact to return counts.", json!({"type":"object","properties":{"compact":{"type":"boolean"},"labId":{"type":"string"}},"additionalProperties":false}), true),
+        ("handy_integration_preview", "Review existing scoped versions, fixture resources, compatibility declarations and capacity for an explicit integration scenario.", json!({"type":"object","properties":{"purpose":{"enum":["baseline","migrated","rollback"]},"labId":{"type":"string"},"target":target.clone(),"components":{"type":"array"},"auxiliary":{"type":"array"},"observedHeadroom":{"type":"object"},"datasets":{"type":"array"},"networks":{"type":"array"},"sample":{"type":"object"}},"required":["purpose","labId","target","components","observedHeadroom","datasets","sample"],"additionalProperties":false}), true),
         ("handy_launch_plan", "Preview the transitive launch and release order without launching or creating a receipt.", json!({"type":"object","properties":{"target":target,"labId":{"type":"string"}},"required":["target"],"additionalProperties":false}), true),
         ("handy_activation_readiness", "Read readiness for one exact activation without modifying its claims.", json!({"type":"object","properties":{"activationId":{"type":"string","format":"uuid"},"labId":{"type":"string"}},"required":["activationId"],"additionalProperties":false}), true),
         ("handy_start", "Acquire a new activation and queue startup. Configured commands can have destructive side effects. Returns an operation immediately. Identical requestId retries cannot create another activation.", mutation(true), false),

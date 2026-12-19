@@ -30,6 +30,7 @@ An agent host can run a script that calls Handy, checks exit codes and returns j
 | `handy stop --activation ID` | Release one acquisition. Return per-instance stopped, retained, failed or already released outcomes when complete. |
 | `handy operation get ID`, `handy operation wait ID` | Accept operation ID or original request UUID. Get returns the recorded state. Wait stops at a terminal state or deadline. |
 | `handy operations list` | List recent operations, with optional state, target and initiator filters and a history cursor. |
+| `handy integration preview --file FILE --json` | Review exact active versions, declared contracts, disposable lab data and observed capacity without contacting a gateway. |
 | `handy logs --service ID` | Read one bounded page. Support `--stream stdout\|stderr\|system`, `--since`, `--contains`, `--limit`, `--max-bytes` and `--cursor`. Omit service to read merged logs. |
 
 Use exact IDs for mutations. List commands provide names for discovery. Multiple filters narrow results together. Resolve nested recipes on the server and return each matching instance once. Reject unrecognized fields and unsupported filters. Preserve status, IDs and pagination metadata even when a caller selects fields.
@@ -118,3 +119,21 @@ Export requires local automation. Import preview and apply also require **Allow 
 - [ ] Run the same read and mutation paths through the desktop, CLI and a separate MCP client. Check that filtering happens before transfer, default projections omit history, and missing permissions cannot be bypassed.
 - [ ] Compare minified UTF-8 response bytes for full snapshot, status, one failed service and one filtered log page on the same fixture. Repeat with thousands of old receipts. Status and a fixed-size filtered page must stay bounded as history grows. Report payload bytes separately from any agent host's measured tokens.
 - [ ] Document real install locations and how to use an explicit binary path on Linux, macOS and Windows. Verify paths with spaces, default discovery and long Unix home directories. Check packaged terminal invocation, exit status and stdout on each platform where a runner is available.
+
+## Optional integration checks
+
+Provide a scenario JSON with explicit component roles, immutable version expectations,
+declared contract compatibility, per-component, build and helper budgets, disposable
+datasets and the test identity. Include measured available CPU, memory, swap and PID
+headroom in the scenario. Missing measurements remain unknown. Extra dependencies,
+missing runtime evidence and insufficient capacity block the check without expanding
+the selected graph.
+
+The desktop can approve a previewed check with a disposable test bearer. The approved
+gateway must use a numeric loopback endpoint and declare that TCP port in the selected
+lab. Handy compares the authenticated response with the expected fixture effect and
+checks the explicitly expected 401 or 403 for a separate unauthenticated read. The
+saved integration receipt contains operation statuses, sanitized scope and version
+evidence. Migrated scenarios also require evidence from an explicit successful
+rollback check of the previous fixture data and artifact. The check never migrates,
+restores, provisions or stops services.
