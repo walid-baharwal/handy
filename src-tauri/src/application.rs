@@ -467,6 +467,7 @@ impl HandyApplication {
         let (queue, mut receiver) = tokio::sync::mpsc::channel(START_LIMIT + RELEASE_QUEUE_RESERVE);
         let revision = loaded.document.revision;
         let runtime = Arc::new(RuntimeManager::new(changes.clone(), environment));
+        let _ = runtime.lab_records.set(Arc::clone(&lab_records));
         runtime.configuration_with_definitions(
             revision,
             &[],

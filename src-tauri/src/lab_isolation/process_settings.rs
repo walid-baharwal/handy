@@ -1,3 +1,4 @@
+use super::dependency_ports::DependencyPortBinding;
 use super::port_leases::PortRequest;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -9,6 +10,8 @@ pub struct LabProcessBinding {
     pub data_variable: String,
     #[serde(default)]
     pub ports: Vec<LabPortBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_ports: Vec<DependencyPortBinding>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -23,6 +26,7 @@ impl LabProcessBinding {
         if self.worktree_binding_id.is_empty()
             || self.worktree_binding_id.len() > 128
             || self.ports.len() > 16
+            || self.dependency_ports.len() > 32
         {
             return false;
         }
@@ -35,6 +39,16 @@ impl LabProcessBinding {
                     && variables.insert(&port.variable)
                     && names.insert(&port.request.name)
                     && (port.request.address.is_loopback() || port.request.address.is_unspecified())
+            })
+            && self.dependency_ports.iter().all(|port| {
+                !port.service_id.is_empty()
+                    && port.service_id.len() <= 128
+                    && !port.port_name.is_empty()
+                    && port.port_name.len() <= 64
+                    && valid_variable(&port.host_variable)
+                    && valid_variable(&port.port_variable)
+                    && variables.insert(&port.host_variable)
+                    && variables.insert(&port.port_variable)
             })
     }
 }

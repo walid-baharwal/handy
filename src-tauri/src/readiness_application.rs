@@ -346,7 +346,19 @@ impl HandyApplication {
                 });
                 let missing_portable = strict
                     && !definitions.portable_launch_bindings_ready(id, selected_worktree, isolated);
-                let blocker = if isolation.is_err() {
+                let unbound_dependency_port = isolation
+                    .as_ref()
+                    .ok()
+                    .and_then(|binding| binding.as_ref())
+                    .is_some_and(|binding| {
+                        binding.dependency_ports.iter().any(|mapping| {
+                            !policy
+                                .dependencies
+                                .iter()
+                                .any(|dependency| dependency.service_id == mapping.service_id)
+                        })
+                    });
+                let blocker = if isolation.is_err() || unbound_dependency_port {
                     Some(PreflightFailure::BindingMissing)
                 } else if endpoint
                     .is_some_and(|id| !definitions.local.approved_endpoints.contains_key(id))
@@ -888,6 +900,7 @@ impl ReadinessBackend for ApplicationReadiness {
                             settings,
                             revision,
                             &declaration,
+                            &node.policy.dependencies,
                             &self.activation_id,
                         )
                         .await
@@ -1037,7 +1050,10 @@ async fn probe_once(
 ) -> bool {
     match probe {
         ReadinessProbe::Tcp { host, port } => {
-            tokio::net::TcpStream::connect((*host, *port)).await.is_ok()
+            match app.scoped_tcp_probe(key, generation, *host, *port) {
+                Some(endpoint) => tokio::net::TcpStream::connect(endpoint).await.is_ok(),
+                None => false,
+            }
         }
         ReadinessProbe::Http { endpoint_id } | ReadinessProbe::Remote { endpoint_id } => app
             .observe_approved_endpoint(endpoint_id)

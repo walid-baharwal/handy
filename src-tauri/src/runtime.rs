@@ -296,6 +296,7 @@ pub enum StartDisposition {
 }
 
 pub struct RuntimeManager {
+    pub(crate) lab_records: std::sync::OnceLock<Arc<crate::lab_isolation::lab_records::LabRecords>>,
     pub changes: Arc<Changes>,
     pub environment: Arc<Environment>,
     state: Mutex<RuntimeState>,
@@ -305,6 +306,7 @@ pub struct RuntimeManager {
 impl RuntimeManager {
     pub fn new(changes: Arc<Changes>, environment: Arc<Environment>) -> Self {
         Self {
+            lab_records: std::sync::OnceLock::new(),
             changes,
             environment,
             state: Mutex::new(RuntimeState {
