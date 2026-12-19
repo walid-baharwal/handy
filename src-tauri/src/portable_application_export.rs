@@ -164,19 +164,6 @@ impl Catalog<'_> {
     }
 
     fn service(&mut self, id: &str) -> Result<PortableService, AppError> {
-        if self
-            .document
-            .local
-            .containers
-            .get(id)
-            .is_some_and(|binding| binding.compose.is_some())
-        {
-            return Err(AppError::new(
-                "PORTABLE_COMPOSE_UNSUPPORTED",
-                "This recipe includes a machine-local Compose source that the portable format cannot represent",
-            ));
-        }
-
         let document = self.document;
         let service = document
             .definitions
@@ -217,11 +204,21 @@ impl Catalog<'_> {
             }
             return Ok(projected);
         }
-        let selected_worktree = self
-            .selected_recipe
-            .and_then(|recipe| document.local.bindings.recipes.get(recipe))
-            .and_then(|bindings| bindings.get(&service.root_slot))
-            .or_else(|| document.local.bindings.services.get(id));
+        let typed_compose = document
+            .local
+            .containers
+            .get(id)
+            .is_some_and(|binding| binding.compose.is_some());
+        let selected_worktree = if typed_compose {
+            // ComposeSource carries the locally approved file/worktree
+            // requirement. The original source binding ID is never exported.
+            None
+        } else {
+            self.selected_recipe
+                .and_then(|recipe| document.local.bindings.recipes.get(recipe))
+                .and_then(|bindings| bindings.get(&service.root_slot))
+                .or_else(|| document.local.bindings.services.get(id))
+        };
         let mut bindings = Vec::new();
         if let Some(binding) =
             selected_worktree.and_then(|id| document.local.bindings.worktrees.get(id))
@@ -282,27 +279,51 @@ impl Catalog<'_> {
                     "Approved local container engine",
                     format!("engine:{id}"),
                 );
-                match &binding.artifact {
-                    ImageArtifactRef::Published {
-                        repository,
-                        digest,
-                        platform,
-                    } if portable_repository(repository) => LaunchSpec::PublishedContainer {
-                        image: PublishedImage {
+                if binding.compose.is_some() {
+                    let image = match &binding.artifact {
+                        ImageArtifactRef::Published {
+                            repository,
+                            digest,
+                            platform,
+                        } if portable_repository(repository) => Some(PublishedImage {
                             repository: repository.clone(),
                             digest: digest.clone(),
                             platform: platform.clone(),
-                        },
+                        }),
+                        _ => None,
+                    };
+                    LaunchSpec::ComposeService {
+                        image,
                         engine_slot,
-                    },
-                    _ => LaunchSpec::BoundContainer {
-                        image_slot: self.slot(
-                            SlotKind::ContainerImage,
-                            "Local immutable image",
-                            format!("image:{id}"),
+                        source_slot: self.slot(
+                            SlotKind::ComposeSource,
+                            "Approved local Compose service",
+                            format!("compose:{id}"),
                         ),
-                        engine_slot,
-                    },
+                    }
+                } else {
+                    match &binding.artifact {
+                        ImageArtifactRef::Published {
+                            repository,
+                            digest,
+                            platform,
+                        } if portable_repository(repository) => LaunchSpec::PublishedContainer {
+                            image: PublishedImage {
+                                repository: repository.clone(),
+                                digest: digest.clone(),
+                                platform: platform.clone(),
+                            },
+                            engine_slot,
+                        },
+                        _ => LaunchSpec::BoundContainer {
+                            image_slot: self.slot(
+                                SlotKind::ContainerImage,
+                                "Local immutable image",
+                                format!("image:{id}"),
+                            ),
+                            engine_slot,
+                        },
+                    }
                 }
             } else {
                 LaunchSpec::Local {

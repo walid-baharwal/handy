@@ -40,6 +40,7 @@ const editors: Record<string, { editor: LocalEditor; label: string }> = {
   localLaunch: { editor: "project", label: "Configure local executable" },
   dockerEngine: { editor: "container", label: "Configure container source" },
   containerImage: { editor: "container", label: "Configure container source" },
+  composeSource: { editor: "container", label: "Configure approved Compose service" },
   approvedEndpoint: { editor: "endpoint", label: "Approve remote endpoint" },
   tcpEndpoint: { editor: "readiness", label: "Configure readiness endpoint" },
   localProbe: { editor: "readiness", label: "Configure readiness probe" },

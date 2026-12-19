@@ -264,3 +264,71 @@ fn portable_container_jobs_can_satisfy_completion_but_cannot_run_process_probes(
     });
     assert_eq!(bundle.validate(), Err(PortableError::InvalidReference));
 }
+
+#[test]
+fn compose_portability_carries_typed_slots_and_an_optional_exact_pin() {
+    let mut bundle = fixture();
+    bundle.slots.retain(|slot| slot.id != "api-launch");
+    bundle.slots.extend([
+        BindingSlot {
+            id: "compose-engine".into(),
+            name: "Approved Docker engine".into(),
+            kind: SlotKind::DockerEngine,
+        },
+        BindingSlot {
+            id: "compose-source".into(),
+            name: "Approved Compose source".into(),
+            kind: SlotKind::ComposeSource,
+        },
+    ]);
+    let selection = |image| LaunchSpec::ComposeService {
+        engine_slot: "compose-engine".into(),
+        source_slot: "compose-source".into(),
+        image,
+    };
+    bundle.services[0].launch = selection(None);
+    let selected = bundle.clone().select().unwrap();
+    assert!(selected
+        .slots
+        .iter()
+        .any(|slot| slot.id == "compose-source"));
+    let local = serde_json::to_value(&selected).unwrap();
+    assert!(local["services"][0]["launch"].get("image").is_none());
+    assert_eq!(
+        PortableBundle::parse(local.to_string().as_bytes()).unwrap(),
+        selected
+    );
+
+    let image = PublishedImage {
+        repository: "ghcr.io/handy-fixture/api".into(),
+        digest: format!("sha256:{}", "b".repeat(64)),
+        platform: "linux/amd64".into(),
+    };
+    bundle.services[0].launch = selection(Some(image.clone()));
+    let pinned = serde_json::to_value(&bundle).unwrap();
+    assert_eq!(
+        pinned["services"][0]["launch"]["image"]["digest"],
+        image.digest
+    );
+    assert!(PortableBundle::parse(pinned.to_string().as_bytes()).is_ok());
+
+    let mut executable_source = pinned;
+    executable_source["services"][0]["launch"]["composePath"] = json!("creator/compose.json");
+    assert!(matches!(
+        PortableBundle::parse(executable_source.to_string().as_bytes()),
+        Err(PortableError::InvalidJson)
+    ));
+    let mut private = image;
+    private.repository = "localhost/handy-fixture/api".into();
+    bundle.services[0].launch = selection(Some(private));
+    assert_eq!(bundle.validate(), Err(PortableError::UnsafeField));
+
+    bundle.services[0].launch = selection(None);
+    bundle
+        .slots
+        .iter_mut()
+        .find(|slot| slot.id == "compose-source")
+        .unwrap()
+        .kind = SlotKind::Worktree;
+    assert_eq!(bundle.validate(), Err(PortableError::InvalidReference));
+}

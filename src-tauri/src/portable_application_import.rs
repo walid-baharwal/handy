@@ -233,6 +233,15 @@ fn stage_import(
                     engine_slot: remap_slot(&mut slots, local(engine_slot)),
                 }
             }
+            LaunchSpec::ComposeService {
+                source_slot,
+                engine_slot,
+                image,
+            } => LaunchSpec::ComposeService {
+                source_slot: remap_slot(&mut slots, local(source_slot)),
+                engine_slot: remap_slot(&mut slots, local(engine_slot)),
+                image: image.clone(),
+            },
             LaunchSpec::BoundContainer {
                 image_slot,
                 engine_slot,

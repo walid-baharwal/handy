@@ -189,6 +189,21 @@ pub fn project_export(
                 *engine_slot = mapped(&ids, RecordKind::Binding, engine_slot)?;
                 Some("Select an approved local image")
             }
+            LaunchSpec::ComposeService {
+                engine_slot,
+                source_slot,
+                image,
+            } => {
+                if image
+                    .as_ref()
+                    .is_some_and(|pin| environment.redact(&pin.repository) != pin.repository)
+                {
+                    return Err(PortableError::UnsafeField);
+                }
+                *engine_slot = mapped(&ids, RecordKind::Binding, engine_slot)?;
+                *source_slot = mapped(&ids, RecordKind::Binding, source_slot)?;
+                Some("Choose a locally approved Compose service")
+            }
             LaunchSpec::ApprovedEndpoint { endpoint_slot } => {
                 *endpoint_slot = mapped(&ids, RecordKind::Binding, endpoint_slot)?;
                 Some("Select an approved endpoint")

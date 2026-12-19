@@ -13,3 +13,8 @@ Import previews show new IDs, explicitly matched compatible definitions and miss
 In the recipient profile, open the imported service's settings. Choose the project folder and set the executable with its arguments. Use the existing worktree, container and readiness settings when the recipe requires them. Link a configured worktree, approved endpoint or declared port to its matching requirement in the service's portable bindings. For a lab-specific worktree and data folder, configure the service in that lab. Review the local executable before an explicit start. Export and import never configure or acquire these local resources.
 
 A one-shot container job can satisfy a completed dependency after it exits successfully. Readiness checks that run a local program apply to process services. Container services use a declared TCP or approved HTTP check when readiness is needed.
+
+
+### Compose services
+
+A typed Compose service carries a Docker engine slot and a separate Compose source slot. It can also carry an approved public image pin with repository, digest and platform. The recipient selects their own approved worktree, Compose JSON file and service in the desktop. When the bundle carries a pin, the recipient's selected Compose service must use that exact image. Private registry locations and local image IDs become local source requirements. The source worktree ID, file name, service name, generated project identity, file contents and approvals stay in the original profile. Set up and review the recipient's source before starting. A Handy version with Compose portability support is required to import this launch kind.
