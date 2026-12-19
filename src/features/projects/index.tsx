@@ -29,6 +29,7 @@ export function ProjectsView(
     onReviewTrust: (id: string) => void;
     onBindings: (id: string) => void;
     onVersions: (id: string) => void;
+    onReadiness: (id: string) => void;
   },
 ) {
   const projects = Object.values(props.config.projects);
@@ -176,6 +177,9 @@ export function ProjectsView(
                               </button>
                               <button onClick={() => props.onBindings(command.id)}>Bindings</button>
                               <button onClick={() => props.onVersions(command.id)}>Versions</button>
+                              <button onClick={() => props.onReadiness(command.id)}>
+                                Readiness
+                              </button>
                               {props.pendingTrust.has(command.id) ? (
                                 <button onClick={() => props.onReviewTrust(command.id)}>
                                   Review execution

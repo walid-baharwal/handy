@@ -2,7 +2,7 @@
 
 [Roadmap](../DEVELOPMENT_PLAN.md) · [Historical package test](../packaged-mcp-smoke.md) · [CI workflow](../../.github/workflows/ci.yml)
 
-Use this guide at each checkpoint. Run the focused regression first, then the full suite on the candidate for a PR. If a change affects what a prior test exercised, repeat that test on the revised candidate.
+Use this guide at each checkpoint. Run automated verification in PR CI rather than duplicating local tests, builds or smokes. Track failures and repair them through focused follow-up PRs.
 
 ## Local prerequisites
 
@@ -15,7 +15,7 @@ Run from the repository root. Check the [development instructions](../../README.
 
 ## Common checks
 
-Run these commands individually. The formatting command below checks without rewriting. A missing tool is a setup failure. Record it separately from test failures.
+These commands describe the check coverage; run them through PR CI rather than duplicating them locally. The formatting command checks without rewriting. A missing tool is a setup failure, distinct from a test failure.
 
 ```sh
 git status --short --branch
@@ -29,7 +29,7 @@ pnpm test
 git diff --check origin/main...HEAD
 ```
 
-Include new tests in the commands CI actually runs. Currently `test:frontend` names one test file. Extend the script when adding files. Use the Windows runner in [test-native.mjs](../../scripts/test-native.mjs). Keep core tests independent of a display. For timing failures, capture the first failure, replace timing guesses with a bounded condition, then run the case alone and under normal suite concurrency.
+Include new tests in the commands CI actually runs. Currently `test:frontend` names one test file. Extend the script when adding files. Use the Windows runner in [test-native.mjs](../../scripts/test-native.mjs). Keep core tests independent of a display. For timing failures, capture the first failure, replace timing guesses with a bounded condition, and cover the case in PR CI under normal suite concurrency.
 
 ## Package and integration evidence
 

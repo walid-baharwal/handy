@@ -82,6 +82,7 @@ impl Environment {
                 items.remove("originalIntent");
                 items.remove("observedServiceIds");
                 items.remove("acquiredGenerations");
+                items.remove("readinessGraph");
                 for (key, value) in items {
                     if matches!(key.as_str(), "projects" | "commands" | "groups")
                         && value.is_object()

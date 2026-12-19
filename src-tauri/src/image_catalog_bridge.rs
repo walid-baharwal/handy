@@ -458,6 +458,7 @@ impl HandyApplication {
             created_at: timestamp_millis(),
             service_ids: vec![scope.service_id],
             results: Vec::new(),
+            readiness: Vec::new(),
             error: None,
             durable_state: None,
             durable_result_count: None,
@@ -678,6 +679,8 @@ impl HandyApplication {
     ) {
         let intent = frozen.intent;
         let key = instance(&intent.scope);
+        let lifecycle = self.instance_lifecycle_lock(&key);
+        let _lifecycle = lifecycle.lock().await;
         let result = self.replace_image(&intent, &key).await;
         let entry = self.runtime.entry_instance(&key);
         operation.state = if result.is_ok() {
@@ -1280,6 +1283,7 @@ impl HandyApplication {
             created_at: timestamp_millis(),
             service_ids: vec![scope.service_id.clone()],
             results: Vec::new(),
+            readiness: Vec::new(),
             error: None,
             durable_state: None,
             durable_result_count: None,

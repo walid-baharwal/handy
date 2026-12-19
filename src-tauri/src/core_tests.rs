@@ -2247,3 +2247,170 @@ async fn definition_apply_rechecks_a_working_directory_symlink_after_preview() {
     assert_eq!(fixture.app.snapshot().config.commands["api"].cwd, ".");
     fixture.close().await;
 }
+
+fn apply_readiness_policy(
+    fixture: &Fixture,
+    service_id: &str,
+    policy: crate::dependency_graph::ReadinessPolicy,
+) {
+    let (_, config_revision) = fixture.app.readiness_settings(service_id).unwrap();
+    let preview = fixture
+        .app
+        .preview_readiness_settings(service_id, policy, config_revision)
+        .unwrap();
+    fixture
+        .app
+        .apply_definition(
+            crate::definitions::DefinitionApplyRequest {
+                preview_id: preview.preview_id,
+                expected_session_id: preview.validation.session_id,
+                expected_config_revision: config_revision,
+                request_id: Uuid::new_v4().to_string(),
+            },
+            Actor::desktop(),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn graph_dry_run_and_launch_share_dependencies_with_reverse_release() {
+    use crate::dependency_graph::{DependencyCondition, DependencyEdge, ReadinessPolicy};
+
+    let fixture = Fixture::new();
+    apply_readiness_policy(
+        &fixture,
+        "api",
+        ReadinessPolicy {
+            dependencies: vec![DependencyEdge {
+                service_id: "db".into(),
+                condition: DependencyCondition::Started,
+            }],
+            ..ReadinessPolicy::default()
+        },
+    );
+    let target = command_target("api");
+    let preview = fixture
+        .app
+        .preview_launch_plan(&target, crate::instance::DEFAULT_LAB_ID)
+        .unwrap();
+    assert_eq!(preview.start_order, ["db", "api"]);
+    assert_eq!(preview.release_order, ["api", "db"]);
+    assert!(fixture.app.snapshot().operations.is_empty());
+    assert!(fixture.app.snapshot().activations.is_empty());
+
+    let requests = [Actor::desktop(), Actor::agent()].map(|actor| {
+        fixture
+            .app
+            .submit(start_request(&fixture.app, target.clone()), actor)
+            .unwrap()
+    });
+    let first = finished(&fixture.app, &requests[0]).await;
+    let second = finished(&fixture.app, &requests[1]).await;
+    assert_eq!(first.state, "succeeded");
+    assert_eq!(second.state, "succeeded");
+    assert_eq!(first.results[0].command_id, "db");
+    assert_eq!(
+        first.results[0].generation_id,
+        second.results[0].generation_id
+    );
+
+    for (operation, expected) in [(first, "retained"), (second, "stopped")] {
+        let release = fixture
+            .app
+            .submit(
+                OperationRequest {
+                    request_id: Uuid::new_v4().to_string(),
+                    expected_session_id: fixture.app.changes.session_id.clone(),
+                    action: Action::Stop,
+                    target: None,
+                    activation_id: operation.activation_id,
+                },
+                Actor::desktop(),
+            )
+            .unwrap();
+        let released = finished(&fixture.app, &release).await;
+        assert_eq!(released.state, "succeeded");
+        assert_eq!(released.results[0].command_id, "api");
+        assert_eq!(released.results[1].command_id, "db");
+        assert!(released
+            .results
+            .iter()
+            .all(|result| result.outcome == expected));
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn readiness_timeout_blocks_only_its_descendants_and_keeps_acquisitions() {
+    use crate::dependency_graph::{
+        DependencyCondition, DependencyEdge, ReadinessPolicy, ReadinessProbe, ReadinessTiming,
+    };
+    use crate::readiness_scheduler::NodePhase;
+
+    let fixture = Fixture::new();
+    edit_command(&fixture, "db", |command| {
+        command.status_command = Some("exit 1".into());
+    });
+    apply_readiness_policy(
+        &fixture,
+        "db",
+        ReadinessPolicy {
+            probe: Some(ReadinessProbe::Command),
+            timing: ReadinessTiming {
+                deadline_ms: 150,
+                attempt_ms: 50,
+                interval_ms: 20,
+            },
+            ..ReadinessPolicy::default()
+        },
+    );
+    apply_readiness_policy(
+        &fixture,
+        "api",
+        ReadinessPolicy {
+            dependencies: vec![DependencyEdge {
+                service_id: "db".into(),
+                condition: DependencyCondition::Ready,
+            }],
+            ..ReadinessPolicy::default()
+        },
+    );
+    let snapshot = fixture.app.snapshot();
+    fixture
+        .app
+        .save_group(
+            Group {
+                id: "all".into(),
+                name: "all".into(),
+                targets: vec![command_target("api"), command_target("worker")],
+            },
+            snapshot.config_revision,
+        )
+        .unwrap();
+    let receipt = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, group_target("all")),
+            Actor::desktop(),
+        )
+        .unwrap();
+    let final_operation = finished(&fixture.app, &receipt).await;
+    assert_eq!(final_operation.state, "partial");
+    let phases: BTreeMap<_, _> = final_operation
+        .readiness
+        .iter()
+        .map(|result| (result.service_id.as_str(), result.phase))
+        .collect();
+    assert_eq!(phases["db"], NodePhase::Failed);
+    assert_eq!(phases["api"], NodePhase::Blocked);
+    assert_eq!(phases["worker"], NodePhase::Started);
+    assert_eq!(fixture.app.runtime.entry("db").health, "unhealthy");
+    assert_eq!(
+        fixture.app.runtime.entry("api").status,
+        ProcessStatus::Stopped
+    );
+    let mut acquired = activation_services(&fixture.app, &final_operation);
+    acquired.sort();
+    assert_eq!(acquired, ["db", "worker"]);
+    fixture.close().await;
+}

@@ -1,3 +1,5 @@
+import type { ReadinessNodeResult } from "./features/readiness/types";
+
 export type TargetKind = "project" | "command" | "group";
 
 export interface TargetRef {
@@ -138,6 +140,7 @@ export interface Operation {
   createdAt: number;
   durableState?: Operation["state"];
   durableResultCount?: number;
+  readiness?: ReadinessNodeResult[];
   buildArtifact?: {
     imageId: string;
     revision: string;

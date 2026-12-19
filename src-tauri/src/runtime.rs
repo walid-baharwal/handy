@@ -453,6 +453,52 @@ impl RuntimeManager {
         while checks.join_next().await.is_some() {}
     }
 
+    pub(crate) async fn probe_generation(
+        &self,
+        key: &InstanceKey,
+        generation: &str,
+    ) -> Result<bool, String> {
+        let generation = Uuid::parse_str(generation).map_err(|_| "Unknown process generation")?;
+        let settings = {
+            let state = self.state.lock().unwrap();
+            let launch = state
+                .launches
+                .get(key)
+                .filter(|launch| launch.generation == generation)
+                .ok_or("Process generation was superseded")?;
+            Arc::clone(&launch.settings)
+        };
+        let invocation = settings
+            .status_script
+            .as_ref()
+            .ok_or("No approved status command")?;
+        let ready = Self::check_status(&settings.environment, invocation, settings.cwd.clone())
+            .await
+            .unwrap_or(false);
+        let state = self.state.lock().unwrap();
+        if !state
+            .launches
+            .get(key)
+            .is_some_and(|launch| launch.generation == generation)
+        {
+            return Err("Process generation was superseded".into());
+        }
+        Ok(ready)
+    }
+
+    pub(crate) fn mark_probe_health(&self, key: &InstanceKey, generation: &str, healthy: bool) {
+        let health = if healthy { "healthy" } else { "unhealthy" };
+        let mut state = self.state.lock().unwrap();
+        if let Some(entry) = state.entries.get_mut(key).filter(|entry| {
+            entry.generation_id.as_deref() == Some(generation)
+                && entry.status == ProcessStatus::Running
+                && entry.health != health
+        }) {
+            entry.health = health.into();
+            self.changes.notify();
+        }
+    }
+
     async fn check_status(
         environment: &Environment,
         script: &Invocation,
@@ -585,6 +631,17 @@ impl RuntimeManager {
         command: HandyCommand,
         project: Project,
     ) -> Result<StartDisposition, String> {
+        let (settings, revision) = self.prepare_process_start(key, &command, &project)?;
+        self.start_prepared_process(key, settings, revision, &command, &project)
+            .await
+    }
+
+    pub(crate) fn prepare_process_start(
+        &self,
+        key: &InstanceKey,
+        command: &HandyCommand,
+        project: &Project,
+    ) -> Result<(LaunchSettings, u64), String> {
         let (revision, definition) = {
             let state = self.state.lock().unwrap();
             (
@@ -593,9 +650,19 @@ impl RuntimeManager {
             )
         };
         let settings =
-            LaunchSettings::from_definition(&command, &project, &self.environment, definition)?;
-        self.refresh_status(key, &command, &project, revision)
-            .await?;
+            LaunchSettings::from_definition(command, project, &self.environment, definition)?;
+        Ok((settings, revision))
+    }
+
+    pub(crate) async fn start_prepared_process(
+        self: &Arc<Self>,
+        key: &InstanceKey,
+        settings: LaunchSettings,
+        revision: u64,
+        command: &HandyCommand,
+        project: &Project,
+    ) -> Result<StartDisposition, String> {
+        self.refresh_status(key, command, project, revision).await?;
         self.start_with_settings(key, settings, revision, true)
             .await
     }
@@ -1172,6 +1239,11 @@ impl RuntimeManager {
             .or_insert_with(|| stopped_entry(key));
         if entry.generation_id != generation.map(|id| id.to_string()) {
             entry.started_at = None;
+        }
+        if status != ProcessStatus::Running
+            || entry.generation_id != generation.map(|id| id.to_string())
+        {
+            entry.health = "unknown".into();
         }
         if (running || container.is_some())
             && status == ProcessStatus::Running

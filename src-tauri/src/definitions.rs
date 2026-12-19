@@ -154,6 +154,8 @@ pub(crate) struct PortableDefinitions {
     pub(crate) services: BTreeMap<String, ServiceDefinition>,
     pub(crate) recipes: BTreeMap<String, Group>,
     pub(crate) binding_slots: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) readiness: BTreeMap<String, crate::dependency_graph::ReadinessPolicy>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -314,6 +316,9 @@ impl DefinitionDocument {
             })
             .collect();
         self.definitions.recipes = config.groups.into_iter().collect();
+        self.definitions
+            .readiness
+            .retain(|id, _| config.commands.contains_key(id));
         self.definitions
             .services
             .retain(|id, _| config.commands.contains_key(id));

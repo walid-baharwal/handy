@@ -13,11 +13,15 @@ mod definition_store;
 #[cfg(feature = "core")]
 pub mod definitions;
 #[cfg(feature = "core")]
+pub mod dependency_graph;
+#[cfg(feature = "core")]
 mod detector;
 #[cfg(feature = "core")]
 pub mod events;
 #[cfg(feature = "core")]
 pub mod execution_bindings;
+#[cfg(feature = "core")]
+pub mod generation_claims;
 #[cfg(feature = "core")]
 mod instance;
 #[cfg(feature = "core")]
@@ -25,6 +29,8 @@ pub mod ipc;
 #[cfg(feature = "core")]
 pub mod mcp;
 mod model;
+#[cfg(feature = "core")]
+pub mod readiness_scheduler;
 #[cfg(feature = "core")]
 mod receipt_store;
 #[cfg(feature = "core")]
@@ -51,6 +57,7 @@ mod desktop {
         DefinitionApplied, DefinitionApplyRequest, DefinitionPreview, DefinitionTrustReview,
         DesktopServiceChange,
     };
+    use crate::dependency_graph::{ExecutionGraph, ReadinessPolicy};
     use crate::execution_bindings::build_requests::{
         ImageBuildApplyRequest, ImageBuildApprovalRequest, ImageBuildPreviewRequest,
     };
@@ -294,6 +301,36 @@ mod desktop {
         state: State<'_, AppState>,
     ) -> Result<Operation, AppError> {
         state.core.admit_image_build(request, Actor::desktop())
+    }
+
+    #[tauri::command]
+    fn get_readiness_settings(
+        service_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<serde_json::Value, AppError> {
+        let (policy, config_revision) = state.core.readiness_settings(&service_id)?;
+        Ok(serde_json::json!({ "policy": policy, "configRevision": config_revision }))
+    }
+
+    #[tauri::command]
+    fn preview_readiness_settings(
+        service_id: String,
+        policy: ReadinessPolicy,
+        expected_config_revision: u64,
+        state: State<'_, AppState>,
+    ) -> Result<DefinitionPreview, AppError> {
+        state
+            .core
+            .preview_readiness_settings(&service_id, policy, expected_config_revision)
+    }
+
+    #[tauri::command]
+    fn preview_launch_plan(
+        lab_id: String,
+        target: TargetRef,
+        state: State<'_, AppState>,
+    ) -> Result<ExecutionGraph, AppError> {
+        state.core.preview_launch_plan(&target, &lab_id)
     }
 
     #[tauri::command]
@@ -567,6 +604,9 @@ mod desktop {
                 preview_local_image_build,
                 approve_local_image_build,
                 apply_local_image_build,
+                get_readiness_settings,
+                preview_readiness_settings,
+                preview_launch_plan,
                 preview_desktop_project,
                 preview_desktop_recipe,
                 apply_definition,

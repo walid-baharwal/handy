@@ -7,6 +7,8 @@ import { EndpointSettings } from "./features/execution/endpoints";
 import { GroupEditor, GroupsView } from "./features/groups";
 import { VersionPicker } from "./features/images";
 import { ProjectEditor, ProjectsView } from "./features/projects";
+import { LaunchPlan, ReadinessResults } from "./features/readiness/plan";
+import { ReadinessSettings } from "./features/readiness/settings";
 import { RunningView } from "./features/running";
 import {
   appendBoundedLogs,
@@ -57,6 +59,8 @@ export default function App() {
   const [trustReview, setTrustReview] = useState<string | null>(null);
   const [bindingServiceId, setBindingServiceId] = useState<string | null>(null);
   const [versionServiceId, setVersionServiceId] = useState<string | null>(null);
+  const [readinessServiceId, setReadinessServiceId] = useState<string | null>(null);
+  const [plannedRecipe, setPlannedRecipe] = useState<Group | null>(null);
   const [endpointSettings, setEndpointSettings] = useState(false);
   const [pendingTrust, setPendingTrust] = useState<ReadonlySet<string>>(new Set());
   const [selectedLog, setSelectedLog] = useState<string | null>(null);
@@ -450,6 +454,9 @@ export default function App() {
                           {result.message ? ` — ${result.message}` : ""}
                         </small>
                       ))}
+                      {operation.readiness && operation.readiness.length > 0 && (
+                        <ReadinessResults results={operation.readiness} config={config} />
+                      )}
                       {operation.error && (
                         <small role="alert">
                           {operation.error.code}: {operation.error.message}
@@ -483,6 +490,7 @@ export default function App() {
             onReviewTrust={setTrustReview}
             onBindings={setBindingServiceId}
             onVersions={setVersionServiceId}
+            onReadiness={setReadinessServiceId}
             onLogs={(id) => {
               setSelectedLog(id);
               setView("running");
@@ -502,6 +510,7 @@ export default function App() {
               setGroupEditor(group);
             }}
             onDelete={removeGroup}
+            onPlan={setPlannedRecipe}
             onRun={run}
             onStop={stop}
           />
@@ -592,6 +601,24 @@ export default function App() {
         <EndpointSettings
           configRevision={configRevision}
           onClose={() => setEndpointSettings(false)}
+        />
+      )}
+      {plannedRecipe && (
+        <LaunchPlan
+          recipe={plannedRecipe}
+          config={config}
+          labId={DEFAULT_LAB_ID}
+          onClose={() => setPlannedRecipe(null)}
+        />
+      )}
+      {readinessServiceId && config.commands[readinessServiceId] && (
+        <ReadinessSettings
+          key={readinessServiceId}
+          command={config.commands[readinessServiceId]}
+          config={config}
+          configRevision={configRevision}
+          sessionId={sessionId}
+          onClose={() => setReadinessServiceId(null)}
         />
       )}
     </div>
