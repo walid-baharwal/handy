@@ -106,6 +106,7 @@ pub enum SlotKind {
     Worktree,
     LocalLaunch,
     DockerEngine,
+    ComposeSource,
     ContainerImage,
     ApprovedEndpoint,
     TcpEndpoint,
@@ -195,6 +196,14 @@ pub struct PublishedImage {
     pub platform: String,
 }
 
+impl PublishedImage {
+    fn valid(&self) -> bool {
+        portable_repository(&self.repository)
+            && valid_sha256(&self.digest)
+            && valid_platform(&self.platform)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
     tag = "kind",
@@ -213,6 +222,12 @@ pub enum LaunchSpec {
     BoundContainer {
         image_slot: String,
         engine_slot: String,
+    },
+    ComposeService {
+        engine_slot: String,
+        source_slot: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<PublishedImage>,
     },
     ApprovedEndpoint {
         endpoint_slot: String,
@@ -265,6 +280,11 @@ impl PortableService {
                 image_slot,
                 engine_slot,
             } => (engine_slot, Some(image_slot)),
+            LaunchSpec::ComposeService {
+                engine_slot,
+                source_slot,
+                ..
+            } => (engine_slot, Some(source_slot)),
             LaunchSpec::ApprovedEndpoint { endpoint_slot } => (endpoint_slot, None),
         };
         let probe = self.probe.as_ref().map(|probe| match probe {
@@ -538,11 +558,11 @@ impl<'a> Records<'a> {
             return Err(PortableError::UnsafeField);
         }
         unique(&service.bindings)?;
-        if service
-            .bindings
-            .iter()
-            .any(|id| !self.slots.contains_key(id.as_str()))
-        {
+        if service.bindings.iter().any(|id| {
+            self.slots
+                .get(id.as_str())
+                .is_none_or(|slot| slot.kind == SlotKind::ComposeSource)
+        }) {
             return Err(PortableError::InvalidReference);
         }
         unique(
@@ -573,10 +593,7 @@ impl<'a> Records<'a> {
                 self.require_slot(launch_slot, SlotKind::LocalLaunch)?
             }
             LaunchSpec::PublishedContainer { image, engine_slot } => {
-                if !portable_repository(&image.repository)
-                    || !valid_sha256(&image.digest)
-                    || !valid_platform(&image.platform)
-                {
+                if !image.valid() {
                     return Err(PortableError::UnsafeField);
                 }
                 self.require_slot(engine_slot, SlotKind::DockerEngine)?;
@@ -587,6 +604,17 @@ impl<'a> Records<'a> {
             } => {
                 self.require_slot(image_slot, SlotKind::ContainerImage)?;
                 self.require_slot(engine_slot, SlotKind::DockerEngine)?;
+            }
+            LaunchSpec::ComposeService {
+                engine_slot,
+                source_slot,
+                image,
+            } => {
+                self.require_slot(engine_slot, SlotKind::DockerEngine)?;
+                self.require_slot(source_slot, SlotKind::ComposeSource)?;
+                if image.as_ref().is_some_and(|image| !image.valid()) {
+                    return Err(PortableError::UnsafeField);
+                }
             }
             LaunchSpec::ApprovedEndpoint { endpoint_slot } => {
                 self.require_slot(endpoint_slot, SlotKind::ApprovedEndpoint)?;
@@ -650,35 +678,7 @@ impl<'a> Records<'a> {
                             .iter()
                             .map(|edge| (TargetKind::Service, edge.service_id.as_str())),
                     );
-                    result
-                        .slots
-                        .extend(service.bindings.iter().map(String::as_str));
-                    match &service.launch {
-                        LaunchSpec::Local { launch_slot } => {
-                            result.slots.insert(launch_slot);
-                        }
-                        LaunchSpec::PublishedContainer { engine_slot, .. } => {
-                            result.slots.insert(engine_slot);
-                        }
-                        LaunchSpec::BoundContainer {
-                            image_slot,
-                            engine_slot,
-                        } => {
-                            result.slots.insert(image_slot);
-                            result.slots.insert(engine_slot);
-                        }
-                        LaunchSpec::ApprovedEndpoint { endpoint_slot } => {
-                            result.slots.insert(endpoint_slot);
-                        }
-                    }
-                    if let Some(
-                        ProbeSpec::Tcp { slot }
-                        | ProbeSpec::Http { slot }
-                        | ProbeSpec::Local { slot },
-                    ) = &service.probe
-                    {
-                        result.slots.insert(slot);
-                    }
+                    result.slots.extend(service.slot_ids());
                 }
                 _ => {}
             }

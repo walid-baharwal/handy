@@ -241,6 +241,7 @@
             "worktree",
             "localLaunch",
             "dockerEngine",
+            "composeSource",
             "containerImage",
             "approvedEndpoint",
             "tcpEndpoint",
@@ -410,6 +411,29 @@
             "kind",
             "imageSlot",
             "engineSlot"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "composeService"
+            },
+            "engineSlot": {
+              "$ref": "#/$defs/id"
+            },
+            "sourceSlot": {
+              "$ref": "#/$defs/id"
+            },
+            "image": {
+              "$ref": "#/$defs/image"
+            }
+          },
+          "required": [
+            "kind",
+            "engineSlot",
+            "sourceSlot"
           ],
           "additionalProperties": false
         },

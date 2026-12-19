@@ -271,3 +271,242 @@ async fn portable_published_pin_requires_recipient_cache_and_releases_only_its_c
     close_profile(app, &recipient).await;
     close_profile(author, &source).await;
 }
+
+#[tokio::test]
+async fn portable_compose_requires_recipient_source_and_equal_public_pin() {
+    use crate::application::ComposeSourceBinding;
+    use crate::bindings::BindingChangeRequest;
+
+    async fn bind_compose(
+        docker: &DockerFixture,
+        profile: &Path,
+        app: &HandyApplication,
+        root_slot: &str,
+        service_id: &str,
+        compose_id: &str,
+        filename: &str,
+        artifact: ImageArtifactRef,
+    ) {
+        let source_binding_id = format!("{compose_id}-worktree");
+        if !app
+            .list_desktop_bindings("default", Some(service_id))
+            .unwrap()
+            .iter()
+            .any(|binding| binding.id == source_binding_id)
+        {
+            let preview = app
+                .preview_binding_change(
+                    BindingChangeRequest {
+                        id: Some(source_binding_id.clone()),
+                        name: "Local Compose worktree".into(),
+                        slot: root_slot.into(),
+                        root: profile.to_owned(),
+                        git: docker.executable.clone(),
+                        expected_head: None,
+                        environment: Vec::new(),
+                        service_id: None,
+                        recipe_id: None,
+                    },
+                    app.snapshot().config_revision,
+                )
+                .unwrap();
+            app.apply_definition(
+                DefinitionApplyRequest {
+                    preview_id: preview.preview_id,
+                    expected_session_id: preview.session_id,
+                    expected_config_revision: preview.config_revision,
+                    request_id: Uuid::new_v4().to_string(),
+                },
+                Actor::desktop(),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            profile.join(filename),
+            serde_json::to_vec(&serde_json::json!({
+                "services": {
+                    (compose_id): { "image": artifact.project().identity, "network_mode": "none" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        app.save_container_binding(
+            service_id,
+            Some(ContainerBinding {
+                compose: Some(ComposeSourceBinding {
+                    worktree_binding_id: source_binding_id,
+                    compose_path: filename.into(),
+                    service_id: compose_id.into(),
+                }),
+                docker_executable: docker.executable.clone(),
+                docker_config: docker.root.clone(),
+                docker_context: "fixture".into(),
+                artifact,
+                candidates: Vec::new(),
+                list_local_images: false,
+            }),
+            app.snapshot().config_revision,
+        )
+        .await
+        .unwrap();
+    }
+
+    let exact = ImageArtifactRef::Published {
+        repository: REPOSITORY.into(),
+        digest: image_id("3"),
+        platform: PLATFORM.into(),
+    };
+    let (source, author) = profile(AUTHOR_REF, AUTHOR_TOKEN);
+    let author_docker =
+        DockerFixture::new(&source, "author-compose-engine-private", "portable_cached");
+    let author_project = "author-compose-project";
+    let author_service = "author-compose-handled-service";
+    author
+        .save_project(
+            project(author_project, &source),
+            vec![command(author_project, author_service, "Pinned service")],
+            author.snapshot().config_revision,
+        )
+        .unwrap();
+    bind_compose(
+        &author_docker,
+        &source,
+        &author,
+        author_project,
+        author_service,
+        "author-compose-service-private",
+        "author-compose-file-private.json",
+        exact.clone(),
+    )
+    .await;
+    let baseline = author_docker.calls();
+    let projection = author
+        .export_portable_recipe(PortableExportRequest {
+            target: TargetRef {
+                kind: TargetKind::Service,
+                id: author_service.into(),
+            },
+        })
+        .unwrap()
+        .projection;
+    assert_eq!(author_docker.calls(), baseline);
+    assert!(matches!(
+        &projection.bundle.services[0].launch,
+        LaunchSpec::ComposeService { source_slot, engine_slot, image: Some(image) }
+            if source_slot != engine_slot && image.repository == REPOSITORY && image.digest == image_id("3")
+    ));
+    let bundle_json = serde_json::to_string(&projection.bundle).unwrap();
+    for private in [
+        "author-compose-engine-private",
+        "author-compose-service-private",
+        "author-compose-file-private.json",
+    ] {
+        assert!(!bundle_json.contains(private));
+    }
+
+    let (recipient, app) = profile(RECIPIENT_REF, RECIPIENT_TOKEN);
+    let docker = DockerFixture::new(&recipient, "recipient-compose-engine", "portable_cached");
+    let preview = app
+        .preview_portable_import(
+            PortableImportRequest {
+                bundle_json,
+                reuse: Vec::new(),
+            },
+            Actor::desktop(),
+        )
+        .unwrap();
+    let imported = app
+        .apply_portable_import(
+            DefinitionApplyRequest {
+                preview_id: preview.preview_id,
+                expected_session_id: preview.session_id,
+                expected_config_revision: preview.config_revision,
+                request_id: Uuid::new_v4().to_string(),
+            },
+            Actor::desktop(),
+        )
+        .unwrap();
+    let service_id = &imported.mapping[&projection.bundle.services[0].id];
+    let project_id = &imported.mapping[&projection.bundle.projects[0].id];
+    let config = app.snapshot();
+    app.save_project(
+        project(project_id, &recipient),
+        vec![config.config.commands[service_id].clone()],
+        config.config_revision,
+    )
+    .unwrap();
+    docker.bind(&app, service_id, exact.clone()).await;
+    let before = docker.calls();
+    assert!(app
+        .submit(
+            start_request(&app, command_target(service_id)),
+            Actor::desktop()
+        )
+        .is_err());
+    assert_eq!(docker.calls(), before);
+
+    let different = ImageArtifactRef::Local {
+        image_id: image_id("1"),
+        platform: PLATFORM.into(),
+        exact_build: None,
+    };
+    bind_compose(
+        &docker,
+        &recipient,
+        &app,
+        project_id,
+        service_id,
+        "recipient-local-db",
+        "recipient-verified.json",
+        different,
+    )
+    .await;
+    assert!(app
+        .submit(
+            start_request(&app, command_target(service_id)),
+            Actor::desktop()
+        )
+        .is_err());
+
+    bind_compose(
+        &docker,
+        &recipient,
+        &app,
+        project_id,
+        service_id,
+        "recipient-local-db",
+        "recipient-verified.json",
+        exact,
+    )
+    .await;
+    let started = app
+        .submit(
+            start_request(&app, command_target(service_id)),
+            Actor::desktop(),
+        )
+        .unwrap();
+    let result = finished(&app, &started).await;
+    assert_eq!(result.state, "succeeded", "{:?}", result.error);
+    assert_eq!(
+        app.runtime.entry(service_id).container.unwrap().image_id,
+        image_id("2")
+    );
+    assert!(docker.calls().iter().any(|args| args
+        .starts_with(&["container".into(), "run".into()])
+        && args
+            .iter()
+            .any(|arg| arg == "io.handy.compose-service=recipient-local-db")));
+    assert_eq!(
+        release(
+            &app,
+            started.activation_id.as_deref().unwrap(),
+            Actor::desktop()
+        )
+        .await
+        .state,
+        "succeeded"
+    );
+    close_profile(app, &recipient).await;
+    close_profile(author, &source).await;
+}

@@ -91,18 +91,21 @@ impl DefinitionDocument {
                     .containers
                     .get(service_id)
                     .is_some_and(|binding| {
-                        binding.validate() && imported.is_none_or(|imported| {
-                    match &imported.launch {
-                        LaunchSpec::PublishedContainer { image, .. } => matches!(
-                            &binding.artifact,
-                            ImageArtifactRef::Published { repository, digest, platform }
-                                if repository == &image.repository && digest == &image.digest
-                                    && platform == &image.platform
-                        ),
-                        LaunchSpec::BoundContainer { .. } => true,
-                        _ => false,
-                    }
-                })
+                        binding.validate()
+                            && imported.is_none_or(|imported| match &imported.launch {
+                                LaunchSpec::PublishedContainer { image, .. } => {
+                                    binding.compose.is_none()
+                                        && published_pin_matches(&binding.artifact, image)
+                                }
+                                LaunchSpec::BoundContainer { .. } => binding.compose.is_none(),
+                                LaunchSpec::ComposeService { image, .. } => {
+                                    binding.compose.is_some()
+                                        && image.as_ref().is_none_or(|pin| {
+                                            published_pin_matches(&binding.artifact, pin)
+                                        })
+                                }
+                                _ => false,
+                            })
                     })
             }
             SlotKind::ContainerImage => {
@@ -111,7 +114,31 @@ impl DefinitionDocument {
                     .get(service_id)
                     .is_some_and(|binding| {
                         binding.validate()
+                            && binding.compose.is_none()
                             && matches!(&binding.artifact, ImageArtifactRef::Local { .. })
+                    })
+            }
+            SlotKind::ComposeSource => {
+                self.local
+                    .containers
+                    .get(service_id)
+                    .is_some_and(|binding| {
+                        binding.validate()
+                            && binding.compose.as_ref().is_some_and(|compose| {
+                                worktree(&compose.worktree_binding_id).is_some()
+                            })
+                            && self.portable_root_resolved(&service.root_slot)
+                            && imported.is_some_and(|imported| match &imported.launch {
+                                LaunchSpec::ComposeService {
+                                    source_slot, image, ..
+                                } => {
+                                    source_slot == &slot.id
+                                        && image.as_ref().is_none_or(|pin| {
+                                            published_pin_matches(&binding.artifact, pin)
+                                        })
+                                }
+                                _ => false,
+                            })
                     })
             }
             SlotKind::ApprovedEndpoint => {
@@ -353,6 +380,15 @@ impl DefinitionDocument {
                     && slot_resolved(engine_slot)
                     && slot_resolved(image_slot)
             }
+            LaunchSpec::ComposeService {
+                engine_slot,
+                source_slot,
+                ..
+            } => {
+                !matches!(probe, Some(ReadinessProbe::Remote { .. }))
+                    && slot_resolved(engine_slot)
+                    && slot_resolved(source_slot)
+            }
             LaunchSpec::ApprovedEndpoint { endpoint_slot } => {
                 matches!(probe, Some(ReadinessProbe::Remote { .. }))
                     && !self.local.containers.contains_key(service_id)
@@ -360,4 +396,12 @@ impl DefinitionDocument {
             }
         }
     }
+}
+
+fn published_pin_matches(
+    artifact: &ImageArtifactRef,
+    pin: &crate::portable::PublishedImage,
+) -> bool {
+    matches!(artifact, ImageArtifactRef::Published { repository, digest, platform }
+        if repository == &pin.repository && digest == &pin.digest && platform == &pin.platform)
 }

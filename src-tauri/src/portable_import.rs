@@ -243,6 +243,14 @@ fn compatible(
                     *image_slot = mapped(image_slot).into();
                     *engine_slot = mapped(engine_slot).into();
                 }
+                LaunchSpec::ComposeService {
+                    source_slot,
+                    engine_slot,
+                    ..
+                } => {
+                    *source_slot = mapped(source_slot).into();
+                    *engine_slot = mapped(engine_slot).into();
+                }
                 LaunchSpec::ApprovedEndpoint { endpoint_slot } => {
                     *endpoint_slot = mapped(endpoint_slot).into()
                 }
