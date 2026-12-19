@@ -1,4 +1,8 @@
 //! End-to-end phase-one tests: the same application object backs desktop calls and a real MCP socket.
+
+#[path = "portable_transfer_tests.rs"]
+mod portable_transfer_tests;
+
 use crate::application::{
     Action, Actor, HandyApplication, LogCursor, LogRequest, Operation, OperationRequest,
 };
