@@ -281,13 +281,7 @@ impl Command {
             ),
             Self::ImagePreview => matches!(
                 option,
-                "--lab"
-                    | "--service"
-                    | "--session"
-                    | "--candidate"
-                    | "--restore"
-                    | "--allow-pull"
-                    | "--all-labs"
+                "--lab" | "--service" | "--session" | "--candidate" | "--restore" | "--allow-pull"
             ),
             Self::ImageSwitch | Self::ImageRestore => option == "--preview",
             Self::ImageDiscover => matches!(

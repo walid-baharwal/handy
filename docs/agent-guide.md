@@ -32,18 +32,81 @@ handy switch --instance INSTANCE_ID --binding BINDING_ID --preview PREVIEW_ID \
 
 Use the session and preview IDs returned by the preview. A switch requires a sole activation owner. Release competing activations through their owners before retrying. The receipt reports the replacement and any restoration outcome. Reuse the original request UUID after uncertain delivery. Use `handy restart --instance INSTANCE_ID` to restart with the instance's selected binding.
 
-## Select one container image
+## Select and restore one container image
 
-Use the lab and service IDs for a container service that has an approved Docker binding. Listing reads the current catalog. Refresh explicitly to inspect the local engine and configured image records.
+Use a disposable Handy profile with an approved local Docker binding, two locally cached fixture images listed as candidates, and one managed activation of a container service. In the desktop, use **Versions** to review the current and previous image and configure registry sources. The Bash examples use `jq` and `uuidgen`. Run `handy labs list --json` and set `lab` to the fixture’s lab ID. Run `handy services list --lab "$lab" --json` and set `service` to the fixture service’s `id`. Keep the returned `instanceId` for ownership checks and set `session` to the response’s top-level `sessionId`. Use the same lab for every read. An image preview targets exactly one lab and service.
 
 ```sh
-handy images list --lab LAB_ID --service SERVICE_ID --json
-handy images refresh --lab LAB_ID --service SERVICE_ID --json
-handy images preview --lab LAB_ID --service SERVICE_ID --candidate CANDIDATE_ID --json
-handy images switch --preview PREVIEW_ID --session SESSION_ID --request-id REQUEST_UUID --wait --json
+handy images list --lab "$lab" --service "$service" --json
+handy images refresh --lab "$lab" --service "$service" --json > fixture-images.json
+jq -e '.data.candidates[] | select(.availability == "selectable") |
+  {candidateId, sourceId, evidence, artifact}' fixture-images.json
 ```
 
-The preview identifies the exact artifact and platform. If a published digest needs a pull, create a preview with `--allow-pull` and review that disclosure before applying. To return to the previous selection, preview with `--restore` in place of `--candidate`, then apply that preview with `images restore`. Both operations are scoped to one service and require a sole activation owner.
+Refresh inspects the configured local engine and refreshes cached catalog entries. Use `images discover` for a live lookup against an approved registry source. Review the candidate's immutable `artifact.identity`, platform and provenance. A selectable published candidate can still require a pull. Set `candidate` to the reviewed `candidateId` for the other cached image. The list response also contains the current image and, after a successful replacement, the previous image. Use its `data.nextCursor` with the same `images list` filters for subsequent pages.
+
+### Verify refusal with two fixture acquisitions
+
+Start a second acquisition of the disposable service with a **new** request UUID. Keep its receipt so you can identify the exact acquisition this test created.
+
+```sh
+handy start --lab "$lab" --service "$service" \
+  --session "$session" --request-id "$(uuidgen)" --wait --json > fixture-extra.json
+handy services list --lab "$lab" --service "$service" --fields ownership --json
+handy images preview --lab "$lab" --service "$service" --candidate "$candidate" --json
+```
+
+The service should report two acquisitions. The last command should exit 4 with `INSTANCE_SHARED` and leave the image unchanged. To inspect the owners, run `handy activations list --lab "$lab" --json` and match the exact `instanceId` against each activation's `currentInstanceIds`. Handy counts owners per lab and instance, so each lab keeps its own acquisitions. Ask the owners before changing their acquisitions. In this fixture, release only the extra acquisition that the test created and confirm one owner remains. If the fixture also runs the service in a second lab, capture that lab’s `images list` result before the switch and compare `data.current.identity` after the switch and restore. Its identity should stay the same.
+
+```sh
+extra=$(jq -er '.data.activationId' fixture-extra.json)
+handy stop --lab "$lab" --activation "$extra" \
+  --session "$session" --request-id "$(uuidgen)" --wait --json
+```
+
+### Apply the reviewed switch and restore
+
+```sh
+handy images preview --lab "$lab" --service "$service" --candidate "$candidate" \
+  --json > fixture-switch-review.json
+jq -e '.data | {labId, serviceId, generationId, current, candidate, pullRequired, expiresAt}' \
+  fixture-switch-review.json
+```
+
+Check the reviewed scope, candidate and generation before applying. For the cached fixture, proceed only when `pullRequired` is false. For a real approved published image that requires a pull, obtain explicit consent and create a fresh preview with `--allow-pull` for that digest. Review the new preview before using it. Handy verifies the prior local image and prepares the intended image before it stops the original container.
+
+```sh
+switch_preview=$(jq -er '.data.previewId' fixture-switch-review.json)
+switch_session=$(jq -er '.sessionId' fixture-switch-review.json)
+switch_request=$(uuidgen)
+handy images switch --preview "$switch_preview" --session "$switch_session" \
+  --request-id "$switch_request" --wait --json
+handy images list --lab "$lab" --service "$service" --json
+```
+
+If delivery is uncertain or the wait expires, use `handy operation get "$switch_request" --verbose --json` before retrying. Retry the same intent with the original preview, session and request UUID. If the server reports `IMAGE_PREVIEW_CHANGED`, read current state and create a fresh preview. Treat a failed replacement receipt as a failure even when it reports `REPLACEMENT_RESTORED`. Check the final selected image and operation result.
+
+```sh
+handy images preview --lab "$lab" --service "$service" --restore \
+  --json > fixture-restore-review.json
+jq -e '.data | {labId, serviceId, current, candidate, restoring, pullRequired}' \
+  fixture-restore-review.json
+```
+
+Confirm `restoring` is true and the candidate is the recorded prior identity and platform. After review, apply with a new request UUID and the restore preview's session.
+
+```sh
+restore_preview=$(jq -er '.data.previewId' fixture-restore-review.json)
+restore_session=$(jq -er '.sessionId' fixture-restore-review.json)
+restore_request=$(uuidgen)
+handy images restore --preview "$restore_preview" --session "$restore_session" \
+  --request-id "$restore_request" --wait --json
+handy images list --lab "$lab" --service "$service" --json
+```
+
+Restore changes the image selection only. Use the separate lab snapshot controls for lab state. If the prior image requires an explicitly approved pull, create and review a new restore preview with `--allow-pull`. Use the original restore request UUID for an uncertain retry.
+
+MCP clients use `handy_image_list` or `handy_image_refresh` with `labId` and `serviceId`, then `handy_image_preview` with the same scope, `expectedSessionId`, and either `candidateId` or `restore: true`. Use `pullRequested: true` only in a new preview after explicit consent. Submit `handy_image_switch` or `handy_image_restore` with `previewId`, `expectedSessionId` and `requestId`, then poll `handy_operation` with `id` set to the operation ID or request UUID. A desktop preview stays in the desktop. An agent should create its own preview through CLI or MCP.
 
 ## Discover published images and observe approved endpoints
 

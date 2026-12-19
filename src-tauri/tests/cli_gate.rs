@@ -63,6 +63,23 @@ async fn offline_help_and_machine_errors_do_not_start_the_desktop() {
 
     let unknown = machine(&missing, &["services", "list", "--wat", "--json"], 2).await;
     assert_eq!(unknown["error"]["code"], "INVALID_ARGUMENTS");
+    let image_scope = machine(
+        &missing,
+        &[
+            "images",
+            "preview",
+            "--service",
+            "fixture-service",
+            "--candidate",
+            "fixture-candidate",
+            "--all-labs",
+            "--json",
+        ],
+        2,
+    )
+    .await;
+    assert_eq!(image_scope["error"]["code"], "INVALID_ARGUMENTS");
+
     let unavailable = machine(&missing, &["status", "--json"], 3).await;
     assert_eq!(unavailable["error"]["code"], "HANDY_UNAVAILABLE");
     assert!(std::fs::read_dir(&profile.0).unwrap().next().is_none());
