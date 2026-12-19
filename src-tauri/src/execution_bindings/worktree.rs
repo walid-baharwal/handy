@@ -56,11 +56,14 @@ pub fn select_binding<'a>(
     selection: BindingSelection<'_>,
     bindings: &'a [ApprovedBinding],
 ) -> Result<&'a ApprovedBinding, WorktreeError> {
-    let id = selection.explicit.or(selection.recipe_default).or(selection.service_default)
+    let id = selection
+        .explicit
+        .or(selection.recipe_default)
+        .or(selection.service_default)
         .ok_or(WorktreeError::BindingMissing)?;
-    let mut found = bindings.iter().filter(|binding| {
-        binding.root_slot == selection.root_slot && binding.binding_id == id
-    });
+    let mut found = bindings
+        .iter()
+        .filter(|binding| binding.root_slot == selection.root_slot && binding.binding_id == id);
     let selected = found.next().ok_or(WorktreeError::BindingMissing)?;
     if found.next().is_some() {
         return Err(WorktreeError::BindingAmbiguous);
@@ -98,20 +101,30 @@ impl WorktreeReader {
         Ok(Self { git })
     }
 
-    async fn inspect(&self, root: PathBuf, checkout: Checkout<'_>) -> Result<WorktreeEvidence, WorktreeError> {
+    async fn inspect(
+        &self,
+        root: PathBuf,
+        checkout: Checkout<'_>,
+    ) -> Result<WorktreeEvidence, WorktreeError> {
         let requested_revision = match checkout {
             Checkout::Current => None,
             Checkout::ExactCleanCommit(revision) if valid_git_commit(revision) => Some(revision),
             Checkout::ExactCleanCommit(_) => return Err(WorktreeError::ExactCommitRequired),
         };
-        let identity = self.read_git(&root, &["rev-parse", "--show-toplevel"]).await?;
+        let identity = self
+            .read_git(&root, &["rev-parse", "--show-toplevel"])
+            .await?;
         let actual_root = canonical_directory(Path::new(git_line(&identity)?))?;
         if actual_root != root {
             return Err(WorktreeError::PathNotApproved);
         }
-        let git_dir = self.read_git(&root, &["rev-parse", "--absolute-git-dir"]).await?;
+        let git_dir = self
+            .read_git(&root, &["rev-parse", "--absolute-git-dir"])
+            .await?;
         let git_dir = canonical_directory(Path::new(git_line(&git_dir)?))?;
-        let revision = self.read_git(&root, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
+        let revision = self
+            .read_git(&root, &["rev-parse", "--verify", "HEAD^{commit}"])
+            .await?;
         let revision = git_line(&revision)?.to_owned();
         if !valid_git_commit(&revision) {
             return Err(WorktreeError::InvalidGitResponse);
@@ -121,27 +134,42 @@ impl WorktreeReader {
         }
         // Status may invoke content filters while comparing an index entry.
         // Use only Git's built-in status behavior for these launch previews.
-        let config_names = self.read_git(&root, &["config", "--null", "--name-only", "--list"]).await?;
+        let config_names = self
+            .read_git(&root, &["config", "--null", "--name-only", "--list"])
+            .await?;
         if config_names.split(|byte| *byte == 0).any(|key| {
             let key = key.to_ascii_lowercase();
-            key.starts_with(b"filter.")
-                && (key.ends_with(b".clean") || key.ends_with(b".process"))
+            key.starts_with(b"filter.") && (key.ends_with(b".clean") || key.ends_with(b".process"))
         }) {
             return Err(WorktreeError::UnsupportedGitFilter);
         }
         // Nested repositories have their own filter configuration. Require
         // explicit separate Handy members until they can be checked safely.
         let index = self.read_git(&root, &["ls-files", "--stage", "-z"]).await?;
-        if index.split(|byte| *byte == 0).any(|entry| entry.starts_with(b"160000 ")) {
+        if index
+            .split(|byte| *byte == 0)
+            .any(|entry| entry.starts_with(b"160000 "))
+        {
             return Err(WorktreeError::UnsupportedSubmodule);
         }
-        let status = self.read_git(&root, &[
-            "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none",
-        ]).await?;
+        let status = self
+            .read_git(
+                &root,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ],
+            )
+            .await?;
         if !status.is_empty() && !status.ends_with(&[0]) {
             return Err(WorktreeError::InvalidGitResponse);
         }
-        let current = self.read_git(&root, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
+        let current = self
+            .read_git(&root, &["rev-parse", "--verify", "HEAD^{commit}"])
+            .await?;
         if git_line(&current)? != revision {
             return Err(WorktreeError::StalePreview);
         }
@@ -149,7 +177,12 @@ impl WorktreeReader {
         if requested_revision.is_some() && dirty {
             return Err(WorktreeError::DirtyWorktree);
         }
-        Ok(WorktreeEvidence { root, git_dir, revision, dirty })
+        Ok(WorktreeEvidence {
+            root,
+            git_dir,
+            revision,
+            dirty,
+        })
     }
 
     async fn read_git(&self, directory: &Path, args: &[&str]) -> Result<Vec<u8>, WorktreeError> {
@@ -158,10 +191,19 @@ impl WorktreeReader {
             .current_dir(self.git.parent().expect("absolute Git executable path"))
             .env_clear()
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
-            .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"])
+            .args([
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.untrackedCache=false",
+            ])
             .arg("-C")
             .arg(directory)
             .args(args)
@@ -178,21 +220,33 @@ impl WorktreeReader {
             let output = child.stdout.take().ok_or(WorktreeError::GitUnavailable)?;
             let mut output = output.take((MAX_GIT_OUTPUT + 1) as u64);
             let mut bytes = Vec::new();
-            output.read_to_end(&mut bytes).await.map_err(|_| WorktreeError::GitFailed)?;
+            output
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|_| WorktreeError::GitFailed)?;
             if bytes.len() > MAX_GIT_OUTPUT {
                 return Err(WorktreeError::GitResponseTooLarge);
             }
-            if !child.wait().await.map_err(|_| WorktreeError::GitFailed)?.success() {
+            if !child
+                .wait()
+                .await
+                .map_err(|_| WorktreeError::GitFailed)?
+                .success()
+            {
                 return Err(WorktreeError::GitFailed);
             }
             Ok(bytes)
-        }).await.map_err(|_| WorktreeError::GitTimeout)?
+        })
+        .await
+        .map_err(|_| WorktreeError::GitTimeout)?
     }
 }
 
 fn git_line(output: &[u8]) -> Result<&str, WorktreeError> {
     let text = std::str::from_utf8(output).map_err(|_| WorktreeError::InvalidGitResponse)?;
-    let line = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n'))
+    let line = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
         .ok_or(WorktreeError::InvalidGitResponse)?;
     if line.is_empty() || line.chars().any(char::is_control) {
         return Err(WorktreeError::InvalidGitResponse);
@@ -202,7 +256,9 @@ fn git_line(output: &[u8]) -> Result<&str, WorktreeError> {
 
 fn valid_git_commit(revision: &str) -> bool {
     matches!(revision.len(), 40 | 64)
-        && revision.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && revision
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -299,8 +355,14 @@ impl LaunchPreview {
             root: &self.worktree.root,
             cwd: &self.cwd,
             start: desktop_program_preview(&self.launch, &mut redact),
-            status: self.status.as_ref().map(|program| desktop_program_preview(program, &mut redact)),
-            cleanup: self.cleanup.as_ref().map(|program| desktop_program_preview(program, &mut redact)),
+            status: self
+                .status
+                .as_ref()
+                .map(|program| desktop_program_preview(program, &mut redact)),
+            cleanup: self
+                .cleanup
+                .as_ref()
+                .map(|program| desktop_program_preview(program, &mut redact)),
         }
     }
 
@@ -315,7 +377,9 @@ impl LaunchPreview {
             start_arguments: self.launch.args.len(),
             has_status: self.status.is_some(),
             has_cleanup: self.cleanup.is_some(),
-            credential_references: self.environment.iter()
+            credential_references: self
+                .environment
+                .iter()
                 .filter(|entry| matches!(entry.value, EnvironmentSetting::CredentialRef(_)))
                 .count(),
         }
@@ -338,24 +402,38 @@ pub async fn preview(
     reader: &WorktreeReader,
     inputs: &LaunchInputs<'_>,
 ) -> Result<LaunchPreview, WorktreeError> {
-    if !valid_public_id(inputs.generation) || !valid_public_id(&inputs.binding.binding_id)
-        || !valid_public_id(&inputs.binding.source_id) || !valid_public_id(&inputs.binding.root_slot)
+    if !valid_public_id(inputs.generation)
+        || !valid_public_id(&inputs.binding.binding_id)
+        || !valid_public_id(&inputs.binding.source_id)
+        || !valid_public_id(&inputs.binding.root_slot)
     {
         return Err(WorktreeError::InvalidIdentity);
     }
     let environment = validate_environment(inputs.environment)?;
     let root = canonical_directory(&inputs.binding.local_root)?;
-    if !inputs.approved_root_anchors.iter().any(|anchor| {
-        canonical_directory(anchor).is_ok_and(|approved| root.starts_with(approved))
-    }) {
+    if !inputs
+        .approved_root_anchors
+        .iter()
+        .any(|anchor| canonical_directory(anchor).is_ok_and(|approved| root.starts_with(approved)))
+    {
         return Err(WorktreeError::PathNotApproved);
     }
     let cwd = resolve_cwd(&root, inputs.cwd)?;
     let launch = resolve_program(&root, inputs.launch, inputs.approved_executables)?;
-    let status = inputs.status.map(|program| resolve_program(&root, program, inputs.approved_executables)).transpose()?;
-    let cleanup = inputs.cleanup.map(|program| resolve_program(&root, program, inputs.approved_executables)).transpose()?;
-    let worktree = tokio::time::timeout(Duration::from_secs(12), reader.inspect(root, inputs.checkout))
-        .await.map_err(|_| WorktreeError::GitTimeout)??;
+    let status = inputs
+        .status
+        .map(|program| resolve_program(&root, program, inputs.approved_executables))
+        .transpose()?;
+    let cleanup = inputs
+        .cleanup
+        .map(|program| resolve_program(&root, program, inputs.approved_executables))
+        .transpose()?;
+    let worktree = tokio::time::timeout(
+        Duration::from_secs(12),
+        reader.inspect(root, inputs.checkout),
+    )
+    .await
+    .map_err(|_| WorktreeError::GitTimeout)??;
     Ok(LaunchPreview {
         worktree,
         binding_id: inputs.binding.binding_id.clone(),
@@ -364,7 +442,11 @@ pub async fn preview(
         config_revision: inputs.config_revision,
         generation: inputs.generation.to_owned(),
         exact_checkout: matches!(inputs.checkout, Checkout::ExactCleanCommit(_)),
-        cwd, launch, status, cleanup, environment,
+        cwd,
+        launch,
+        status,
+        cleanup,
+        environment,
     })
 }
 
@@ -378,11 +460,16 @@ pub async fn revalidate(
         return Err(WorktreeError::StalePreview);
     }
     let current = preview(reader, inputs).await?;
-    if prior.worktree != current.worktree || prior.binding_id != current.binding_id
-        || prior.source_id != current.source_id || prior.root_slot != current.root_slot
-        || prior.exact_checkout != current.exact_checkout || prior.cwd != current.cwd
-        || prior.launch != current.launch || prior.status != current.status
-        || prior.cleanup != current.cleanup || prior.environment != current.environment
+    if prior.worktree != current.worktree
+        || prior.binding_id != current.binding_id
+        || prior.source_id != current.source_id
+        || prior.root_slot != current.root_slot
+        || prior.exact_checkout != current.exact_checkout
+        || prior.cwd != current.cwd
+        || prior.launch != current.launch
+        || prior.status != current.status
+        || prior.cleanup != current.cleanup
+        || prior.environment != current.environment
     {
         return Err(WorktreeError::StalePreview);
     }
@@ -391,9 +478,13 @@ pub async fn revalidate(
     for entry in current.environment {
         let value = match entry.value {
             EnvironmentSetting::Value(value) => value,
-            EnvironmentSetting::CredentialRef(reference) => credential(&reference).ok_or(WorktreeError::MissingCredential)?,
+            EnvironmentSetting::CredentialRef(reference) => {
+                credential(&reference).ok_or(WorktreeError::MissingCredential)?
+            }
         };
-        bytes = bytes.saturating_add(entry.key.len()).saturating_add(value.len());
+        bytes = bytes
+            .saturating_add(entry.key.len())
+            .saturating_add(value.len());
         if bytes > MAX_PLAN_BYTES || !valid_native_value(&value) {
             return Err(WorktreeError::InvalidEnvironment);
         }
@@ -411,21 +502,27 @@ pub async fn revalidate(
 }
 
 fn valid_public_id(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 128 && value.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || b"._-".contains(&byte)
-    })
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
 fn safe_relative(path: &Path) -> bool {
     !path.as_os_str().is_empty()
-        && path.components().all(|part| matches!(part, Component::CurDir | Component::Normal(_)))
+        && path
+            .components()
+            .all(|part| matches!(part, Component::CurDir | Component::Normal(_)))
 }
 
 fn canonical_directory(directory: &Path) -> Result<PathBuf, WorktreeError> {
     if !directory.is_absolute() {
         return Err(WorktreeError::PathNotApproved);
     }
-    let path = directory.canonicalize().map_err(|_| WorktreeError::PathNotApproved)?;
+    let path = directory
+        .canonicalize()
+        .map_err(|_| WorktreeError::PathNotApproved)?;
     if !path.is_dir() {
         return Err(WorktreeError::PathNotApproved);
     }
@@ -443,9 +540,17 @@ fn resolve_cwd(root: &Path, path: &Path) -> Result<PathBuf, WorktreeError> {
     Ok(cwd)
 }
 
-fn resolve_program(root: &Path, program: &Program, approvals: &[PathBuf]) -> Result<Program, WorktreeError> {
+fn resolve_program(
+    root: &Path,
+    program: &Program,
+    approvals: &[PathBuf],
+) -> Result<Program, WorktreeError> {
     if program.args.len() > MAX_ARGUMENTS
-        || program.args.iter().try_fold(0usize, |size, arg| size.checked_add(arg.len())).is_none_or(|size| size > MAX_PLAN_BYTES)
+        || program
+            .args
+            .iter()
+            .try_fold(0usize, |size, arg| size.checked_add(arg.len()))
+            .is_none_or(|size| size > MAX_PLAN_BYTES)
     {
         return Err(WorktreeError::PlanTooLarge);
     }
@@ -461,16 +566,30 @@ fn resolve_program(root: &Path, program: &Program, approvals: &[PathBuf]) -> Res
         }
         root.join(&program.executable)
     };
-    let executable = executable.canonicalize().map_err(|_| WorktreeError::InvalidProgram)?;
-    if !executable.is_file() || (explicit && !approvals.iter().any(|path| {
-        path.is_absolute() && path.canonicalize().is_ok_and(|approved| approved == executable)
-    })) || (!explicit && !executable.starts_with(root)) {
+    let executable = executable
+        .canonicalize()
+        .map_err(|_| WorktreeError::InvalidProgram)?;
+    if !executable.is_file()
+        || (explicit
+            && !approvals.iter().any(|path| {
+                path.is_absolute()
+                    && path
+                        .canonicalize()
+                        .is_ok_and(|approved| approved == executable)
+            }))
+        || (!explicit && !executable.starts_with(root))
+    {
         return Err(WorktreeError::PathNotApproved);
     }
-    Ok(Program { executable, args: program.args.clone() })
+    Ok(Program {
+        executable,
+        args: program.args.clone(),
+    })
 }
 
-fn validate_environment(entries: &[EnvironmentEntry]) -> Result<Vec<EnvironmentEntry>, WorktreeError> {
+fn validate_environment(
+    entries: &[EnvironmentEntry],
+) -> Result<Vec<EnvironmentEntry>, WorktreeError> {
     if entries.len() > MAX_ARGUMENTS {
         return Err(WorktreeError::PlanTooLarge);
     }
@@ -479,21 +598,29 @@ fn validate_environment(entries: &[EnvironmentEntry]) -> Result<Vec<EnvironmentE
     for entry in entries {
         let mut key_bytes = entry.key.bytes();
         if entry.key.len() > 128
-            || !key_bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+            || !key_bytes
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
             || !key_bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
         {
             return Err(WorktreeError::InvalidEnvironment);
         }
         let size = match &entry.value {
             EnvironmentSetting::Value(value) if valid_native_value(value) => value.len(),
-            EnvironmentSetting::CredentialRef(reference) if valid_public_id(reference) => reference.len(),
+            EnvironmentSetting::CredentialRef(reference) if valid_public_id(reference) => {
+                reference.len()
+            }
             _ => return Err(WorktreeError::InvalidEnvironment),
         };
         bytes = bytes.saturating_add(entry.key.len()).saturating_add(size);
         if bytes > MAX_PLAN_BYTES {
             return Err(WorktreeError::PlanTooLarge);
         }
-        let key = if cfg!(windows) { entry.key.to_ascii_uppercase() } else { entry.key.clone() };
+        let key = if cfg!(windows) {
+            entry.key.to_ascii_uppercase()
+        } else {
+            entry.key.clone()
+        };
         if keys.insert(key, entry.clone()).is_some() {
             return Err(WorktreeError::InvalidEnvironment);
         }
@@ -520,15 +647,31 @@ mod tests {
             }
         }
         let bindings = [binding("usual", "api"), binding("custom", "worker")];
-        let selected = select_binding(BindingSelection {
-            root_slot: "source", source_id: "api", explicit: None,
-            recipe_default: Some("usual"), service_default: Some("custom"),
-        }, &bindings).unwrap();
+        let selected = select_binding(
+            BindingSelection {
+                root_slot: "source",
+                source_id: "api",
+                explicit: None,
+                recipe_default: Some("usual"),
+                service_default: Some("custom"),
+            },
+            &bindings,
+        )
+        .unwrap();
         assert_eq!(selected.binding_id, "usual");
-        assert!(matches!(select_binding(BindingSelection {
-            root_slot: "source", source_id: "api", explicit: Some("custom"),
-            recipe_default: Some("usual"), service_default: None,
-        }, &bindings), Err(WorktreeError::WrongSource)));
+        assert!(matches!(
+            select_binding(
+                BindingSelection {
+                    root_slot: "source",
+                    source_id: "api",
+                    explicit: Some("custom"),
+                    recipe_default: Some("usual"),
+                    service_default: None,
+                },
+                &bindings
+            ),
+            Err(WorktreeError::WrongSource)
+        ));
     }
 
     #[test]
@@ -615,32 +758,68 @@ esac
         let reader = WorktreeReader::new(fixture.0.join("git-fixture")).unwrap();
         let binding = fixture.binding();
         let roots = [fixture.0.clone()];
-        let program = Program { executable: "launch".into(), args: vec!["--fixture".into()] };
+        let program = Program {
+            executable: "launch".into(),
+            args: vec!["--fixture".into()],
+        };
         let environment = [EnvironmentEntry {
             key: "APP_TOKEN".into(),
             value: EnvironmentSetting::CredentialRef("fixture-token".into()),
         }];
         let mut inputs = LaunchInputs {
-            binding: &binding, approved_root_anchors: &roots, approved_executables: &[],
-            cwd: Path::new("."), checkout: Checkout::Current,
-            launch: &program, status: None, cleanup: None, environment: &environment,
-            config_revision: 7, generation: "generation-1",
+            binding: &binding,
+            approved_root_anchors: &roots,
+            approved_executables: &[],
+            cwd: Path::new("."),
+            checkout: Checkout::Current,
+            launch: &program,
+            status: None,
+            cleanup: None,
+            environment: &environment,
+            config_revision: 7,
+            generation: "generation-1",
         };
         let inspected = preview(&reader, &inputs).await.unwrap();
         assert_eq!(inspected.review().revision, BEFORE);
         assert_eq!(inspected.review().credential_references, 1);
-        assert!(matches!(revalidate(&inspected, &reader, &inputs, |_| None).await, Err(WorktreeError::MissingCredential)));
-        let admitted = revalidate(&inspected, &reader, &inputs, |_| Some("synthetic".into())).await.unwrap();
-        assert_eq!(admitted.environment["APP_TOKEN"].as_os_str(), OsStr::new("synthetic"));
-        assert_eq!(inspected.desktop_review(|_| "[redacted]".into()).start.arguments, ["[redacted]"]);
+        assert!(matches!(
+            revalidate(&inspected, &reader, &inputs, |_| None).await,
+            Err(WorktreeError::MissingCredential)
+        ));
+        let admitted = revalidate(&inspected, &reader, &inputs, |_| Some("synthetic".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            admitted.environment["APP_TOKEN"].as_os_str(),
+            OsStr::new("synthetic")
+        );
+        assert_eq!(
+            inspected
+                .desktop_review(|_| "[redacted]".into())
+                .start
+                .arguments,
+            ["[redacted]"]
+        );
         std::fs::write(binding.local_root.join("fixture-revision"), AFTER).unwrap();
-        assert!(matches!(revalidate(&inspected, &reader, &inputs, |_| None).await, Err(WorktreeError::StalePreview)));
+        assert!(matches!(
+            revalidate(&inspected, &reader, &inputs, |_| None).await,
+            Err(WorktreeError::StalePreview)
+        ));
         inputs.checkout = Checkout::ExactCleanCommit(BEFORE);
-        assert!(matches!(preview(&reader, &inputs).await, Err(WorktreeError::RevisionMismatch)));
+        assert!(matches!(
+            preview(&reader, &inputs).await,
+            Err(WorktreeError::RevisionMismatch)
+        ));
         inputs.checkout = Checkout::ExactCleanCommit(AFTER);
         std::fs::write(binding.local_root.join("fixture-dirty"), []).unwrap();
-        assert!(matches!(preview(&reader, &inputs).await, Err(WorktreeError::DirtyWorktree)));
+        assert!(matches!(
+            preview(&reader, &inputs).await,
+            Err(WorktreeError::DirtyWorktree)
+        ));
         std::fs::write(binding.local_root.join("fixture-filter"), []).unwrap();
-        assert!(matches!(preview(&reader, &inputs).await, Err(WorktreeError::UnsupportedGitFilter)));
+        assert!(matches!(
+            preview(&reader, &inputs).await,
+            Err(WorktreeError::UnsupportedGitFilter)
+        ));
     }
 }

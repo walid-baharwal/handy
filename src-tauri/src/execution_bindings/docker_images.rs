@@ -235,14 +235,16 @@ impl LocalDockerImages {
         &self,
         arguments: &[&str],
     ) -> Result<(Vec<u8>, Vec<u8>), DockerReadError> {
-        self.cli.capture(
-            ["--host", self.endpoint.as_str()]
-                .into_iter()
-                .chain(arguments.iter().copied())
-                .map(OsString::from),
-            self.cli.deadline,
-            true,
-        ).await
+        self.cli
+            .capture(
+                ["--host", self.endpoint.as_str()]
+                    .into_iter()
+                    .chain(arguments.iter().copied())
+                    .map(OsString::from),
+                self.cli.deadline,
+                true,
+            )
+            .await
     }
 
     pub(crate) async fn inspect_reference(
@@ -271,7 +273,9 @@ impl DockerCli {
         arguments: impl IntoIterator<Item = OsString>,
         deadline: Duration,
     ) -> Result<Vec<u8>, DockerReadError> {
-        self.capture(arguments, deadline, false).await.map(|(stdout, _)| stdout)
+        self.capture(arguments, deadline, false)
+            .await
+            .map(|(stdout, _)| stdout)
     }
 
     async fn capture(
@@ -288,7 +292,11 @@ impl DockerCli {
             .arg(&self.config)
             .args(arguments)
             .stdin(Stdio::null())
-            .stderr(if capture_stderr { Stdio::piped() } else { Stdio::null() })
+            .stderr(if capture_stderr {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(windows)]
@@ -301,7 +309,8 @@ impl DockerCli {
             let mut child = command.spawn().map_err(|_| DockerReadError::LaunchFailed)?;
             let stdout = child.stdout.take().ok_or(DockerReadError::LaunchFailed)?;
             let stderr = child.stderr.take();
-            let (stdout, stderr) = tokio::try_join!(read_cli_output(Some(stdout)), read_cli_output(stderr))?;
+            let (stdout, stderr) =
+                tokio::try_join!(read_cli_output(Some(stdout)), read_cli_output(stderr))?;
             if stdout.len() + stderr.len() > OUTPUT_LIMIT {
                 return Err(DockerReadError::OutputLimit);
             }
@@ -327,7 +336,10 @@ async fn read_cli_output(
     };
     let mut stream = stream.take((OUTPUT_LIMIT + 1) as u64);
     let mut bytes = Vec::new();
-    stream.read_to_end(&mut bytes).await.map_err(|_| DockerReadError::CommandFailed)?;
+    stream
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| DockerReadError::CommandFailed)?;
     if bytes.len() > OUTPUT_LIMIT {
         return Err(DockerReadError::OutputLimit);
     }
@@ -460,7 +472,9 @@ mod tests {
     #[cfg(unix)]
     mod fixtures {
         use super::*;
-        use crate::execution_bindings::image_source::{resolve_selected, ImageSelection, LaunchImage, Provenance};
+        use crate::execution_bindings::image_source::{
+            resolve_selected, ImageSelection, LaunchImage, Provenance,
+        };
         use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::{AtomicU64, Ordering};
 
