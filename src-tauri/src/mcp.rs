@@ -4,6 +4,9 @@ mod automation;
 use crate::application::{Actor, AppError, HandyApplication, LogRequest, OperationRequest};
 use crate::bindings::BindingOperationRequest;
 use crate::definitions::{DefinitionApplyRequest, DefinitionChange, DefinitionKind};
+use crate::execution_bindings::image_catalog_app::{
+    ImageCatalogRequest, ImagePreviewRequest, ImageSwitchRequest,
+};
 use crate::instance::DEFAULT_LAB_ID;
 use rmcp::{
     model::*,
@@ -48,6 +51,22 @@ struct DefinitionInspect {
 fn typed_input<T: serde::de::DeserializeOwned>(arguments: Value) -> Result<T, AppError> {
     serde_json::from_value(arguments)
         .map_err(|_| AppError::new("INVALID_ARGUMENTS", "Provide a valid tool argument object"))
+}
+
+fn image_input<T: serde::de::DeserializeOwned>(
+    arguments: Value,
+    fields: &[&str],
+) -> Result<T, AppError> {
+    if arguments
+        .as_object()
+        .is_some_and(|object| object.keys().any(|field| !fields.contains(&field.as_str())))
+    {
+        return Err(AppError::new(
+            "INVALID_ARGUMENTS",
+            "Unsupported image argument",
+        ));
+    }
+    typed_input(arguments)
 }
 
 fn typed_result<T: serde::Serialize>(result: T) -> Result<Value, AppError> {
@@ -252,6 +271,66 @@ impl HandyMcp {
                     self.app.runtime.environment.project_agent(&mut result);
                     result
                 }
+                "handy_image_list" | "handy_image_refresh" => {
+                    let request: ImageCatalogRequest = image_input(
+                        arguments,
+                        &[
+                            "labId",
+                            "serviceId",
+                            "sourceId",
+                            "pullRequest",
+                            "commit",
+                            "cursor",
+                            "limit",
+                        ],
+                    )?;
+                    let page = if name == "handy_image_refresh" {
+                        let page = self.app.refresh_images(request).await?;
+                        self.access.with_authorized(&self.generation, || Ok(()))?;
+                        page
+                    } else {
+                        self.app.list_images(request)?
+                    };
+                    let mut result = json!({"sessionId":self.app.changes.session_id,"data":page});
+                    self.app.runtime.environment.project_agent(&mut result);
+                    result
+                }
+                "handy_image_preview" => {
+                    let request: ImagePreviewRequest = image_input(
+                        arguments,
+                        &[
+                            "labId",
+                            "serviceId",
+                            "candidateId",
+                            "restore",
+                            "pullRequested",
+                            "expectedSessionId",
+                        ],
+                    )?;
+                    let preview = self
+                        .app
+                        .preview_image_switch(request, self.actor.clone())
+                        .await?;
+                    self.access.with_authorized(&self.generation, || Ok(()))?;
+                    let mut result =
+                        json!({"sessionId":self.app.changes.session_id,"data":preview});
+                    self.app.runtime.environment.project_agent(&mut result);
+                    result
+                }
+                "handy_image_switch" | "handy_image_restore" => {
+                    let request: ImageSwitchRequest =
+                        image_input(arguments, &["previewId", "expectedSessionId", "requestId"])?;
+                    let receipt = self.access.with_authorized(&self.generation, || {
+                        self.app.admit_image_operation(
+                            request,
+                            self.actor.clone(),
+                            name == "handy_image_restore",
+                        )
+                    })?;
+                    let mut result = typed_result(receipt)?;
+                    self.app.runtime.environment.project_agent(&mut result);
+                    result
+                }
                 "handy_operation" => {
                     let id = arguments.get("id").and_then(Value::as_str).ok_or_else(|| {
                         AppError::new(
@@ -357,7 +436,25 @@ pub fn tools() -> Vec<Tool> {
         }
         schema
     };
+    let image_list = json!({"type":"object","properties":{
+        "labId":{"type":"string"},"serviceId":{"type":"string"},"sourceId":{"type":"string"},
+        "pullRequest":{"type":"integer","minimum":1},"commit":{"type":"string"},
+        "cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200}
+    },"required":["labId","serviceId"],"additionalProperties":false});
+    let image_preview = json!({"type":"object","properties":{
+        "labId":{"type":"string"},"serviceId":{"type":"string"},"candidateId":{"type":"string"},
+        "restore":{"type":"boolean"},"pullRequested":{"type":"boolean"},"expectedSessionId":{"type":"string","format":"uuid"}
+    },"required":["labId","serviceId","expectedSessionId"],"additionalProperties":false});
+    let image_mutation = json!({"type":"object","properties":{
+        "previewId":{"type":"string","format":"uuid"},"expectedSessionId":{"type":"string","format":"uuid"},
+        "requestId":{"type":"string","format":"uuid"}
+    },"required":["previewId","expectedSessionId","requestId"],"additionalProperties":false});
     [
+        ("handy_image_list", "List a cached page of image candidates for one lab service.", image_list.clone(), true),
+        ("handy_image_refresh", "Explicitly refresh the image catalog from approved sources for one lab service.", image_list, true),
+        ("handy_image_preview", "Preview one candidate or the previous selection. A pull requires explicit pullRequested consent.", image_preview, true),
+        ("handy_image_switch", "Apply the exact previewed image selection to one service instance.", image_mutation.clone(), false),
+        ("handy_image_restore", "Apply an explicit preview of one service instance's previous image selection.", image_mutation, false),
         ("handy_list_bindings", "List approved binding metadata without private paths or credentials.", binding_list, true),
         ("handy_binding_inspect", "Inspect sanitized binding metadata in the selected lab.", binding_inspect, true),
         ("handy_binding_preview", "Preview a worktree switch or restart and report ownership or preflight blockers. Does not stop or launch any service.", binding_preview, true),
@@ -386,7 +483,7 @@ pub fn tools() -> Vec<Tool> {
         },"additionalProperties":false}), true),
     ].into_iter().map(|(name, description, schema, read_only)| {
         Tool::new(name, description, Arc::new(schema.as_object().unwrap().clone()))
-            .with_annotations(ToolAnnotations::new().read_only(read_only).idempotent(!matches!(name, "handy_definition_preview" | "handy_binding_preview")).destructive(!read_only).open_world(!read_only))
+            .with_annotations(ToolAnnotations::new().read_only(read_only).idempotent(!matches!(name, "handy_definition_preview" | "handy_binding_preview" | "handy_image_preview")).destructive(!read_only).open_world(!read_only))
     }).collect()
 }
 

@@ -1,3 +1,7 @@
+#[path = "image_catalog_bridge.rs"]
+mod image_catalog_bridge;
+pub use image_catalog_bridge::ContainerBinding;
+use image_catalog_bridge::{DurableImageIntent, ImageOperations};
 use crate::bindings::{
     binding_error, BindingChangeRequest, BindingOperationRequest, BindingSwitchPreview,
     BindingView, WorktreeBinding, WorktreeEvidence,
@@ -104,6 +108,8 @@ struct OriginalIntent {
     lab_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binding: Option<BindingOperationRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image: Option<DurableImageIntent>,
 }
 
 impl OriginalIntent {
@@ -116,6 +122,7 @@ impl OriginalIntent {
             expected_session_id: request.expected_session_id.clone(),
             lab_id: lab_id.into(),
             binding: None,
+            image: None,
         }
     }
 }
@@ -252,6 +259,7 @@ struct PendingBinding {
 }
 
 struct Data {
+    image_operations: ImageOperations,
     config: Config,
     config_revision: u64,
     definitions: DefinitionDocument,
@@ -414,6 +422,7 @@ impl HandyApplication {
         );
         let app = Arc::new(Self {
             data: Mutex::new(Data {
+                image_operations: ImageOperations::default(),
                 config: loaded.document.compatibility_view(),
                 config_revision: revision,
                 definitions: loaded.document,
@@ -1206,6 +1215,10 @@ impl HandyApplication {
             self.checkpoint(&mut data, &operation);
             data.config.clone()
         };
+        if let Some(image) = operation.original_intent.as_ref().and_then(|intent| intent.image.clone()) {
+            self.execute_image_operation(&mut operation, image).await;
+            return;
+        }
         if matches!(operation.action, Action::Restart | Action::Switch) {
             let plan = self
                 .data
@@ -1238,6 +1251,9 @@ impl HandyApplication {
                     .service_ids
                     .iter()
                     .filter_map(|id| {
+                        if data.definitions.local.containers.contains_key(id) {
+                            return None;
+                        }
                         let key = InstanceKey::new(&operation.lab_id, id);
                         let slot = &data.definitions.definitions.services[id].root_slot;
                         data.binding_overrides
@@ -1291,7 +1307,20 @@ impl HandyApplication {
                 None
             };
             let outcome = if operation.action == Action::Start {
-                let started = if let Some((settings, revision)) = worktrees.remove(id) {
+                let started = if let Some(container) = self.prepare_container_start(&operation.lab_id, id).await {
+                    match container {
+                        Ok((engine, prepared, artifact)) => {
+                            let started = self.runtime.launch_container(
+                                &instance, engine, prepared, self.runtime.environment.clone(),
+                            ).await;
+                            if matches!(&started, Ok(StartDisposition::Managed)) {
+                                self.record_started_image(&operation.lab_id, id, artifact);
+                            }
+                            started
+                        }
+                        Err(error) => Err(error.message),
+                    }
+                } else if let Some((settings, revision)) = worktrees.remove(id) {
                     self.runtime
                         .start_with_settings(&instance, settings, revision, false)
                         .await
@@ -2043,6 +2072,7 @@ impl HandyApplication {
                 expected_session_id: request.expected_session_id.clone(),
                 lab_id: key.lab_id().into(),
                 binding: Some(request.clone()),
+                image: None,
             }),
         };
         let receipt = self.admit_operation(&mut data, operation, None)?;
@@ -2975,6 +3005,9 @@ fn resolve_operation_target(config: &Config, target: &TargetRef) -> Result<Vec<S
 }
 
 fn execution_changed(old: &DefinitionDocument, next: &DefinitionDocument, id: &str) -> bool {
+    if old.local.containers.get(id) != next.local.containers.get(id) {
+        return true;
+    }
     let old_service = old.definitions.services.get(id);
     let next_service = next.definitions.services.get(id);
     old.local.execution.get(id) != next.local.execution.get(id)

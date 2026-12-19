@@ -28,6 +28,7 @@ export function ProjectsView(
     pendingTrust: ReadonlySet<string>;
     onReviewTrust: (id: string) => void;
     onBindings: (id: string) => void;
+    onVersions: (id: string) => void;
   },
 ) {
   const projects = Object.values(props.config.projects);
@@ -97,7 +98,8 @@ export function ProjectsView(
                         </div>
                       </th>
                       <td>
-                        {commands.length} service{commands.length === 1 ? "" : "s"}
+                        {commands.length} service
+                        {commands.length === 1 ? "" : "s"}
                       </td>
                       <td>
                         <Status label={state} />
@@ -173,6 +175,7 @@ export function ProjectsView(
                                 Logs
                               </button>
                               <button onClick={() => props.onBindings(command.id)}>Bindings</button>
+                              <button onClick={() => props.onVersions(command.id)}>Versions</button>
                               {props.pendingTrust.has(command.id) ? (
                                 <button onClick={() => props.onReviewTrust(command.id)}>
                                   Review execution
@@ -180,7 +183,12 @@ export function ProjectsView(
                               ) : stoppable ? (
                                 <button
                                   className="stop"
-                                  onClick={() => props.onStop({ kind: "command", id: command.id })}
+                                  onClick={() =>
+                                    props.onStop({
+                                      kind: "command",
+                                      id: command.id,
+                                    })
+                                  }
                                 >
                                   Stop
                                 </button>
@@ -188,7 +196,12 @@ export function ProjectsView(
                                 <button disabled>Running outside Handy</button>
                               ) : (
                                 <button
-                                  onClick={() => props.onRun({ kind: "command", id: command.id })}
+                                  onClick={() =>
+                                    props.onRun({
+                                      kind: "command",
+                                      id: command.id,
+                                    })
+                                  }
                                 >
                                   Run
                                 </button>
@@ -415,7 +428,11 @@ export function ProjectEditor({
                       className="mono-input"
                       value={command.command}
                       onChange={(event) =>
-                        setCommands(updateAt(commands, index, { command: event.target.value }))
+                        setCommands(
+                          updateAt(commands, index, {
+                            command: event.target.value,
+                          }),
+                        )
                       }
                       placeholder="pnpm dev"
                     />
@@ -424,7 +441,11 @@ export function ProjectEditor({
                         aria-label="Working directory"
                         value={command.cwd}
                         onChange={(event) =>
-                          setCommands(updateAt(commands, index, { cwd: event.target.value }))
+                          setCommands(
+                            updateAt(commands, index, {
+                              cwd: event.target.value,
+                            }),
+                          )
                         }
                         placeholder="Relative directory (.)"
                       />

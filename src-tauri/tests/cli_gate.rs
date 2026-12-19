@@ -386,3 +386,46 @@ async fn binding_switch_requires_a_preview_before_connecting() {
     .await;
     assert_eq!(unavailable["error"]["code"], "HANDY_UNAVAILABLE");
 }
+
+#[tokio::test]
+async fn image_preview_requires_one_intent_before_connecting() {
+    let profile = TempProfile::new();
+    let absent = profile.0.join("absent connection.json");
+    let ambiguous = machine(
+        &absent,
+        &[
+            "images",
+            "preview",
+            "--service",
+            "fixture-service",
+            "--candidate",
+            "image-candidate",
+            "--restore",
+            "--json",
+        ],
+        2,
+    )
+    .await;
+    assert_eq!(ambiguous["error"]["code"], "INVALID_ARGUMENTS");
+    assert!(ambiguous["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("--candidate or --restore"));
+
+    let explicit = machine(
+        &absent,
+        &[
+            "images",
+            "preview",
+            "--service",
+            "fixture-service",
+            "--candidate",
+            "image-candidate",
+            "--allow-pull",
+            "--json",
+        ],
+        3,
+    )
+    .await;
+    assert_eq!(explicit["error"]["code"], "HANDY_UNAVAILABLE");
+}

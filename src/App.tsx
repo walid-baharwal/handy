@@ -4,6 +4,7 @@ import { NavButton } from "./components/ui";
 import { BindingPicker } from "./features/bindings";
 import { TrustReview } from "./features/definitions/trust";
 import { GroupEditor, GroupsView } from "./features/groups";
+import { VersionPicker } from "./features/images";
 import { ProjectEditor, ProjectsView } from "./features/projects";
 import { RunningView } from "./features/running";
 import {
@@ -30,7 +31,12 @@ import type {
 
 type View = "projects" | "groups" | "running";
 
-const emptyConfig: Config = { schemaVersion: 1, projects: {}, commands: {}, groups: {} };
+const emptyConfig: Config = {
+  schemaVersion: 1,
+  projects: {},
+  commands: {},
+  groups: {},
+};
 const liveStatuses: ProcessStatus[] = ["starting", "running", "stopping"];
 
 function operationInProgress(operation: Operation) {
@@ -49,6 +55,7 @@ export default function App() {
   const [groupEditor, setGroupEditor] = useState<Group | "new" | null>(null);
   const [trustReview, setTrustReview] = useState<string | null>(null);
   const [bindingServiceId, setBindingServiceId] = useState<string | null>(null);
+  const [versionServiceId, setVersionServiceId] = useState<string | null>(null);
   const [pendingTrust, setPendingTrust] = useState<ReadonlySet<string>>(new Set());
   const [selectedLog, setSelectedLog] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -59,7 +66,10 @@ export default function App() {
   const [editorRevision, setEditorRevision] = useState(1);
   const [activations, setActivations] = useState<Activation[]>([]);
   const [operations, setOperations] = useState<Operation[]>([]);
-  const [mcp, setMcp] = useState<ConnectionStatus>({ enabled: false, connectionFile: "" });
+  const [mcp, setMcp] = useState<ConnectionStatus>({
+    enabled: false,
+    connectionFile: "",
+  });
   const [mcpBusy, setMcpBusy] = useState(false);
 
   useEffect(() => {
@@ -453,6 +463,7 @@ export default function App() {
             pendingTrust={pendingTrust}
             onReviewTrust={setTrustReview}
             onBindings={setBindingServiceId}
+            onVersions={setVersionServiceId}
             onLogs={(id) => {
               setSelectedLog(id);
               setView("running");
@@ -546,6 +557,15 @@ export default function App() {
           configRevision={configRevision}
           sessionId={sessionId}
           onClose={() => setBindingServiceId(null)}
+        />
+      )}
+      {versionServiceId && config.commands[versionServiceId] && (
+        <VersionPicker
+          key={versionServiceId}
+          command={config.commands[versionServiceId]}
+          runtime={runtimeByInstance.get(instanceId(DEFAULT_LAB_ID, versionServiceId))}
+          sessionId={sessionId}
+          onClose={() => setVersionServiceId(null)}
         />
       )}
     </div>

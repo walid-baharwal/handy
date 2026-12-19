@@ -32,7 +32,7 @@ impl From<DockerReadError> for LifecycleError {
 }
 
 /// Produced only by preflight against the caller's explicitly selected image.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedImage {
     id: String,
     platform: String,
@@ -40,10 +40,31 @@ pub struct PreparedImage {
     compose: Option<ComposeIdentity>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct ComposeIdentity {
     project: String,
     service: String,
+}
+
+impl PreparedImage {
+    pub fn image_id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn platform(&self) -> &str {
+        &self.platform
+    }
+}
+
+/// Returned by a run acknowledgement with an exact ID. Cleanup must still
+/// confirm all backend facts before applying any effect.
+#[derive(Debug, Eq, PartialEq)]
+pub struct PendingContainerClaim(ContainerClaim);
+
+impl PendingContainerClaim {
+    pub fn runtime_id(&self) -> &str {
+        self.0.runtime_id()
+    }
 }
 
 /// Authority for one exact container returned by a successful typed launch.
@@ -82,6 +103,7 @@ pub enum LaunchFailure {
         error: LifecycleError,
         generation: String,
         container_id: Option<String>,
+        pending: Option<PendingContainerClaim>,
     },
 }
 
@@ -263,13 +285,13 @@ impl<'a> DockerLifecycle<'a> {
             Ok(container) if container.state.running => Ok(claim),
             Ok(_) => {
                 if let Err(error) = self.stop(&claim).await {
-                    return Err(unconfirmed(error, generation, Some(claim.id)));
+                    return Err(unconfirmed(error, generation, Some(claim)));
                 }
                 Err(LaunchFailure::Safe(
                     LifecycleError::ExitedBeforeAcknowledgement,
                 ))
             }
-            Err(error) => Err(unconfirmed(error, generation, Some(claim.id))),
+            Err(error) => Err(unconfirmed(error, generation, Some(claim))),
         }
     }
 
@@ -291,6 +313,10 @@ impl<'a> DockerLifecycle<'a> {
         Ok(self.docker.run_capture_streams(&[
             "container", "logs", "--tail", &tail.to_string(), "--", &claim.id,
         ]).await?)
+    }
+
+    pub async fn cleanup_pending(&self, claim: &PendingContainerClaim) -> Result<(), LifecycleError> {
+        self.stop(&claim.0).await
     }
 
     pub async fn stop(&self, claim: &ContainerClaim) -> Result<(), LifecycleError> {
@@ -413,12 +439,13 @@ impl<'a> DockerLifecycle<'a> {
 fn unconfirmed(
     error: LifecycleError,
     generation: &str,
-    container_id: Option<String>,
+    claim: Option<ContainerClaim>,
 ) -> LaunchFailure {
     LaunchFailure::Unconfirmed {
         error,
         generation: generation.into(),
-        container_id,
+        container_id: claim.as_ref().map(|claim| claim.id.clone()),
+        pending: claim.map(PendingContainerClaim),
     }
 }
 

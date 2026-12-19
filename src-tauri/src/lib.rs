@@ -44,6 +44,10 @@ mod desktop {
         DefinitionApplied, DefinitionApplyRequest, DefinitionPreview, DefinitionTrustReview,
         DesktopServiceChange,
     };
+    use crate::execution_bindings::image_catalog_app::{
+        ImageCandidatePage, ImageCatalogRequest, ImagePreviewRequest, ImageSwitchRequest,
+        ImageVersionPreview,
+    };
     use crate::ipc::{ConnectionStatus, LocalEndpoint};
     use crate::model::{Config, Group, HandyCommand, Project, TargetRef};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -141,6 +145,44 @@ mod desktop {
             .core
             .submit_binding_operation(request, Actor::desktop())
             .await
+    }
+
+    #[tauri::command]
+    fn list_image_candidates(
+        request: ImageCatalogRequest,
+        state: State<'_, AppState>,
+    ) -> Result<ImageCandidatePage, AppError> {
+        state.core.list_images(request)
+    }
+
+    #[tauri::command]
+    async fn refresh_image_candidates(
+        request: ImageCatalogRequest,
+        state: State<'_, AppState>,
+    ) -> Result<ImageCandidatePage, AppError> {
+        state.core.refresh_images(request).await
+    }
+
+    #[tauri::command]
+    async fn preview_image_version(
+        request: ImagePreviewRequest,
+        state: State<'_, AppState>,
+    ) -> Result<ImageVersionPreview, AppError> {
+        state
+            .core
+            .preview_image_switch(request, Actor::desktop())
+            .await
+    }
+
+    #[tauri::command]
+    fn apply_image_version(
+        request: ImageSwitchRequest,
+        restoring: bool,
+        state: State<'_, AppState>,
+    ) -> Result<Operation, AppError> {
+        state
+            .core
+            .admit_image_operation(request, Actor::desktop(), restoring)
     }
 
     #[tauri::command]
@@ -398,6 +440,10 @@ mod desktop {
                 preview_binding_change,
                 preview_binding_switch,
                 submit_binding_operation,
+                list_image_candidates,
+                refresh_image_candidates,
+                preview_image_version,
+                apply_image_version,
                 preview_desktop_project,
                 preview_desktop_recipe,
                 apply_definition,

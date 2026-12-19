@@ -1,0 +1,469 @@
+use super::{
+    InstanceKey, LogStream, ProcessStatus, ReleaseGuard, RuntimeManager, StartDisposition,
+};
+use crate::execution_bindings::docker_images::LocalDockerImages;
+use crate::execution_bindings::docker_lifecycle::{
+    ContainerClaim, DockerLifecycle, LaunchFailure, PendingContainerClaim, PreparedImage,
+};
+use crate::security::Environment;
+use serde::Serialize;
+use std::sync::{Arc, Mutex, Weak};
+use tokio::time::{sleep, Duration};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub(crate) struct ContainerLaunchSettings {
+    pub(crate) docker: Arc<LocalDockerImages>,
+    pub(crate) prepared: PreparedImage,
+    pub(crate) environment: Arc<Environment>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerEvidence {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
+    pub image_id: String,
+    pub platform: String,
+    pub verified: bool,
+}
+
+#[derive(Clone)]
+enum Authority {
+    Verified(Arc<ContainerClaim>),
+    Pending(Arc<PendingContainerClaim>),
+    Unconfirmed,
+}
+
+#[derive(Clone)]
+pub(super) struct ContainerRuntime {
+    pub(super) generation: Uuid,
+    settings: ContainerLaunchSettings,
+    authority: Authority,
+    verified: bool,
+    tails: Arc<Mutex<ContainerTails>>,
+}
+
+#[derive(Default)]
+struct ContainerTails {
+    stdout: Vec<String>,
+    stderr: Vec<String>,
+}
+
+impl ContainerRuntime {
+    pub(super) fn evidence(&self) -> ContainerEvidence {
+        let runtime_id = match &self.authority {
+            Authority::Verified(claim) => Some(claim.runtime_id().to_owned()),
+            Authority::Pending(claim) => Some(claim.runtime_id().to_owned()),
+            Authority::Unconfirmed => None,
+        };
+        ContainerEvidence {
+            runtime_id,
+            image_id: self.settings.prepared.image_id().to_owned(),
+            platform: self.settings.prepared.platform().to_owned(),
+            verified: self.verified,
+        }
+    }
+}
+
+impl RuntimeManager {
+    pub(crate) fn frozen_container(&self, key: &InstanceKey) -> Option<ContainerLaunchSettings> {
+        self.state
+            .lock()
+            .unwrap()
+            .containers
+            .get(key)
+            .and_then(|container| {
+                if matches!(container.authority, Authority::Verified(_)) {
+                    Some(container.settings.clone())
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub(crate) async fn launch_container(
+        self: &Arc<Self>,
+        key: &InstanceKey,
+        docker: Arc<LocalDockerImages>,
+        prepared: PreparedImage,
+        environment: Arc<Environment>,
+    ) -> Result<StartDisposition, String> {
+        let generation = Uuid::new_v4();
+        let existing = {
+            let mut state = self.state.lock().unwrap();
+            if state.releasing.contains(key) {
+                return Err("INSTANCE_BUSY: another operation is changing this instance".into());
+            }
+            let existing = state.containers.get(key).cloned();
+            if existing.is_none()
+                && (state.launches.contains_key(key)
+                    || state.controls.contains_key(key)
+                    || state.cleanup.contains_key(key)
+                    || state
+                        .entries
+                        .get(key)
+                        .is_some_and(|entry| entry.status == ProcessStatus::Running))
+            {
+                return Err("INSTANCE_CONFLICT: the instance already uses another backend".into());
+            }
+            state.releasing.insert(key.clone());
+            state.invalidate_probes(key);
+            if existing.is_none() {
+                self.set_status(
+                    &mut state,
+                    key,
+                    Some(generation),
+                    ProcessStatus::Starting,
+                    None,
+                );
+            }
+            existing
+        };
+        let _guard = ReleaseGuard { runtime: self, key };
+        let lifecycle = DockerLifecycle::new(&docker);
+        if let Some(existing) = existing {
+            if !Arc::ptr_eq(&existing.settings.docker, &docker)
+                || existing.settings.prepared != prepared
+                || existing.settings.environment.values != environment.values
+            {
+                return Err(
+                    "INSTANCE_CONFLICT: the running instance uses a different Docker selection"
+                        .into(),
+                );
+            }
+            let Authority::Verified(claim) = existing.authority else {
+                return Err("CLEANUP_PENDING: Docker launch ownership is unresolved".into());
+            };
+            return match lifecycle.is_running(&claim).await {
+                Ok(true) => Ok(StartDisposition::Managed),
+                Ok(false) => Err(
+                    "CLEANUP_PENDING: release the stopped container before starting it again"
+                        .into(),
+                ),
+                Err(_) => Err(
+                    "DOCKER_IDENTITY_UNVERIFIED: the existing claim could not be revalidated"
+                        .into(),
+                ),
+            };
+        }
+
+        let launch = lifecycle
+            .launch(&key.encoded(), &generation.to_string(), prepared.clone())
+            .await;
+        let settings = ContainerLaunchSettings {
+            docker,
+            prepared,
+            environment,
+        };
+        let mut state = self.state.lock().unwrap();
+        match launch {
+            Ok(claim) => {
+                state.containers.insert(
+                    key.clone(),
+                    ContainerRuntime {
+                        generation,
+                        settings,
+                        authority: Authority::Verified(Arc::new(claim)),
+                        verified: true,
+                        tails: Arc::new(Mutex::new(ContainerTails::default())),
+                    },
+                );
+                self.set_status(
+                    &mut state,
+                    key,
+                    Some(generation),
+                    ProcessStatus::Running,
+                    None,
+                );
+                self.push_log(
+                    key,
+                    Some(generation),
+                    LogStream::System,
+                    "Started a verified Docker container".into(),
+                );
+                drop(state);
+                drop(_guard);
+                tokio::spawn(watch_container(
+                    Arc::downgrade(self),
+                    key.clone(),
+                    generation,
+                ));
+                Ok(StartDisposition::Managed)
+            }
+            Err(LaunchFailure::Safe(_)) => {
+                self.set_status(&mut state, key, None, ProcessStatus::Failed, None);
+                Err("DOCKER_START_FAILED: the verified container could not be started".into())
+            }
+            Err(LaunchFailure::Unconfirmed { pending, .. }) => {
+                let authority = pending.map_or(Authority::Unconfirmed, |claim| {
+                    Authority::Pending(Arc::new(claim))
+                });
+                state.containers.insert(
+                    key.clone(),
+                    ContainerRuntime {
+                        generation,
+                        settings,
+                        authority,
+                        verified: false,
+                        tails: Arc::new(Mutex::new(ContainerTails::default())),
+                    },
+                );
+                self.set_status(
+                    &mut state,
+                    key,
+                    Some(generation),
+                    ProcessStatus::Failed,
+                    None,
+                );
+                Err("DOCKER_CLEANUP_PENDING: the launch outcome could not be confirmed".into())
+            }
+        }
+    }
+
+    pub(super) async fn release_container(&self, key: &InstanceKey) -> Result<bool, String> {
+        let container = {
+            let mut state = self.state.lock().unwrap();
+            if state.releasing.contains(key) {
+                return Err("INSTANCE_BUSY: another operation is changing this instance".into());
+            }
+            let Some(container) = state.containers.get(key).cloned() else {
+                return Ok(false);
+            };
+            state.releasing.insert(key.clone());
+            self.set_status(
+                &mut state,
+                key,
+                Some(container.generation),
+                ProcessStatus::Stopping,
+                None,
+            );
+            container
+        };
+        let _guard = ReleaseGuard { runtime: self, key };
+        let lifecycle = DockerLifecycle::new(&container.settings.docker);
+        let stopped = match &container.authority {
+            Authority::Verified(claim) => {
+                if let Ok((out, err)) = lifecycle.logs(claim, 200).await {
+                    self.publish_container_logs(key, &container, &out, &err);
+                }
+                lifecycle.stop(claim).await
+            }
+            Authority::Pending(claim) => lifecycle.cleanup_pending(claim).await,
+            Authority::Unconfirmed => {
+                let mut state = self.state.lock().unwrap();
+                self.set_status(
+                    &mut state,
+                    key,
+                    Some(container.generation),
+                    ProcessStatus::Failed,
+                    None,
+                );
+                return Err("DOCKER_CLEANUP_UNCONFIRMED: Docker did not provide a container ID; inspect the local engine".into());
+            }
+        };
+        let mut state = self.state.lock().unwrap();
+        if stopped.is_err() {
+            self.set_status(
+                &mut state,
+                key,
+                Some(container.generation),
+                ProcessStatus::Failed,
+                None,
+            );
+            return Err(
+                "DOCKER_CLEANUP_PENDING: the exact container could not be verified and removed"
+                    .into(),
+            );
+        }
+        state.containers.remove(key);
+        self.set_status(
+            &mut state,
+            key,
+            Some(container.generation),
+            ProcessStatus::Stopped,
+            None,
+        );
+        self.push_log(
+            key,
+            Some(container.generation),
+            LogStream::System,
+            "Removed the claimed Docker container".into(),
+        );
+        Ok(true)
+    }
+    fn publish_container_logs(
+        &self,
+        key: &InstanceKey,
+        container: &ContainerRuntime,
+        out: &[u8],
+        err: &[u8],
+    ) {
+        let mut tails = container.tails.lock().unwrap();
+        let environment = &container.settings.environment;
+        publish_tail(
+            self,
+            key,
+            container.generation,
+            environment,
+            LogStream::Stdout,
+            &mut tails.stdout,
+            out,
+        );
+        publish_tail(
+            self,
+            key,
+            container.generation,
+            environment,
+            LogStream::Stderr,
+            &mut tails.stderr,
+            err,
+        );
+    }
+}
+
+async fn watch_container(runtime: Weak<RuntimeManager>, key: InstanceKey, generation: Uuid) {
+    loop {
+        let Some(runtime) = runtime.upgrade() else {
+            break;
+        };
+        let poll = {
+            let state = runtime.state.lock().unwrap();
+            let Some(container) = state
+                .containers
+                .get(&key)
+                .filter(|container| container.generation == generation)
+            else {
+                break;
+            };
+            let Authority::Verified(claim) = &container.authority else {
+                break;
+            };
+            (!state.releasing.contains(&key))
+                .then(|| (container.settings.docker.clone(), claim.clone()))
+        };
+        if let Some((docker, claim)) = poll {
+            let lifecycle = DockerLifecycle::new(&docker);
+            let status = lifecycle.is_running(&claim).await;
+            let logs = if status.is_ok() {
+                lifecycle.logs(&claim, 200).await.ok()
+            } else {
+                None
+            };
+            let mut state = runtime.state.lock().unwrap();
+            if !state.releasing.contains(&key) {
+                let old = state.entries.get(&key).map(|entry| entry.status);
+                let Some(container) = state
+                    .containers
+                    .get_mut(&key)
+                    .filter(|container| container.generation == generation)
+                else {
+                    break;
+                };
+                container.verified = status.is_ok();
+                if let Some((out, err)) = logs {
+                    runtime.publish_container_logs(&key, container, &out, &err);
+                }
+                let observed = match status {
+                    Ok(true) => ProcessStatus::Running,
+                    Ok(false) => ProcessStatus::Completed,
+                    Err(_) => ProcessStatus::Failed,
+                };
+                if old != Some(observed) {
+                    runtime.set_status(&mut state, &key, Some(generation), observed, None);
+                    if observed == ProcessStatus::Failed {
+                        runtime.push_log(
+                            &key,
+                            Some(generation),
+                            LogStream::System,
+                            "Docker identity could not be verified; cleanup is retained".into(),
+                        );
+                    }
+                }
+            }
+        }
+        drop(runtime);
+        sleep(Duration::from_secs(1)).await;
+    }
+}
+
+fn publish_tail(
+    runtime: &RuntimeManager,
+    key: &InstanceKey,
+    generation: Uuid,
+    environment: &Environment,
+    stream: LogStream,
+    previous: &mut Vec<String>,
+    bytes: &[u8],
+) {
+    // Only process complete Docker records. Redact before retaining the previous tail.
+    let next: Vec<_> = bytes
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter(|line| line.ends_with(b"\n"))
+        .map(|line| {
+            if line.len() <= super::LINE_LIMIT_BYTES {
+                environment.redact(String::from_utf8_lossy(line).trim_end_matches(['\r', '\n']))
+            } else {
+                "[oversized log line omitted]".into()
+            }
+        })
+        .collect();
+    let overlap = (0..=previous.len().min(next.len()))
+        .rev()
+        .find(|count| previous[previous.len() - *count..] == next[..*count])
+        .unwrap_or(0);
+    for line in &next[overlap..] {
+        runtime.push_log(key, Some(generation), stream, line.clone());
+    }
+    *previous = next;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::Changes;
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+
+    #[test]
+    fn overlapping_docker_tails_publish_only_new_redacted_complete_records() {
+        let secret = OsString::from("fixture-private-value");
+        let environment = Arc::new(
+            Environment::from_values(BTreeMap::new())
+                .with_additional_secrets(std::iter::once(&secret)),
+        );
+        let runtime = RuntimeManager::new(Arc::new(Changes::new()), environment.clone());
+        let key = InstanceKey::default_for("docker-fixture");
+        let generation = Uuid::new_v4();
+        let mut previous = Vec::new();
+        publish_tail(
+            &runtime,
+            &key,
+            generation,
+            &environment,
+            LogStream::Stdout,
+            &mut previous,
+            b"2026-12-20T11:14:00Z fixture-private-value\n2026-12-20T11:14:01Z repeated\n",
+        );
+        publish_tail(
+            &runtime,
+            &key,
+            generation,
+            &environment,
+            LogStream::Stdout,
+            &mut previous,
+            b"2026-12-20T11:14:01Z repeated\n2026-12-20T11:14:02Z repeated\nfixture-private-val",
+        );
+        let logs = runtime.log_snapshot();
+        assert_eq!(logs.len(), 3);
+        assert!(logs[0].text.ends_with("[redacted]"));
+        assert!(logs[2].text.starts_with("2026-12-20T11:14:02Z"));
+        let expected_generation = generation.to_string();
+        assert!(logs
+            .iter()
+            .all(|log| log.generation_id.as_deref() == Some(expected_generation.as_str())));
+        assert!(!logs
+            .iter()
+            .any(|log| log.text.contains("fixture-private-val")));
+    }
+}
