@@ -3,8 +3,7 @@ import { PageHeader } from "../../components/ui";
 import {
   aggregateStatus,
   canStop,
-  DEFAULT_LAB_ID,
-  defaultRuntimeEntry,
+  scopedRuntimeEntry,
   instanceId,
   isLive,
   type CommonViewProps,
@@ -28,10 +27,10 @@ export function RunningView(
   const loggedInstances = new Set(props.logs.map((log) => log.instanceId));
   const commands = Object.values(props.config.commands).filter(
     (command) =>
-      defaultRuntimeEntry(props.runtime, command.id) ||
-      loggedInstances.has(instanceId(DEFAULT_LAB_ID, command.id)),
+      scopedRuntimeEntry(props.runtime, props.labId, command.id) ||
+      loggedInstances.has(instanceId(props.labId, command.id)),
   );
-  const selectedInstance = props.selected ? instanceId(DEFAULT_LAB_ID, props.selected) : null;
+  const selectedInstance = props.selected ? instanceId(props.labId, props.selected) : null;
   const visibleLogs = props.logs.filter(
     (log) =>
       (!selectedInstance || log.instanceId === selectedInstance) &&
@@ -47,7 +46,7 @@ export function RunningView(
     selectedEntry?.cleanupPending,
   );
   const allStatus = aggregateStatus(
-    commands.map((command) => defaultRuntimeEntry(props.runtime, command.id)?.status),
+    commands.map((command) => scopedRuntimeEntry(props.runtime, props.labId, command.id)?.status),
   )
     .toLowerCase()
     .replace(" ", "-");
@@ -106,7 +105,7 @@ export function RunningView(
             </div>
           </button>
           {commands.map((command) => {
-            const entry = defaultRuntimeEntry(props.runtime, command.id);
+            const entry = scopedRuntimeEntry(props.runtime, props.labId, command.id);
             const status = entry?.status ?? "stopped";
             return (
               <button

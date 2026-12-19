@@ -82,6 +82,7 @@ impl HandyApplication {
     ) -> Result<ExecutionGraph, AppError> {
         validate_lab(lab_id)?;
         let data = self.data.lock().unwrap();
+        data.require_known_lab(lab_id)?;
         self.plan_graph_inner(&data, &data.definitions, target, lab_id, true)
     }
 
@@ -93,15 +94,17 @@ impl HandyApplication {
         lab_id: &str,
         strict: bool,
     ) -> Result<Option<ExecutionGraph>, AppError> {
-        if definitions.definitions.readiness.is_empty() {
+        let isolated = data.is_isolated_lab(lab_id);
+        if definitions.definitions.readiness.is_empty() && !isolated {
             return Ok(None);
         }
         let graph = self.plan_graph_inner(data, definitions, target, lab_id, strict)?;
-        Ok(graph
-            .nodes
-            .values()
-            .any(|node| node.policy != ReadinessPolicy::default())
-            .then_some(graph))
+        Ok((isolated
+            || graph
+                .nodes
+                .values()
+                .any(|node| node.policy != ReadinessPolicy::default()))
+        .then_some(graph))
     }
 
     fn plan_graph_inner(
@@ -124,7 +127,7 @@ impl HandyApplication {
             .services
             .iter()
             .map(|(id, service)| {
-                let policy = definitions
+                let mut policy = definitions
                     .definitions
                     .readiness
                     .get(id)
@@ -137,6 +140,30 @@ impl HandyApplication {
                 } else {
                     NodeKind::Process
                 };
+                let isolation = if strict && kind == NodeKind::Process {
+                    data.isolated_process_binding(lab_id, id)
+                } else {
+                    Ok(None)
+                };
+                if let Ok(Some(configured)) = &isolation {
+                    policy.ports = configured
+                        .ports
+                        .iter()
+                        .filter(|port| port.request.port != 0)
+                        .map(|port| dependency_graph::PortClaim {
+                            address: port.request.address,
+                            port: port.request.port,
+                            transport: match port.request.transport {
+                                crate::lab_isolation::port_leases::Transport::Tcp => {
+                                    dependency_graph::Transport::Tcp
+                                }
+                                crate::lab_isolation::port_leases::Transport::Udp => {
+                                    dependency_graph::Transport::Udp
+                                }
+                            },
+                        })
+                        .collect();
+                }
                 let record = &definitions.local.execution[id];
                 let endpoint = match &policy.probe {
                     Some(
@@ -145,7 +172,9 @@ impl HandyApplication {
                     ) => Some(endpoint_id),
                     _ => None,
                 };
-                let blocker = if endpoint
+                let blocker = if isolation.is_err() {
+                    Some(PreflightFailure::BindingMissing)
+                } else if endpoint
                     .is_some_and(|id| !definitions.local.approved_endpoints.contains_key(id))
                 {
                     Some(PreflightFailure::EndpointUnapproved)
@@ -459,13 +488,58 @@ impl HandyApplication {
                         })??;
                     PreparedNode::Container(engine, image, artifact)
                 }
-                NodeKind::Process => match selected.get(id) {
-                    Some(binding) => PreparedNode::Worktree(
-                        self.prepare_binding(id, binding, revision, &operation.id, None)
+                NodeKind::Process => {
+                    let isolated = self
+                        .data
+                        .lock()
+                        .unwrap()
+                        .isolated_process_binding(&operation.lab_id, id)?;
+                    if let Some(declaration) = isolated {
+                        let desired = self
+                            .data
+                            .lock()
+                            .unwrap()
+                            .lab_records
+                            .desired_selections(&operation.lab_id)
+                            .map_err(super::lab_application::lab_error)?;
+                        let frozen = match desired.get(id) {
+                            Some(
+                                crate::lab_isolation::lab_snapshots::VersionReference::Worktree {
+                                    binding_id,
+                                    revision,
+                                    dirty,
+                                },
+                            ) => Some(WorktreeEvidence {
+                                binding_id: binding_id.clone(),
+                                revision: revision.clone(),
+                                dirty: *dirty,
+                            }),
+                            _ => None,
+                        };
+                        let binding = frozen
+                            .as_ref()
+                            .map_or(declaration.worktree_binding_id.as_str(), |evidence| {
+                                &evidence.binding_id
+                            });
+                        PreparedNode::IsolatedWorktree(
+                            self.prepare_binding(
+                                id,
+                                binding,
+                                revision,
+                                &operation.id,
+                                frozen.as_ref(),
+                            )
                             .await?,
-                        revision,
-                    ),
-                    None => {
+                            revision,
+                            declaration,
+                        )
+                    } else if let Some(binding) = selected.get(id) {
+                        PreparedNode::Worktree(
+                            self.prepare_binding(id, binding, revision, &operation.id, None)
+                                .await?,
+                            revision,
+                        )
+                    } else {
                         let key = InstanceKey::new(&operation.lab_id, id);
                         let command = &config.commands[id];
                         let project = &config.projects[&command.project_id];
@@ -478,15 +552,9 @@ impl HandyApplication {
                                     "The approved process settings could not be resolved",
                                 )
                             })?;
-                        settings.preflight_existing().map_err(|_| {
-                            AppError::new(
-                                "BINDING_UNRESOLVED",
-                                "The approved process executable or directory is unavailable",
-                            )
-                        })?;
                         PreparedNode::Process(settings, revision)
                     }
-                },
+                }
             };
             inputs.insert(id.clone(), input);
         }
@@ -508,6 +576,11 @@ enum PreparedNode {
     Remote,
     Process(LaunchSettings, u64),
     Worktree(LaunchSettings, u64),
+    IsolatedWorktree(
+        LaunchSettings,
+        u64,
+        crate::lab_isolation::process_settings::LabProcessBinding,
+    ),
     Container(Arc<LocalDockerImages>, PreparedImage, ImageArtifactRef),
 }
 
@@ -565,6 +638,17 @@ impl ReadinessBackend for ApplicationReadiness {
                     self.app
                         .runtime
                         .start_with_settings(&key, settings, revision, false)
+                        .await
+                }
+                PreparedNode::IsolatedWorktree(settings, revision, declaration) => {
+                    self.app
+                        .start_isolated_worktree(
+                            &key,
+                            settings,
+                            revision,
+                            &declaration,
+                            &self.activation_id,
+                        )
                         .await
                 }
                 PreparedNode::Container(engine, image, artifact) => {

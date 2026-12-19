@@ -1057,6 +1057,7 @@ async fn log_limits_redaction_and_cursors_survive_clear_and_restart() {
     let gap = app
         .logs(LogRequest {
             cursor: Some(LogCursor {
+                lab_id: None,
                 session_id: app.changes.session_id.clone(),
                 sequence: 0,
             }),
@@ -1067,6 +1068,7 @@ async fn log_limits_redaction_and_cursors_survive_clear_and_restart() {
     let reset = app
         .logs(LogRequest {
             cursor: Some(LogCursor {
+                lab_id: None,
                 session_id: "old-runtime".into(),
                 sequence: u64::MAX,
             }),

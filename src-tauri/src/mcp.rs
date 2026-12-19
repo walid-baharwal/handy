@@ -1,7 +1,10 @@
 #[path = "automation.rs"]
 mod automation;
 
-use crate::application::{Actor, AppError, HandyApplication, LogRequest, OperationRequest};
+use crate::application::{
+    Actor, AppError, HandyApplication, LabRestoreApply, LabRestoreRequest, LogRequest,
+    OperationRequest,
+};
 use crate::bindings::BindingOperationRequest;
 use crate::definitions::{DefinitionApplyRequest, DefinitionChange, DefinitionKind};
 use crate::execution_bindings::build_requests::ImageBuildPreviewRequest;
@@ -10,6 +13,7 @@ use crate::execution_bindings::image_catalog_app::{
 };
 use crate::execution_bindings::registry_discovery::ImageDiscoverRequest;
 use crate::instance::DEFAULT_LAB_ID;
+use crate::lab_isolation::lab_records::LabCreateRequest;
 use rmcp::{
     model::*,
     service::{RequestContext, RoleServer},
@@ -18,6 +22,12 @@ use rmcp::{
 use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::sync::Arc;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LabArgs {
+    lab_id: Option<String>,
+}
 
 const FRAME_BUDGET: usize = 16 * 1024 * 1024 - 4096;
 
@@ -116,7 +126,44 @@ impl HandyMcp {
                 .as_bool()
                 .ok_or_else(|| AppError::new("INVALID_ARGUMENTS", "compact must be a boolean"))
         })?;
-        let result = if matches!(name, "handy_list_activations" | "handy_list_operations")
+        let all_labs = arguments.get("allLabs").map_or(Ok(false), |value| {
+            value
+                .as_bool()
+                .ok_or_else(|| AppError::new("INVALID_ARGUMENTS", "allLabs must be a boolean"))
+        })?;
+        let result = if all_labs {
+            if !matches!(
+                name,
+                "handy_health"
+                    | "handy_list_projects"
+                    | "handy_list_recipes"
+                    | "handy_list_services"
+                    | "handy_list_activations"
+                    | "handy_list_operations"
+            ) || arguments.get("labId").is_some()
+                || arguments.get("cursor").is_some()
+            {
+                return Err(AppError::new(
+                    "INVALID_ARGUMENTS",
+                    "All-lab listing cannot be combined with a lab, cursor, or this operation",
+                ));
+            }
+            let mut entries = Vec::new();
+            for lab in self.app.list_labs()? {
+                let mut scoped = arguments.clone();
+                if let Some(fields) = scoped.as_object_mut() {
+                    fields.remove("allLabs");
+                    fields.insert("labId".into(), json!(lab.lab_id));
+                    if !matches!(name, "handy_list_activations" | "handy_list_operations") {
+                        fields.insert("compact".into(), Value::Bool(true));
+                    }
+                }
+                let mut page = automation::read(&self.app, name, scoped)?;
+                self.app.runtime.environment.project_agent(&mut page);
+                entries.push(json!({"labId":lab.lab_id,"data":page}));
+            }
+            json!({"sessionId":self.app.changes.session_id,"labs":entries})
+        } else if matches!(name, "handy_list_activations" | "handy_list_operations")
             || compact
                 && matches!(
                     name,
@@ -126,7 +173,8 @@ impl HandyMcp {
                         | "handy_list_recipes"
                         | "handy_list_services"
                         | "handy_logs"
-                ) {
+                )
+        {
             let mut value = automation::read(&self.app, name, arguments)?;
             if name != "handy_logs" {
                 self.app.runtime.environment.project_agent(&mut value);
@@ -179,19 +227,76 @@ impl HandyMcp {
                             "stop"
                         }),
                     );
-                    let lab =
-                        object
-                            .remove("labId")
-                            .map_or(Ok(DEFAULT_LAB_ID.into()), |value| {
-                                value.as_str().map(str::to_owned).ok_or_else(|| {
-                                    AppError::new("INVALID_ARGUMENTS", "labId must be a string")
-                                })
-                            })?;
+                    let lab = object
+                        .remove("labId")
+                        .map(|value| {
+                            value.as_str().map(str::to_owned).ok_or_else(|| {
+                                AppError::new("INVALID_ARGUMENTS", "labId must be a string")
+                            })
+                        })
+                        .transpose()?;
                     let request: OperationRequest = serde_json::from_value(arguments).map_err(|_| AppError::new("INVALID_ARGUMENTS", "Provide requestId, expectedSessionId and target for start or activationId for stop"))?;
                     let operation = self.access.with_authorized(&self.generation, || {
-                        self.app.submit_in_lab(request, self.actor.clone(), &lab)
+                        self.app
+                            .submit_with_lab(request, self.actor.clone(), lab.as_deref())
                     })?;
                     serde_json::to_value(operation).unwrap()
+                }
+                "handy_lab_list" => {
+                    if !arguments
+                        .as_object()
+                        .is_some_and(|fields| fields.is_empty())
+                    {
+                        return Err(AppError::new(
+                            "INVALID_ARGUMENTS",
+                            "Lab list takes no arguments",
+                        ));
+                    }
+                    let mut result = json!({"sessionId":self.app.changes.session_id,"labs":self.app.list_labs()?});
+                    self.app.runtime.environment.project_agent(&mut result);
+                    result
+                }
+                "handy_lab_create" => {
+                    let request: LabCreateRequest = typed_input(arguments)?;
+                    let mut result = typed_result(
+                        self.access
+                            .with_authorized(&self.generation, || self.app.create_lab(request))?,
+                    )?;
+                    self.app.runtime.environment.project_agent(&mut result);
+                    result
+                }
+                "handy_lab_inspect" | "handy_lab_snapshot" => {
+                    let options: LabArgs = typed_input(arguments)?;
+                    let id = options.lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID);
+                    let mut result = if name == "handy_lab_inspect" {
+                        typed_result(self.app.inspect_lab(id)?)?
+                    } else {
+                        typed_result(self.app.snapshot_lab(id)?)?
+                    };
+                    self.app.runtime.environment.project_agent(&mut result);
+                    result
+                }
+                "handy_lab_restore_preview" => {
+                    let request: LabRestoreRequest = typed_input(arguments)?;
+                    let review = self.app.preview_lab_restore(request).await?;
+                    typed_result(review)?
+                }
+                "handy_lab_restore_apply" => {
+                    let request: LabRestoreApply = typed_input(arguments)?;
+                    let result = self
+                        .app
+                        .apply_lab_restore_with(request, |store, intent| {
+                            self.access.with_definition_edits(&self.generation, || {
+                                store.apply_desired_restore(intent).map_err(|_| {
+                                    AppError::new(
+                                        "LAB_REVIEW_CHANGED",
+                                        "The selected lab metadata could not be confirmed",
+                                    )
+                                })
+                            })
+                        })
+                        .await?;
+                    typed_result(result)?
                 }
                 "handy_definition_inspect" => {
                     let DefinitionInspect { kind, id } = typed_input(arguments)?;
@@ -464,19 +569,21 @@ pub fn tools() -> Vec<Tool> {
         if is_start {"target"} else {"activationId"}: if is_start {target.clone()} else {json!({"type":"string"})}
     },"required":["requestId","expectedSessionId",if is_start {"target"} else {"activationId"}],"additionalProperties":false})
     };
-    let list = json!({"type":"object","properties":{
+    let mut list = json!({"type":"object","properties":{
         "compact":{"type":"boolean"},"labId":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200},"cursor":{"type":"string"}
     },"additionalProperties":false});
+    list["properties"]["allLabs"] = json!({"type":"boolean"});
     let mut services = list.clone();
     services["properties"].as_object_mut().unwrap().extend(json!({
         "projectId":{"type":"string"}, "recipeId":{"type":"string"}, "serviceId":{"type":"string"},
         "status":{"type":"string"}, "health":{"type":"string"}, "managed":{"type":"boolean"},
         "fields":{"type":"array","items":{"type":"string"}}
     }).as_object().unwrap().clone());
-    let history = json!({"type":"object","properties":{
+    let mut history = json!({"type":"object","properties":{
         "labId":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200},"cursor":{"type":"string"},
         "state":{"type":"string"},"target":{"type":"string"},"initiator":{"type":"string"}
     },"additionalProperties":false});
+    history["properties"]["allLabs"] = json!({"type":"boolean"});
     let process = json!({"type":"object","properties":{
         "executable":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}
     },"required":["executable"],"additionalProperties":false});
@@ -542,6 +649,19 @@ pub fn tools() -> Vec<Tool> {
         "previewId":{"type":"string","format":"uuid"},"expectedSessionId":{"type":"string","format":"uuid"},
         "requestId":{"type":"string","format":"uuid"}
     },"required":["previewId","expectedSessionId","requestId"],"additionalProperties":false});
+    let lab = json!({"type":"object","properties":{"labId":{"type":"string"}},"additionalProperties":false});
+    let lab_create = json!({"type":"object","properties":{
+        "name":{"type":"string"},"requestId":{"type":"string","format":"uuid"},
+        "expectedSessionId":{"type":"string","format":"uuid"}
+    },"required":["name","requestId","expectedSessionId"],"additionalProperties":false});
+    let lab_restore_preview = json!({"type":"object","properties":{
+        "labId":{"type":"string"},"expectedSessionId":{"type":"string","format":"uuid"},
+        "snapshot":{"type":"object"},"selectedServiceIds":{"type":"array","items":{"type":"string"},"minItems":1}
+    },"required":["labId","expectedSessionId","snapshot","selectedServiceIds"],"additionalProperties":false});
+    let lab_restore_apply = json!({"type":"object","properties":{
+        "labId":{"type":"string"},"previewId":{"type":"string","format":"uuid"},
+        "expectedSessionId":{"type":"string","format":"uuid"}
+    },"required":["labId","previewId","expectedSessionId"],"additionalProperties":false});
     let endpoint = json!({"type":"object","properties":{"endpointId":{"type":"string"}},
         "required":["endpointId"],"additionalProperties":false});
     let discover = json!({"type":"object","properties":{
@@ -561,6 +681,12 @@ pub fn tools() -> Vec<Tool> {
         },"required":["commit","context","dockerfile","platform","network","memoryBytes","cpuCount","useCache"],"additionalProperties":false}
     },"required":["labId","serviceId","bindingId","expectedSessionId","recipe"],"additionalProperties":false});
     [
+        ("handy_lab_list", "List locally configured labs and their stable IDs.", empty.clone(), true),
+        ("handy_lab_create", "Create isolated lab metadata without executing anything.", lab_create, false),
+        ("handy_lab_inspect", "Inspect one lab's stable identity and namespace.", lab.clone(), true),
+        ("handy_lab_snapshot", "Export a lab's desired references and observed version evidence without raw paths or authority.", lab, true),
+        ("handy_lab_restore_preview", "Preview exact metadata changes against available local inputs. Never launches services.", lab_restore_preview, true),
+        ("handy_lab_restore_apply", "Apply exact lab selections without starting anything. Requires Allow definition edits.", lab_restore_apply, false),
         ("handy_endpoint_list", "List connections approved as read-only endpoints in the desktop.", empty.clone(), true),
         ("handy_endpoint_inspect", "Read the sanitized scope of one desktop-approved endpoint.", endpoint.clone(), true),
         ("handy_endpoint_observe", "Send one bounded HEAD request to an approved endpoint and report status and timing. Redirects are disallowed.", endpoint, true),

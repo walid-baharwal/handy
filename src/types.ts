@@ -1,3 +1,4 @@
+import type { LabRecord } from "./features/labs/types";
 import type { ReadinessNodeResult } from "./features/readiness/types";
 
 export type TargetKind = "project" | "command" | "group";
@@ -101,6 +102,7 @@ export interface CompactSnapshot {
   startupWarning?: string;
   pendingTrustServiceIds?: string[];
   desktopExecutions?: Record<string, StructuredExecution>;
+  labs?: LabRecord[];
 }
 
 export interface Actor {

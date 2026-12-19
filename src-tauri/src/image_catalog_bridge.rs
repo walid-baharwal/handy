@@ -125,14 +125,7 @@ fn docker_unavailable() -> AppError {
 }
 
 fn scope_binding(data: &Data, scope: &ImageCatalogScope) -> Result<ContainerBinding, AppError> {
-    validate_lab(&scope.lab_id)?;
-    if scope.lab_id != DEFAULT_LAB_ID {
-        #[cfg(test)]
-        if data.fixture_labs.contains(&scope.lab_id) {
-            return service_binding(data, &scope.service_id);
-        }
-        return Err(AppError::new("LAB_NOT_FOUND", "This lab is unavailable"));
-    }
+    data.require_known_lab(&scope.lab_id)?;
     service_binding(data, &scope.service_id)
 }
 
@@ -495,6 +488,16 @@ impl HandyApplication {
             let binding = data.definitions.local.containers.get(service_id)?.clone();
             let selected = versions(&data, &scope)
                 .current
+                .or_else(|| {
+                    data.lab_records
+                        .desired_selections(lab_id)
+                        .ok()
+                        .and_then(|desired| {
+                            desired
+                                .get(service_id)
+                                .and_then(super::lab_application::snapshot_artifact)
+                        })
+                })
                 .unwrap_or_else(|| binding.artifact.clone());
             (binding, selected)
         };
@@ -505,7 +508,7 @@ impl HandyApplication {
         )
     }
 
-    async fn prepare_image_artifact(
+    pub(super) async fn prepare_image_artifact(
         &self,
         scope: &ImageCatalogScope,
         binding: &ContainerBinding,

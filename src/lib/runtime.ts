@@ -12,6 +12,7 @@ export const DEFAULT_LAB_ID = "default";
 const textEncoder = new TextEncoder();
 
 export interface CommonViewProps {
+  labId: string;
   config: Config;
   activations: Activation[];
   runtime: ReadonlyMap<string, RuntimeEntry>;
@@ -24,7 +25,15 @@ export function instanceId(labId: string, commandId: string) {
 }
 
 export function defaultRuntimeEntry(runtime: CommonViewProps["runtime"], commandId: string) {
-  return runtime.get(instanceId(DEFAULT_LAB_ID, commandId));
+  return scopedRuntimeEntry(runtime, DEFAULT_LAB_ID, commandId);
+}
+
+export function scopedRuntimeEntry(
+  runtime: CommonViewProps["runtime"],
+  labId: string,
+  commandId: string,
+) {
+  return runtime.get(instanceId(labId, commandId));
 }
 
 export function appendBoundedLogs(
@@ -125,10 +134,14 @@ export function formatError(value: unknown): string {
   return String(value);
 }
 
-export function hasDesktopActivation(target: TargetRef, activations: Activation[]): boolean {
+export function hasDesktopActivation(
+  target: TargetRef,
+  activations: Activation[],
+  labId = DEFAULT_LAB_ID,
+): boolean {
   return activations.some(
     (activation) =>
-      (activation.labId ?? DEFAULT_LAB_ID) === DEFAULT_LAB_ID &&
+      (activation.labId ?? DEFAULT_LAB_ID) === labId &&
       activation.actor.kind === "ui" &&
       activation.target.kind === target.kind &&
       activation.target.id === target.id &&
