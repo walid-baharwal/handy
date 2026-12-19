@@ -429,3 +429,22 @@ async fn image_preview_requires_one_intent_before_connecting() {
     .await;
     assert_eq!(explicit["error"]["code"], "HANDY_UNAVAILABLE");
 }
+
+#[tokio::test]
+async fn observation_requires_an_approved_endpoint_id_instead_of_a_url() {
+    let profile = TempProfile::new();
+    let absent = profile.0.join("absent connection.json");
+    let error = machine(
+        &absent,
+        &[
+            "endpoints",
+            "observe",
+            "--url",
+            "https://example.test",
+            "--json",
+        ],
+        2,
+    )
+    .await;
+    assert_eq!(error["error"]["code"], "INVALID_ARGUMENTS");
+}

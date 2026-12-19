@@ -44,3 +44,18 @@ handy images switch --preview PREVIEW_ID --session SESSION_ID --request-id REQUE
 ```
 
 The preview identifies the exact artifact and platform. If a published digest needs a pull, create a preview with `--allow-pull` and review that disclosure before applying. To return to the previous selection, preview with `--restore` in place of `--candidate`, then apply that preview with `images restore`. Both operations are scoped to one service and require a sole activation owner.
+
+## Discover published images and observe approved endpoints
+
+Use a source ID configured in the desktop and the exact commit you want to verify. Discovery reports qualifying publication evidence without pulling the image.
+
+```sh
+handy images discover --lab LAB_ID --service SERVICE_ID --source SOURCE_ID --commit COMMIT_SHA --json
+handy endpoints list --json
+handy endpoints inspect --endpoint ENDPOINT_ID --json
+handy endpoints observe --endpoint ENDPOINT_ID --json
+```
+
+Endpoint observation sends a bounded HEAD request to the approved scheme, host, port and path. The result contains the status code and timing. Redirects, credentials and response bodies stay outside the observation.
+
+Use `handy images build preview --file BUILD_INPUT.json --json` to review an exact local build. The input identifies the lab, service, approved worktree binding and current session, plus the exact commit and bounded offline recipe. The output includes the recipe and archive digests, platform and resource limits. Review the exact inputs and approve the build separately in the desktop.

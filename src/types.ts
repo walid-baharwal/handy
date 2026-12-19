@@ -121,7 +121,7 @@ export interface Operation {
   id: string;
   requestId: string;
   runtimeSessionId: string;
-  action: "start" | "stop" | "restart" | "switch";
+  action: "build" | "start" | "stop" | "restart" | "switch";
   target?: TargetRef;
   activationId?: string;
   actor: Actor;
@@ -138,6 +138,14 @@ export interface Operation {
   createdAt: number;
   durableState?: Operation["state"];
   durableResultCount?: number;
+  buildArtifact?: {
+    imageId: string;
+    revision: string;
+    recipeDigest: string;
+    platform: string;
+    archiveDigest: string;
+    cacheAllowed: boolean;
+  };
 }
 
 export interface ConnectionStatus {

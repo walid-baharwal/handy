@@ -4,9 +4,11 @@ mod automation;
 use crate::application::{Actor, AppError, HandyApplication, LogRequest, OperationRequest};
 use crate::bindings::BindingOperationRequest;
 use crate::definitions::{DefinitionApplyRequest, DefinitionChange, DefinitionKind};
+use crate::execution_bindings::build_requests::ImageBuildPreviewRequest;
 use crate::execution_bindings::image_catalog_app::{
     ImageCatalogRequest, ImagePreviewRequest, ImageSwitchRequest,
 };
+use crate::execution_bindings::registry_discovery::ImageDiscoverRequest;
 use crate::instance::DEFAULT_LAB_ID;
 use rmcp::{
     model::*,
@@ -93,6 +95,12 @@ struct BindingInspectArgs {
 struct BindingPreviewArgs {
     instance_id: String,
     binding_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EndpointArgs {
+    endpoint_id: String,
 }
 
 impl HandyMcp {
@@ -270,6 +278,91 @@ impl HandyMcp {
                     let mut result = typed_result(receipt)?;
                     self.app.runtime.environment.project_agent(&mut result);
                     result
+                }
+                "handy_endpoint_list" => {
+                    if !arguments
+                        .as_object()
+                        .is_some_and(|object| object.is_empty())
+                    {
+                        return Err(AppError::new(
+                            "INVALID_ARGUMENTS",
+                            "The endpoint list has no arguments",
+                        ));
+                    }
+                    let mut result = json!({"sessionId":self.app.changes.session_id,"endpoints":self.app.endpoint_views(false)});
+                    self.app.runtime.environment.project_agent(&mut result);
+                    result
+                }
+                "handy_endpoint_inspect" => {
+                    let request: EndpointArgs = typed_input(arguments)?;
+                    let mut result =
+                        typed_result(self.app.inspect_approved_endpoint(&request.endpoint_id)?)?;
+                    self.app.runtime.environment.project_agent(&mut result);
+                    json!({"sessionId":self.app.changes.session_id,"data":result})
+                }
+                "handy_endpoint_observe" => {
+                    let request: EndpointArgs = typed_input(arguments)?;
+                    let observation = self
+                        .app
+                        .observe_approved_endpoint(&request.endpoint_id)
+                        .await?;
+                    self.access.with_authorized(&self.generation, || Ok(()))?;
+                    json!({"sessionId":self.app.changes.session_id,"data":observation})
+                }
+                "handy_image_discover" => {
+                    let request: ImageDiscoverRequest = image_input(
+                        arguments,
+                        &[
+                            "labId",
+                            "serviceId",
+                            "sourceId",
+                            "commit",
+                            "pullRequest",
+                            "tag",
+                            "afterTag",
+                        ],
+                    )?;
+                    let page = self.app.discover_images(request).await?;
+                    self.access.with_authorized(&self.generation, || Ok(()))?;
+                    let mut result = json!({"sessionId":self.app.changes.session_id,"data":page});
+                    self.app.runtime.environment.project_agent(&mut result);
+                    result
+                }
+                "handy_image_build_preview" => {
+                    let request: ImageBuildPreviewRequest = image_input(
+                        arguments,
+                        &[
+                            "labId",
+                            "serviceId",
+                            "bindingId",
+                            "expectedSessionId",
+                            "recipe",
+                        ],
+                    )?;
+                    let review = self.app.preview_image_build(request).await?;
+                    self.access.with_authorized(&self.generation, || Ok(()))?;
+                    let recipe = review.recipe;
+                    // The desktop reviews full, approved local inputs. Agent output
+                    // carries identities, limits, and argument names without values.
+                    json!({
+                        "sessionId": self.app.changes.session_id,
+                        "data": {
+                            "previewId": review.preview_id,
+                            "recipeDigest": review.recipe_digest,
+                            "archiveDigest": review.archive_digest,
+                            "archiveBytes": review.archive_bytes,
+                            "localBaseImages": review.local_base_images,
+                            "commit": recipe.commit,
+                            "context": recipe.context,
+                            "dockerfile": recipe.dockerfile,
+                            "platform": recipe.platform,
+                            "network": recipe.network,
+                            "memoryBytes": recipe.memory_bytes,
+                            "cpuCount": recipe.cpu_count,
+                            "useCache": recipe.use_cache,
+                            "argumentKeys": recipe.arguments.keys().collect::<Vec<_>>(),
+                        },
+                    })
                 }
                 "handy_image_list" | "handy_image_refresh" => {
                     let request: ImageCatalogRequest = image_input(
@@ -449,7 +542,30 @@ pub fn tools() -> Vec<Tool> {
         "previewId":{"type":"string","format":"uuid"},"expectedSessionId":{"type":"string","format":"uuid"},
         "requestId":{"type":"string","format":"uuid"}
     },"required":["previewId","expectedSessionId","requestId"],"additionalProperties":false});
+    let endpoint = json!({"type":"object","properties":{"endpointId":{"type":"string"}},
+        "required":["endpointId"],"additionalProperties":false});
+    let discover = json!({"type":"object","properties":{
+        "labId":{"type":"string"},"serviceId":{"type":"string"},"sourceId":{"type":"string"},
+        "commit":{"type":"string"},"pullRequest":{"type":"integer","minimum":1},
+        "tag":{"type":"string"},"afterTag":{"type":"string"}
+    },"required":["labId","serviceId","sourceId"],"additionalProperties":false});
+    let build_preview = json!({"type":"object","properties":{
+        "labId":{"type":"string"},"serviceId":{"type":"string"},"bindingId":{"type":"string"},
+        "expectedSessionId":{"type":"string","format":"uuid"},
+        "recipe":{"type":"object","properties":{
+            "commit":{"type":"string"},"context":{"type":"string"},"dockerfile":{"type":"string"},
+            "platform":{"type":"string"},"network":{"const":"none"},
+            "memoryBytes":{"type":"integer","minimum":1},"cpuCount":{"type":"integer","minimum":1},
+            "useCache":{"type":"boolean"},"arguments":{"type":"object","additionalProperties":{"type":"string"}},
+            "credentialRefs":{"type":"array","maxItems":0}
+        },"required":["commit","context","dockerfile","platform","network","memoryBytes","cpuCount","useCache"],"additionalProperties":false}
+    },"required":["labId","serviceId","bindingId","expectedSessionId","recipe"],"additionalProperties":false});
     [
+        ("handy_endpoint_list", "List connections approved as read-only endpoints in the desktop.", empty.clone(), true),
+        ("handy_endpoint_inspect", "Read the sanitized scope of one desktop-approved endpoint.", endpoint.clone(), true),
+        ("handy_endpoint_observe", "Send one bounded HEAD request to an approved endpoint and report status and timing. Redirects are disallowed.", endpoint, true),
+        ("handy_image_build_preview", "Preview an exact local build for desktop approval. Returns source and archive identities, limits and argument names without running a build.", build_preview, true),
+        ("handy_image_discover", "Explicitly discover published OCI candidates from one desktop-approved source. Does not pull or build.", discover, true),
         ("handy_image_list", "List a cached page of image candidates for one lab service.", image_list.clone(), true),
         ("handy_image_refresh", "Explicitly refresh the image catalog from approved sources for one lab service.", image_list, true),
         ("handy_image_preview", "Preview one candidate or the previous selection. A pull requires explicit pullRequested consent.", image_preview, true),
@@ -483,7 +599,7 @@ pub fn tools() -> Vec<Tool> {
         },"additionalProperties":false}), true),
     ].into_iter().map(|(name, description, schema, read_only)| {
         Tool::new(name, description, Arc::new(schema.as_object().unwrap().clone()))
-            .with_annotations(ToolAnnotations::new().read_only(read_only).idempotent(!matches!(name, "handy_definition_preview" | "handy_binding_preview" | "handy_image_preview")).destructive(!read_only).open_world(!read_only))
+            .with_annotations(ToolAnnotations::new().read_only(read_only).idempotent(!matches!(name, "handy_definition_preview" | "handy_binding_preview" | "handy_image_preview" | "handy_image_build_preview")).destructive(!read_only).open_world(!read_only))
     }).collect()
 }
 

@@ -1,7 +1,10 @@
+pub mod build_requests;
 pub mod compose;
 pub mod docker_images;
 pub mod docker_lifecycle;
 pub mod image_catalog;
 pub mod image_catalog_app;
 pub mod image_source;
+pub mod local_build;
+pub mod registry_discovery;
 pub mod worktree;

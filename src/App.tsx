@@ -3,6 +3,7 @@ import { api } from "./api";
 import { NavButton } from "./components/ui";
 import { BindingPicker } from "./features/bindings";
 import { TrustReview } from "./features/definitions/trust";
+import { EndpointSettings } from "./features/execution/endpoints";
 import { GroupEditor, GroupsView } from "./features/groups";
 import { VersionPicker } from "./features/images";
 import { ProjectEditor, ProjectsView } from "./features/projects";
@@ -56,6 +57,7 @@ export default function App() {
   const [trustReview, setTrustReview] = useState<string | null>(null);
   const [bindingServiceId, setBindingServiceId] = useState<string | null>(null);
   const [versionServiceId, setVersionServiceId] = useState<string | null>(null);
+  const [endpointSettings, setEndpointSettings] = useState(false);
   const [pendingTrust, setPendingTrust] = useState<ReadonlySet<string>>(new Set());
   const [selectedLog, setSelectedLog] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -319,6 +321,9 @@ export default function App() {
                   Rotate access
                 </button>
               )}
+              <button type="button" onClick={() => setEndpointSettings(true)}>
+                Remote dependencies
+              </button>
             </div>
             {mcp.enabled && (
               <div className="activation-row">
@@ -423,6 +428,20 @@ export default function App() {
                           Last saved checkpoint · {operation.durableState} ·{" "}
                           {operation.durableResultCount} services
                         </small>
+                      )}
+                      {operation.buildArtifact && (
+                        <>
+                          <small>
+                            Built {operation.buildArtifact.platform} ·{" "}
+                            {operation.buildArtifact.cacheAllowed
+                              ? "cache allowed"
+                              : "cache disabled"}
+                          </small>
+                          <code>{operation.buildArtifact.imageId}</code>
+                          <small>Commit {operation.buildArtifact.revision}</small>
+                          <small>Recipe {operation.buildArtifact.recipeDigest}</small>
+                          <small>Archive {operation.buildArtifact.archiveDigest}</small>
+                        </>
                       )}
                       {operation.results.map((result) => (
                         <small key={result.instanceId ?? result.commandId}>
@@ -565,7 +584,14 @@ export default function App() {
           command={config.commands[versionServiceId]}
           runtime={runtimeByInstance.get(instanceId(DEFAULT_LAB_ID, versionServiceId))}
           sessionId={sessionId}
+          configRevision={configRevision}
           onClose={() => setVersionServiceId(null)}
+        />
+      )}
+      {endpointSettings && (
+        <EndpointSettings
+          configRevision={configRevision}
+          onClose={() => setEndpointSettings(false)}
         />
       )}
     </div>
