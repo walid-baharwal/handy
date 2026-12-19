@@ -1,8 +1,8 @@
 # Handy development plan
 
-**Start here.** This is the implementation roadmap for the desktop app, CLI and MCP integration. It replaces the delivery order in the [original proposal](mcp-architecture-proposal.md). The [existing MCP guide](mcp-phase-one.md) describes the November build. The commands in the [CLI contract](plan/cli.md) are planned until their checks pass.
+**Start here.** This is the implementation roadmap for the desktop app, CLI and MCP integration. It replaces the delivery order in the [original proposal](mcp-architecture-proposal.md). The [existing MCP guide](mcp-phase-one.md) describes the November build. The [agent guide](agent-guide.md) describes the available local automation commands.
 
-**Next action** · When implementation begins, start [1.1](plan/01-runtime.md#11-reproduce-the-failures) on `feature/shared-runtime-mcp`. Preserve the five existing feature commits. No phase has passed the merge gate yet.
+**Next action** · Follow main CI and repair failures in focused PRs while completing mixed-lab switching and portable-transfer follow-ups. For local use, see the [agent guide](agent-guide.md) and [Fedora backup instructions](../README.md#backups-and-upgrading).
 
 ## What we are building
 
@@ -16,13 +16,13 @@ Use the row for the current phase and its linked checklist. The phase numbers be
 
 | Phase | Deliverable | Starting point | Default branch |
 | --- | --- | --- | --- |
-| [1 · Shared runtime](plan/01-runtime.md) | Correct releases, retries, snapshots and bounded logs. Merge the existing MCP work. | In review, local only | `feature/shared-runtime-mcp` |
-| [2 · Service instances and CLI](plan/02-instances.md) | Stable instance identity, sustainable receipt history and a compact [agent CLI](plan/cli.md) | Planned | `feature/instances-cli` |
-| [3 · Recipe editing](plan/03-editing.md) | Preview and apply validated definitions from the UI, CLI or MCP | Planned | `feature/recipe-editing` |
-| [4 · Execution bindings](plan/04-bindings.md) | Switch one worktree, resolve immutable images, approve exact local builds and inspect approved remote dependencies | Planned | `feature/execution-bindings` |
-| [5 · Dependency readiness](plan/05-readiness.md) | Start in dependency order, wait with deadlines and recover from partial failure | Planned | `feature/dependency-readiness` |
-| [6 · Isolated labs](plan/06-isolation.md) | Run independent labs with scoped snapshots, restore and explicit cleanup | Planned | `feature/isolated-labs` |
-| [7 · Portability](plan/07-portability.md) | Export, preview and import recipes. Demonstrate the packaged workflow end to end. | Planned | `feature/portable-recipes` |
+| [1 · Shared runtime](plan/01-runtime.md) | Correct releases, retries, snapshots and bounded logs. Merge the existing MCP work. | Merged in PR #7; initial Fedora package smoke passed | `main` |
+| [2 · Service instances and CLI](plan/02-instances.md) | Stable instance identity, sustainable receipt history and a compact [agent CLI](plan/cli.md) | Merged in PR #8; Fedora package smoke passed | `main` |
+| [3 · Recipe editing](plan/03-editing.md) | Preview and apply validated definitions from the UI, CLI or MCP | Initial editing merged in PR #9; CI tracked separately | `main` |
+| [4 · Execution bindings](plan/04-bindings.md) | Switch one worktree, resolve immutable images, approve exact local builds and inspect approved remote dependencies | Worktree, image and source increments merged in PRs #11, #13 and #15; mixed-lab fixes outstanding | `main` |
+| [5 · Dependency readiness](plan/05-readiness.md) | Start in dependency order, wait with deadlines and recover from partial failure | Graph, monitoring and one-shot increments merged; real-stack evidence outstanding | `main` |
+| [6 · Isolated labs](plan/06-isolation.md) | Run independent labs with scoped snapshots, restore and explicit cleanup | Initial isolation, resource controls and exact-container cleanup merged; volume/project-wide cleanup remains constrained | `main` |
+| [7 · Portability](plan/07-portability.md) | Export, preview and import recipes. Demonstrate the packaged workflow end to end. | Import/export and synthetic transfer fixtures merged; real-engine transfer and packaged acceptance outstanding | `main` |
 
 ## Baseline verified on 19 December 2026
 
@@ -43,7 +43,7 @@ Use the row for the current phase and its linked checklist. The phase numbers be
 | Keep local data local | Store roots, credentials and machine-specific bindings outside portable recipes. Resolve references per execution. Use synthetic fixtures for testing. Keep organization-specific commands in lab definitions. |
 | Make changes visible | Each phase ships the relevant desktop controls, CLI help, structured responses, tests and usage docs together. Keep lifecycle, readiness, active owners and pending cleanup distinct. |
 
-**Proposed storage change.** Phase 2 uses embedded SQLite for operation history because the current JSON journal both grows on each request and stops admitting starts after 4,096 receipts. This changes the README's database-free implementation detail. Configuration and portable recipes stay in JSON. No database server is required. Verify migration and packaging before changing the default store.
+**Storage.** Phase 2 uses embedded SQLite for operation history; configuration and portable recipes remain JSON. No database server is required. See the [backup and migration guidance](../README.md#backups-and-upgrading).
 
 ## How to run the work
 
@@ -61,10 +61,10 @@ After the user starts implementation, continue from the first incomplete item th
 | Field | Value |
 | --- | --- |
 | Last verified feature commit | `467de6b` (Fedora 45 packaged smoke); later Phase 2 changes adjusted test fixtures. |
-| Active work | Phase 6 exact lab cleanup and port propagation on `feature/lab-cleanup`. Readiness automation, per-service lab setup and portable recipe import/export reached main. |
-| Next proof | Complete exact owned-resource cleanup, dependent port propagation and portable transfer acceptance; track main CI separately. |
-| PR / CI / merge | [PR #7](https://github.com/walid-baharwal/handy/pull/7) merged `72ec2bf`; [PR #8](https://github.com/walid-baharwal/handy/pull/8) merged `74919f6`; [PR #9](https://github.com/walid-baharwal/handy/pull/9) merged `2186892`; [PR #11](https://github.com/walid-baharwal/handy/pull/11) merged `a301d0b`; [PR #13](https://github.com/walid-baharwal/handy/pull/13) merged `3bf4390`; [PR #15](https://github.com/walid-baharwal/handy/pull/15) merged `eeb7d0e`. [PR #18](https://github.com/walid-baharwal/handy/pull/18) merged `5942ce1`. [PR #19](https://github.com/walid-baharwal/handy/pull/19) merged `3e12940`. [PR #21](https://github.com/walid-baharwal/handy/pull/21) merged `fc4701e`; [PR #23](https://github.com/walid-baharwal/handy/pull/23) merged `0fd1b6e`; [PR #25](https://github.com/walid-baharwal/handy/pull/25) merged `b87fb8c`; [PR #26](https://github.com/walid-baharwal/handy/pull/26) merged `8da029a`; [PR #27](https://github.com/walid-baharwal/handy/pull/27) merged `d31f0d9`. These increments were merged while CI was running at the user’s request. |
-| Environment | [19 December packaged Linux evidence](evidence/2026-12-19-phase1/README.md); see also [local prerequisites](plan/verification.md#local-prerequisites). |
+| Active work | Mixed-lab switching and portable transfer follow-ups are being prepared. Initial increments for all seven phases reached main; acceptance remains incomplete. |
+| Next proof | Repair mixed-lab switching, complete portable transfer and real-engine acceptance, and track main CI independently. |
+| PR / CI / merge | [PR #7](https://github.com/walid-baharwal/handy/pull/7) merged `72ec2bf`; [PR #8](https://github.com/walid-baharwal/handy/pull/8) merged `74919f6`; [PR #9](https://github.com/walid-baharwal/handy/pull/9) merged `2186892`; [PR #11](https://github.com/walid-baharwal/handy/pull/11) merged `a301d0b`; [PR #13](https://github.com/walid-baharwal/handy/pull/13) merged `3bf4390`; [PR #15](https://github.com/walid-baharwal/handy/pull/15) merged `eeb7d0e`. [PR #18](https://github.com/walid-baharwal/handy/pull/18) merged `5942ce1`. [PR #19](https://github.com/walid-baharwal/handy/pull/19) merged `3e12940`. [PR #21](https://github.com/walid-baharwal/handy/pull/21) merged `fc4701e`; [PR #23](https://github.com/walid-baharwal/handy/pull/23) merged `0fd1b6e`; [PR #25](https://github.com/walid-baharwal/handy/pull/25) merged `b87fb8c`; [PR #26](https://github.com/walid-baharwal/handy/pull/26) merged `8da029a`; [PR #27](https://github.com/walid-baharwal/handy/pull/27) merged `d31f0d9`; subsequent cleanup, integration and acceptance increments through [PR #39](https://github.com/walid-baharwal/handy/pull/39) reached main. These increments were merged while CI was running at the user’s request. |
+| Environment | [19 December Phase 1 packaged Linux evidence](evidence/2026-12-19-phase1/README.md); Phase 2 Fedora RPM smoke passed on `467de6b`. Later mixed-source, real-engine and packaged end-to-end paths are unverified. PRs were merged while CI was running; do not treat merge as a passing check. |
 
 **Finish line.** All seven checklists pass, the product changes reach `main`, and the final handoff links the PRs, merge commits, CI and packaged evidence. Signing, auto-update distribution, release publication, connecting a real agent account and changes to cloud infrastructure are separate work.
 
