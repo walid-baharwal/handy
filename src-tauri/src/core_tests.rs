@@ -1779,7 +1779,11 @@ async fn lab_scope_keeps_same_service_processes_and_claims_independent() {
     assert_eq!(
         fixture
             .app
-            .submit_in_lab(stop.clone(), Actor::agent(), crate::instance::DEFAULT_LAB_ID)
+            .submit_in_lab(
+                stop.clone(),
+                Actor::agent(),
+                crate::instance::DEFAULT_LAB_ID
+            )
             .unwrap_err()
             .code,
         "ACTIVATION_NOT_FOUND"
