@@ -1003,7 +1003,17 @@ async fn externally_surviving_service_is_observed_but_recipe_release_does_not_st
             snapshot.config_revision,
         )
         .unwrap();
-    fixture.app.reconcile().await;
+    timeout(Duration::from_secs(20), async {
+        loop {
+            fixture.app.reconcile().await;
+            if fixture.app.runtime.entry("db").status == ProcessStatus::Running {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("external status did not converge to running");
     assert_eq!(
         fixture.app.runtime.entry("db").status,
         ProcessStatus::Running
