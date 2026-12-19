@@ -435,6 +435,7 @@ impl HandyApplication {
                 }
             })
             .collect();
+        let slots = catalog.slots.into_values().collect();
         let projection = project_export(
             PortableBundle {
                 format_version: PORTABLE_VERSION,
@@ -442,7 +443,7 @@ impl HandyApplication {
                 projects,
                 services,
                 recipes,
-                slots: catalog.slots.into_values().collect(),
+                slots,
             },
             &self.runtime.environment,
         )

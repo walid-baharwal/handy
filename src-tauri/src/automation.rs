@@ -621,6 +621,7 @@ mod tests {
             ],
             operations: Vec::new(),
             pending_trust_service_ids: Vec::new(),
+            unresolved_service_ids: Vec::new(),
             startup_warning: None,
         };
         assert_eq!(status(&snapshot)["data"]["activeAcquisitions"], 1);
