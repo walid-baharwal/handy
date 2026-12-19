@@ -896,7 +896,13 @@ impl ReadinessBackend for ApplicationReadiness {
                     let result = self
                         .app
                         .runtime
-                        .launch_container(&key, engine, image, self.app.runtime.environment.clone())
+                        .launch_container_with_mode(
+                            &key,
+                            engine,
+                            image,
+                            self.app.runtime.environment.clone(),
+                            node.policy.one_shot,
+                        )
                         .await;
                     if matches!(&result, Ok(StartDisposition::Managed)) {
                         self.app

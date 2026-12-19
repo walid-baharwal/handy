@@ -25,6 +25,13 @@ pub enum LifecycleError {
     Source(SelectionError),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DockerObservation {
+    Running,
+    Exited(i32),
+    NotRunning,
+}
+
 impl From<DockerReadError> for LifecycleError {
     fn from(error: DockerReadError) -> Self {
         Self::Backend(error)
@@ -235,6 +242,27 @@ impl<'a> DockerLifecycle<'a> {
         generation: &str,
         image: PreparedImage,
     ) -> Result<ContainerClaim, LaunchFailure> {
+        self.launch_checked(instance, generation, image, false)
+            .await
+            .map(|(claim, _)| claim)
+    }
+
+    pub(crate) async fn launch_one_shot(
+        &self,
+        instance: &str,
+        generation: &str,
+        image: PreparedImage,
+    ) -> Result<(ContainerClaim, DockerObservation), LaunchFailure> {
+        self.launch_checked(instance, generation, image, true).await
+    }
+
+    async fn launch_checked(
+        &self,
+        instance: &str,
+        generation: &str,
+        image: PreparedImage,
+        allow_exit: bool,
+    ) -> Result<(ContainerClaim, DockerObservation), LaunchFailure> {
         if !valid_launch_key(instance, generation) {
             return Err(LaunchFailure::Safe(LifecycleError::InvalidIdentity));
         }
@@ -292,23 +320,40 @@ impl<'a> DockerLifecycle<'a> {
             generation: generation.into(),
             image,
         };
-        match self.inspect_claim(&claim).await {
-            Ok(container) if container.state.running => Ok(claim),
-            Ok(_) => {
-                if let Err(error) = self.stop(&claim).await {
-                    return Err(unconfirmed(error, generation, Some(claim)));
-                }
-                Err(LaunchFailure::Safe(
-                    LifecycleError::ExitedBeforeAcknowledgement,
-                ))
-            }
-            Err(error) => Err(unconfirmed(error, generation, Some(claim))),
+        let observed = match self.observe(&claim).await {
+            Ok(observed) => observed,
+            Err(error) => return Err(unconfirmed(error, generation, Some(claim))),
+        };
+        if matches!(observed, DockerObservation::Running)
+            || (allow_exit && matches!(observed, DockerObservation::Exited(_)))
+        {
+            return Ok((claim, observed));
         }
+        if let Err(error) = self.stop(&claim).await {
+            return Err(unconfirmed(error, generation, Some(claim)));
+        }
+        Err(LaunchFailure::Safe(
+            LifecycleError::ExitedBeforeAcknowledgement,
+        ))
     }
 
     /// Verifies the exact backend claim before reporting the Docker running bit.
     pub async fn is_running(&self, claim: &ContainerClaim) -> Result<bool, LifecycleError> {
         Ok(self.inspect_claim(claim).await?.state.running)
+    }
+
+    pub(crate) async fn observe(
+        &self,
+        claim: &ContainerClaim,
+    ) -> Result<DockerObservation, LifecycleError> {
+        let state = self.inspect_claim(claim).await?.state;
+        Ok(
+            match (state.running, state.status.as_deref(), state.exit_code) {
+                (true, _, _) => DockerObservation::Running,
+                (false, Some("exited"), Some(code)) => DockerObservation::Exited(code),
+                _ => DockerObservation::NotRunning,
+            },
+        )
     }
 
     /// Private output. The caller must redact it before publishing or storing it.
@@ -521,6 +566,8 @@ struct ContainerConfig {
 #[serde(rename_all = "PascalCase")]
 struct ContainerState {
     running: bool,
+    status: Option<String>,
+    exit_code: Option<i32>,
 }
 
 #[cfg(all(test, unix))]
@@ -599,6 +646,32 @@ mod tests {
         let cache = SelectorCache::new(&images);
         let image = lifecycle.prepare(local(OLD), &cache, &[]).await.unwrap();
         lifecycle.launch("fixture-api", FIRST, image).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn one_shot_retains_exact_cleanup_authority_and_reports_verified_exit_code() {
+        for (mode, code) in [("one_shot_success", 0), ("one_shot_failure", 7)] {
+            let (fixture, docker) = Fixture::new(mode).await;
+            let lifecycle = DockerLifecycle::new(&docker);
+            let images = [docker.inspect(OLD).await.unwrap()];
+            let cache = SelectorCache::new(&images);
+            let image = lifecycle.prepare(local(OLD), &cache, &[]).await.unwrap();
+            let (claim, observation) = lifecycle
+                .launch_one_shot("fixture-job", FIRST, image)
+                .await
+                .unwrap();
+            assert_eq!(observation, DockerObservation::Exited(code));
+            assert_eq!(lifecycle.observe(&claim).await.unwrap(), observation);
+            assert!(!fixture
+                .calls()
+                .iter()
+                .any(|args| args.starts_with(&["container".into(), "rm".into()])));
+            lifecycle.stop(&claim).await.unwrap();
+            assert!(fixture.calls().iter().any(|args| {
+                args.starts_with(&["container".into(), "rm".into()])
+                    && args.last().unwrap() == claim.runtime_id()
+            }));
+        }
     }
 
     #[tokio::test]
