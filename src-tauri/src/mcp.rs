@@ -161,8 +161,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_mcp_preserves_long_identifiers_and_refuses_unsafe_ones() {
-        let directory =
-            std::env::temp_dir().join(format!("handy-mcp-projection-{}", Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("h-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&directory).unwrap();
         let app = HandyApplication::open(directory.clone()).unwrap();
         let id = "a".repeat(380);
