@@ -11,6 +11,36 @@ use tokio::time::Instant as TokioInstant;
 
 pub(super) type ProbeWatch = tokio::sync::watch::Receiver<Option<bool>>;
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchPlanView {
+    #[serde(flatten)]
+    pub graph: ExecutionGraph,
+    pub config_revision: u64,
+    pub runtime_revision: u64,
+    pub acquisitions: Vec<PlannedAcquisition>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedAcquisition {
+    pub service_id: String,
+    pub instance_id: String,
+    pub action: AcquisitionAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<LaunchEvidence>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AcquisitionAction {
+    Launch,
+    CheckExisting,
+    WaitForAdmission,
+    ObserveRemote,
+    CleanupRequired,
+}
+
 impl HandyApplication {
     pub fn readiness_settings(&self, service_id: &str) -> Result<(ReadinessPolicy, u64), AppError> {
         let data = self.data.lock().unwrap();
@@ -82,10 +112,63 @@ impl HandyApplication {
         target: &TargetRef,
         lab_id: &str,
     ) -> Result<ExecutionGraph, AppError> {
+        self.preview_launch_plan_details(target, lab_id)
+            .map(|view| view.graph)
+    }
+
+    pub fn preview_launch_plan_details(
+        &self,
+        target: &TargetRef,
+        lab_id: &str,
+    ) -> Result<LaunchPlanView, AppError> {
         validate_lab(lab_id)?;
         let data = self.data.lock().unwrap();
         data.require_known_lab(lab_id)?;
-        self.plan_graph_inner(&data, &data.definitions, target, lab_id, true)
+        let graph = self.plan_graph_inner(&data, &data.definitions, target, lab_id, true)?;
+        let (runtime, change) = self.runtime.view_lab(lab_id, graph.start_order.iter());
+        let acquisitions = runtime
+            .into_iter()
+            .map(|entry| {
+                let node = &graph.nodes[&entry.command_id];
+                let action = if node.kind == NodeKind::Remote {
+                    AcquisitionAction::ObserveRemote
+                } else if entry.cleanup_pending
+                    && entry.status == ProcessStatus::Failed
+                    && !node.policy.one_shot
+                {
+                    AcquisitionAction::CleanupRequired
+                } else if entry.managed || entry.status == ProcessStatus::Running {
+                    AcquisitionAction::CheckExisting
+                } else if data
+                    .readiness_turns
+                    .contains_key(&InstanceKey::new(lab_id, &entry.command_id))
+                {
+                    AcquisitionAction::WaitForAdmission
+                } else {
+                    AcquisitionAction::Launch
+                };
+                let current = entry
+                    .generation_id
+                    .filter(|_| entry.managed)
+                    .map(|generation_id| LaunchEvidence {
+                        generation_id,
+                        worktree_revision: entry.worktree.map(|worktree| worktree.revision),
+                        image_id: entry.container.map(|container| container.image_id),
+                    });
+                PlannedAcquisition {
+                    service_id: entry.command_id,
+                    instance_id: entry.instance_id,
+                    action,
+                    current,
+                }
+            })
+            .collect();
+        Ok(LaunchPlanView {
+            graph,
+            config_revision: data.config_revision,
+            runtime_revision: change.revision,
+            acquisitions,
+        })
     }
 
     pub fn activation_readiness(
@@ -493,6 +576,14 @@ impl HandyApplication {
             )
         };
         planned.map_err(|issue| {
+            if let dependency_graph::GraphIssue::Cycle { path } = &issue {
+                if path.iter().all(|id| crate::security::safe_routing_id(id)) {
+                    return AppError::new(
+                        "DEPENDENCY_CYCLE",
+                        format!("Dependency cycle through {}", path.join(" → ")),
+                    );
+                }
+            }
             let code = match &issue {
                 dependency_graph::GraphIssue::UndefinedReadiness { .. } => "READINESS_UNDEFINED",
                 dependency_graph::GraphIssue::Preflight {

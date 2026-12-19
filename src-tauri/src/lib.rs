@@ -68,7 +68,7 @@ mod desktop {
         DefinitionApplied, DefinitionApplyRequest, DefinitionPreview, DefinitionTrustReview,
         DesktopServiceChange,
     };
-    use crate::dependency_graph::{ExecutionGraph, ReadinessPolicy};
+    use crate::dependency_graph::ReadinessPolicy;
     use crate::execution_bindings::build_requests::{
         ImageBuildApplyRequest, ImageBuildApprovalRequest, ImageBuildPreviewRequest,
     };
@@ -362,8 +362,8 @@ mod desktop {
         lab_id: String,
         target: TargetRef,
         state: State<'_, AppState>,
-    ) -> Result<ExecutionGraph, AppError> {
-        state.core.preview_launch_plan(&target, &lab_id)
+    ) -> Result<crate::application::LaunchPlanView, AppError> {
+        state.core.preview_launch_plan_details(&target, &lab_id)
     }
 
     #[tauri::command]

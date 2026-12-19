@@ -512,6 +512,11 @@ async fn cli_previews_readiness_without_admission_and_observes_a_completed_one_s
     )
     .await;
     assert_eq!(preview["data"]["graph"]["startOrder"], json!(["job"]));
+    assert_eq!(
+        preview["data"]["graph"]["acquisitions"][0]["action"],
+        "launch"
+    );
+
     assert!(app.snapshot().operations.is_empty());
     assert!(app.snapshot().activations.is_empty());
 
@@ -535,6 +540,19 @@ async fn cli_previews_readiness_without_admission_and_observes_a_completed_one_s
     .await;
     assert_eq!(ready["data"]["readinessState"], "ready");
     let id = ready["data"]["activationId"].as_str().unwrap();
+    let reused = machine(
+        &connection,
+        &["start", "--service", "job", "--dry-run", "--json"],
+        0,
+    )
+    .await;
+    assert_eq!(
+        reused["data"]["graph"]["acquisitions"][0]["action"],
+        "checkExisting"
+    );
+    assert!(reused["data"]["graph"]["acquisitions"][0]["current"]["generationId"].is_string());
+    assert_eq!(app.snapshot().operations.len(), 1);
+
     let observed = machine(
         &connection,
         &["wait", "--activation", id, "--for", "ready", "--json"],

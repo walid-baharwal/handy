@@ -31,11 +31,19 @@ export interface GraphNode {
   policy: ReadinessPolicy;
 }
 
+export interface PlannedAcquisition {
+  serviceId: string;
+  instanceId: string;
+  action: "launch" | "checkExisting" | "waitForAdmission" | "observeRemote" | "cleanupRequired";
+  current?: NonNullable<ReadinessNodeResult["evidence"]>;
+}
+
 export interface GraphPlan {
   nodes: Record<string, GraphNode>;
   edges: { serviceId: string; prerequisite: string; condition: DependencyCondition }[];
   startOrder: string[];
   releaseOrder: string[];
+  acquisitions?: PlannedAcquisition[];
 }
 
 export interface ReadinessNodeResult {
