@@ -281,6 +281,18 @@ export default function App() {
                     operation.activationId === activation.id &&
                     ["queued", "running"].includes(operation.state),
                 );
+                const retry =
+                  activation.state === "partial" &&
+                  activation.serviceIds.some((id) =>
+                    operations.some(
+                      (operation) =>
+                        operation.action === "stop" &&
+                        operation.activationId === activation.id &&
+                        operation.results.some(
+                          (result) => result.commandId === id && result.outcome === "failed",
+                        ),
+                    ),
+                  );
                 const targetName =
                   activation.target.kind === "group"
                     ? config.groups[activation.target.id]?.name
@@ -292,6 +304,13 @@ export default function App() {
                     <div>
                       <strong>{targetName ?? activation.target.id}</strong> · {activation.state} ·{" "}
                       {activation.serviceIds.length} services
+                      {activation.serviceIds.length > 0 && (
+                        <small>
+                          {activation.serviceIds
+                            .map((id) => config.commands[id]?.name ?? id)
+                            .join(", ")}
+                        </small>
+                      )}
                       <small>
                         {activation.actor.kind === "ui"
                           ? "Desktop"
@@ -305,7 +324,7 @@ export default function App() {
                         void api.stopActivation(activation.id, sessionId).catch(showError);
                       }}
                     >
-                      {busy ? "In progress…" : "Release activation"}
+                      {busy ? "In progress…" : retry ? "Retry cleanup" : "Release activation"}
                     </button>
                   </div>
                 );
@@ -341,6 +360,12 @@ export default function App() {
                         {operation.results.length}/{operation.serviceIds.length} services
                       </span>
                       <code>{operation.id}</code>
+                      {operation.durableState && (
+                        <small>
+                          Last saved checkpoint · {operation.durableState} ·{" "}
+                          {operation.durableResultCount} services
+                        </small>
+                      )}
                       {operation.results.map((result) => (
                         <small key={result.commandId}>
                           {config.commands[result.commandId]?.name ?? result.commandId}:{" "}

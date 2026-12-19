@@ -57,6 +57,7 @@ export function GroupsView(
                     props.runtime[id]?.status,
                     props.config.commands[id]?.stopCommand,
                     props.runtime[id]?.managed,
+                    props.runtime[id]?.cleanupPending,
                   ),
                 );
                 const owned = hasDesktopActivation(

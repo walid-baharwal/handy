@@ -1,0 +1,92 @@
+#![cfg(feature = "core")]
+
+use handy_lib::application::HandyApplication;
+use handy_lib::ipc::{bridge, connect, LocalEndpoint};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::time::{sleep, timeout, Duration};
+use uuid::Uuid;
+
+struct TempProfile(PathBuf);
+
+impl TempProfile {
+    fn new() -> Self {
+        let directory = std::env::temp_dir().join(format!("h-{}", Uuid::new_v4().simple()));
+        fs::create_dir(&directory).unwrap();
+        Self(directory)
+    }
+}
+
+impl Drop for TempProfile {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn bridge_without_desktop_does_not_initialize_profile() {
+    let profile = TempProfile::new();
+    let error = bridge(profile.0.join("ipc/connection.json"))
+        .await
+        .unwrap_err();
+    assert!(error.starts_with("HANDY_UNAVAILABLE"));
+    assert!(fs::read_dir(&profile.0).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn rotated_credentials_are_revoked_and_reopening_disables_access() {
+    let profile = TempProfile::new();
+    let app = HandyApplication::open(profile.0.clone()).unwrap();
+    let endpoint = LocalEndpoint::start(app.clone(), &profile.0).unwrap();
+    assert!(!endpoint.status().enabled);
+    let connection_file = PathBuf::from(endpoint.set_enabled(true).unwrap().connection_file);
+    let old_credentials = profile.0.join("ipc/previous.json");
+    fs::copy(&connection_file, &old_credentials).unwrap();
+    assert!(connect(&connection_file).await.is_ok());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let directory = connection_file.parent().unwrap();
+        let directory_metadata = fs::metadata(directory).unwrap();
+        let socket_metadata = fs::metadata(directory.join("runtime.sock")).unwrap();
+        let file_metadata = fs::metadata(&connection_file).unwrap();
+        assert_eq!(directory_metadata.mode() & 0o777, 0o700);
+        assert!(socket_metadata.file_type().is_socket());
+        assert_eq!(socket_metadata.mode() & 0o777, 0o600);
+        assert_eq!(file_metadata.mode() & 0o077, 0);
+        assert_eq!(socket_metadata.uid(), directory_metadata.uid());
+        assert_eq!(file_metadata.uid(), directory_metadata.uid());
+    }
+
+    endpoint.set_enabled(true).unwrap();
+    let error = connect(&old_credentials).await.err().unwrap();
+    assert!(error.starts_with("MCP_ACCESS_DENIED"));
+    assert!(connect(&connection_file).await.is_ok());
+    let current_credentials = fs::read(&connection_file).unwrap();
+
+    drop(endpoint);
+    app.shutdown().await;
+    let closed_app = Arc::downgrade(&app);
+    drop(app);
+    timeout(Duration::from_secs(3), async {
+        while closed_app.strong_count() != 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("desktop IPC tasks did not release the owner");
+
+    // Restore only the connection file to model a desktop that exited before deleting it.
+    fs::write(&connection_file, current_credentials).unwrap();
+    let reopened = HandyApplication::open(profile.0.clone()).unwrap();
+    let endpoint = LocalEndpoint::start(reopened.clone(), &profile.0).unwrap();
+    assert!(!endpoint.status().enabled);
+    assert!(!connection_file.exists());
+    assert!(connect(&old_credentials).await.is_err());
+    endpoint.set_enabled(true).unwrap();
+    assert!(connect(&connection_file).await.is_ok());
+    drop(endpoint);
+    reopened.shutdown().await;
+}

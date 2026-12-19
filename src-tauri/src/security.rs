@@ -53,21 +53,83 @@ impl Environment {
             .into_owned()
     }
 
-    pub fn redact_value(&self, value: &mut Value) {
+    /// Project only human-authored text; identifiers and protocol fields are public routing data.
+    pub fn project_agent(&self, value: &mut Value) {
         match value {
-            Value::String(text) => *text = self.redact(text),
-            Value::Array(items) => items.iter_mut().for_each(|item| self.redact_value(item)),
+            Value::Array(items) => items.iter_mut().for_each(|item| self.project_agent(item)),
             Value::Object(items) => {
+                items.remove("originalIntent");
+                items.remove("observedServiceIds");
                 for (key, value) in items {
-                    if sensitive_key(key) {
-                        *value = Value::String("[redacted]".into());
+                    if matches!(key.as_str(), "projects" | "commands" | "groups")
+                        && value.is_object()
+                    {
+                        for item in value.as_object_mut().unwrap().values_mut() {
+                            self.project_agent(item);
+                        }
+                    } else if matches!(key.as_str(), "command" | "stopCommand" | "statusCommand") {
+                        if value.is_string() {
+                            *value = Value::String("[legacy shell text withheld]".into());
+                        } else {
+                            self.project_agent(value);
+                        }
+                    } else if matches!(
+                        key.as_str(),
+                        "name" | "baseDir" | "cwd" | "message" | "startupWarning" | "text"
+                    ) {
+                        if let Value::String(text) = value {
+                            *text = self.redact(text);
+                        }
                     } else {
-                        self.redact_value(value);
+                        self.project_agent(value);
                     }
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// Legacy IDs are routing data, unless they themselves resemble credentials.
+pub fn safe_routing_id(id: &str) -> bool {
+    if id.chars().any(char::is_control) {
+        return false;
+    }
+    static CREDENTIAL: OnceLock<Regex> = OnceLock::new();
+    !CREDENTIAL.get_or_init(|| Regex::new(r"(?i)(bearer\s+|://[^/\s]*@|(?:password|passwd|secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key)\s*[:=])").unwrap()).is_match(id)
+}
+
+pub fn safe_agent_routes(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().all(safe_agent_routes),
+        Value::Object(items) => items.iter().all(|(key, value)| {
+            if matches!(
+                key.as_str(),
+                "id" | "projectId" | "commandId" | "activationId"
+            ) {
+                value
+                    .as_str()
+                    .map_or_else(|| safe_agent_routes(value), safe_routing_id)
+            } else if matches!(key.as_str(), "commandIds" | "serviceIds") {
+                value.as_array().is_none_or(|items| {
+                    items
+                        .iter()
+                        .all(|item| item.as_str().is_none_or(safe_routing_id))
+                })
+            } else if matches!(key.as_str(), "projects" | "commands" | "groups") {
+                value.as_object().map_or_else(
+                    || safe_agent_routes(value),
+                    |items| {
+                        items
+                            .iter()
+                            .all(|(id, item)| safe_routing_id(id) && safe_agent_routes(item))
+                    },
+                )
+            } else {
+                safe_agent_routes(value)
+            }
+        }),
+        _ => true,
     }
 }
 
@@ -106,6 +168,33 @@ mod tests {
         assert!(!output.contains("abc.def"));
         assert!(!output.contains("user:pass"));
         assert!(output.contains("/bin"));
+    }
+
+    #[test]
+    fn projections_preserve_routing_fields_and_redact_text() {
+        let env = Environment::from_values(BTreeMap::from([("API_KEY".into(), "api".into())]));
+        let mut value = serde_json::json!({"id":"api", "status":"api", "name":"api", "command":"echo api", "originalIntent":{"id":"api"}});
+        env.project_agent(&mut value);
+        assert_eq!(value["id"], "api");
+        assert_eq!(value["status"], "api");
+        assert_eq!(value["name"], "[redacted]");
+        assert_eq!(value["command"], "[legacy shell text withheld]");
+        assert!(value.get("originalIntent").is_none());
+        assert!(safe_routing_id("api"));
+        assert!(!safe_routing_id("token=secret"));
+        assert!(!safe_routing_id("id\nnext"));
+        assert!(!safe_agent_routes(
+            &serde_json::json!({"entries":[{"commandId":"token=private"}]})
+        ));
+        assert!(!safe_agent_routes(
+            &serde_json::json!({"results":[{"commandId":"secret=value"}]})
+        ));
+        let mut tricky = serde_json::json!({"config":{"commands":{"originalIntent":{"id":"originalIntent","command":"hidden"}}}});
+        env.project_agent(&mut tricky);
+        assert_eq!(
+            tricky["config"]["commands"]["originalIntent"]["id"],
+            "originalIntent"
+        );
     }
 
     #[test]

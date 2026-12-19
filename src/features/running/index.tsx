@@ -33,6 +33,7 @@ export function RunningView(
     selectedEntry?.status,
     selectedCommand?.stopCommand,
     selectedEntry?.managed,
+    selectedEntry?.cleanupPending,
   );
   const allStatus = aggregateStatus(commands.map((command) => props.runtime[command.id]?.status))
     .toLowerCase()

@@ -62,6 +62,7 @@ export function ProjectsView(
                     props.runtime[command.id]?.status,
                     command.stopCommand,
                     props.runtime[command.id]?.managed,
+                    props.runtime[command.id]?.cleanupPending,
                   ),
                 );
                 const owned = hasDesktopActivation(
@@ -132,7 +133,12 @@ export function ProjectsView(
                       commands.map((command) => {
                         const entry = props.runtime[command.id];
                         const status = entry?.status ?? "stopped";
-                        const stoppable = canStop(status, command.stopCommand, entry?.managed);
+                        const stoppable = canStop(
+                          status,
+                          command.stopCommand,
+                          entry?.managed,
+                          entry?.cleanupPending,
+                        );
                         return (
                           <tr className="table-child-row" key={command.id}>
                             <td>

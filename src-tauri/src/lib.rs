@@ -138,13 +138,9 @@ mod desktop {
         expected_session_id: String,
         state: State<'_, AppState>,
     ) -> Result<Vec<Operation>, AppError> {
-        if expected_session_id != state.core.changes.session_id {
-            return Err(AppError::new(
-                "SESSION_CHANGED",
-                "Read a fresh snapshot before stopping services",
-            ));
-        }
-        state.core.stop_desktop_target(&target, &request_id)
+        state
+            .core
+            .stop_desktop_target(&target, &request_id, &expected_session_id)
     }
 
     #[tauri::command]

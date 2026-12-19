@@ -50,9 +50,15 @@ export function isLive(status?: ProcessStatus) {
   return Boolean(status && liveStatuses.includes(status));
 }
 
-export function canStop(status?: ProcessStatus, stopCommand?: string, managed = false) {
+export function canStop(
+  status?: ProcessStatus,
+  stopCommand?: string,
+  managed = false,
+  cleanupPending = false,
+) {
   const hasStopCommand = Boolean(stopCommand?.trim());
   return (
+    cleanupPending ||
     (isLive(status) && (managed || hasStopCommand)) ||
     ((status === "completed" || status === "failed") && hasStopCommand && managed)
   );

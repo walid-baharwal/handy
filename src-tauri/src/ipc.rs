@@ -172,11 +172,6 @@ impl LocalEndpoint {
         }
         let options =
             ListenerOptions::new().name(socket_name(&endpoint).map_err(|error| error.to_string())?);
-        #[cfg(unix)]
-        let options = {
-            use interprocess::os::unix::local_socket::ListenerOptionsExt;
-            options.mode(0o600)
-        };
         #[cfg(windows)]
         let options = {
             use interprocess::os::windows::{
@@ -188,6 +183,14 @@ impl LocalEndpoint {
             )
         };
         let listener = options.create_tokio().map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The owner-only directory protects the socket from bind until chmod.
+            // macOS cannot set the mode on an unbound socket descriptor.
+            fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600))
+                .map_err(|error| error.to_string())?;
+        }
         let access = Access::default();
         let server_access = access.clone();
         let session_id = app.changes.session_id.clone();

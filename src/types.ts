@@ -47,6 +47,7 @@ export interface RuntimeEntry {
   commandId: string;
   status: ProcessStatus;
   managed: boolean;
+  cleanupPending: boolean;
   health: "unknown" | "healthy" | "unhealthy";
   exitCode?: number;
   startedAt?: number;
@@ -98,6 +99,8 @@ export interface Operation {
   results: { commandId: string; outcome: string; status: ProcessStatus; message?: string }[];
   error?: { code: string; message: string };
   createdAt: number;
+  durableState?: Operation["state"];
+  durableResultCount?: number;
 }
 
 export interface ConnectionStatus {

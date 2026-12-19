@@ -26,11 +26,11 @@ export const api = {
   deleteGroup: (id: string, expectedRevision: number) =>
     invoke<Config>("delete_group", { id, expectedRevision }),
   start: (target: TargetRef, expectedSessionId: string) =>
-    submit<Operation>("start_target", { target, expectedSessionId }),
+    submit("start_target", { target }, expectedSessionId),
   stop: (target: TargetRef, expectedSessionId: string) =>
-    submit<Operation[]>("stop_target", { target, expectedSessionId }),
+    submit("stop_target", { target }, expectedSessionId).then((operation) => [operation]),
   stopActivation: (activationId: string, expectedSessionId: string) =>
-    submit<Operation>("stop_activation", { activationId, expectedSessionId }),
+    submit("stop_activation", { activationId }, expectedSessionId),
   operation: (id: string) => invoke<Operation>("get_operation", { id }),
   logs: (cursor?: LogCursor) =>
     invoke<LogPage>("read_logs", { request: { cursor, maxEntries: 200, maxBytes: 262144 } }),
@@ -39,19 +39,132 @@ export const api = {
   onChange: (handler: () => void): Promise<UnlistenFn> => listen("application-changed", handler),
 };
 
-// Keep a failed submission's key so a retry of the same action cannot create another activation.
-const pending = new Map<string, string>();
-async function submit<T>(command: string, arguments_: Record<string, unknown>): Promise<T> {
-  const fingerprint = JSON.stringify([command, arguments_]);
-  const requestId = pending.get(fingerprint) ?? crypto.randomUUID();
-  pending.set(fingerprint, requestId);
+interface PendingRequest {
+  requestId: string;
+  sessionId: string;
+}
+
+const pending = new Map<string, PendingRequest>();
+const inFlight = new Map<string, Promise<Operation>>();
+const storagePrefix = "handy.pending-operation.";
+
+function readPending(fingerprint: string): PendingRequest | undefined {
+  const active = pending.get(fingerprint);
+  if (active) return active;
   try {
-    const result = await invoke<T>(command, { ...arguments_, requestId });
-    pending.delete(fingerprint);
+    const saved = localStorage.getItem(storagePrefix + fingerprint);
+    if (!saved) return undefined;
+    const request = JSON.parse(saved);
+    if (typeof request?.requestId === "string" && typeof request?.sessionId === "string") {
+      return request;
+    }
+  } catch {
+    // The in-memory key is still available if WebView storage is unavailable.
+  }
+  return undefined;
+}
+
+function recordPending(fingerprint: string, request?: PendingRequest) {
+  if (request) pending.set(fingerprint, request);
+  else pending.delete(fingerprint);
+  try {
+    if (request) localStorage.setItem(storagePrefix + fingerprint, JSON.stringify(request));
+    else localStorage.removeItem(storagePrefix + fingerprint);
+  } catch {
+    // The in-memory key is still available if WebView storage is unavailable.
+  }
+}
+
+function errorCode(error: unknown) {
+  return error && typeof error === "object" && "code" in error && typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
+async function findReceipt(requestId: string): Promise<Operation | undefined> {
+  try {
+    return await api.operation(requestId);
+  } catch (error) {
+    if (errorCode(error) === "OPERATION_NOT_FOUND") return undefined;
+    throw error;
+  }
+}
+
+function clearPending(fingerprint: string, request: PendingRequest) {
+  const current = readPending(fingerprint);
+  if (current?.requestId === request.requestId && current.sessionId === request.sessionId) {
+    recordPending(fingerprint);
+  }
+}
+
+function submit(
+  command: "start_target" | "stop_target" | "stop_activation",
+  target: { target: TargetRef } | { activationId: string },
+  sessionId: string,
+): Promise<Operation> {
+  const fingerprint = JSON.stringify([command, target]);
+  const existing = inFlight.get(fingerprint);
+  if (existing) return existing;
+  const promise = submitOnce(command, target, sessionId).finally(() => {
+    if (inFlight.get(fingerprint) === promise) inFlight.delete(fingerprint);
+  });
+  inFlight.set(fingerprint, promise);
+  return promise;
+}
+
+async function submitOnce(
+  command: "start_target" | "stop_target" | "stop_activation",
+  target: { target: TargetRef } | { activationId: string },
+  sessionId: string,
+): Promise<Operation> {
+  const fingerprint = JSON.stringify([command, target]);
+  const previous = readPending(fingerprint);
+  const request = previous ?? { requestId: crypto.randomUUID(), sessionId };
+  if (previous) {
+    const receipt = await findReceipt(request.requestId);
+    if (receipt) {
+      clearPending(fingerprint, request);
+      return receipt;
+    }
+    if (request.sessionId !== sessionId) {
+      clearPending(fingerprint, request);
+      throw {
+        code: "SESSION_CHANGED",
+        message: `No receipt was found for request ${request.requestId} from the previous runtime. Review the current snapshot before starting a new operation.`,
+      };
+    }
+  }
+
+  const current = readPending(fingerprint);
+  if (
+    current &&
+    (current.requestId !== request.requestId || current.sessionId !== request.sessionId)
+  ) {
+    throw {
+      code: "REQUEST_SUPERSEDED",
+      message: "Another request is already pending for this action.",
+    };
+  }
+  recordPending(fingerprint, request);
+  const args = { ...target, requestId: request.requestId, expectedSessionId: request.sessionId };
+  try {
+    const result =
+      command === "stop_target"
+        ? (await invoke<Operation[]>(command, args))[0]
+        : await invoke<Operation>(command, args);
+    clearPending(fingerprint, request);
     return result;
   } catch (error) {
-    // Application errors are definitive. Transport failures retain their key for the next retry.
-    if (typeof error === "object" && error && "code" in error) pending.delete(fingerprint);
+    const code = errorCode(error);
+    if (code && code !== "RECEIPT_DURABILITY_UNCERTAIN") {
+      clearPending(fingerprint, request);
+    } else {
+      const receipt = await findReceipt(request.requestId).catch(() => undefined);
+      if (receipt) {
+        clearPending(fingerprint, request);
+        return receipt;
+      }
+    }
     throw error;
   }
 }

@@ -61,9 +61,13 @@ After the user starts implementation, continue from the first incomplete item th
 | Field | Value |
 | --- | --- |
 | Last verified feature commit | `8f3f9fd` |
-| Active work | Phase 1 review complete. Repairs have not started. |
+| Active work | Phase 1 runtime repairs are in progress on PR #7. Integration, independent review, candidate checks and packaged smoke remain pending. |
 | Next proof | Reproduce the launch-marker race and identifier corruption, then add the remaining phase 1 regression cases. |
 | PR / CI / merge | None for the MCP branch at baseline |
 | Environment | See [local prerequisites](plan/verification.md#local-prerequisites). |
 
 **Finish line.** All seven checklists pass, the product changes reach `main`, and the final handoff links the PRs, merge commits, CI and packaged evidence. Signing, auto-update distribution, release publication, connecting a real agent account and changes to cloud infrastructure are separate work.
+
+## UI continuity
+
+Preserve Handy’s existing visual identity, layout and distinctive design throughout the roadmap. Phase 1 UI changes should improve the legibility of ownership, cleanup, retry and pending states without a redesign.

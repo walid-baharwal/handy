@@ -1,11 +1,11 @@
 use crate::events::Changes;
 use crate::model::{Config, Group, HandyCommand, Project, TargetKind, TargetRef};
-use crate::runtime::{LogEntry, ProcessStatus, RuntimeEntry, RuntimeManager};
+use crate::runtime::{LogEntry, ProcessStatus, RuntimeEntry, RuntimeManager, StartDisposition};
 use crate::security::Environment;
 use crate::store::ConfigStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -75,6 +75,28 @@ pub enum Action {
     Stop,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OriginalIntent {
+    version: u8,
+    action: Action,
+    target: Option<TargetRef>,
+    activation_id: Option<String>,
+    expected_session_id: String,
+}
+
+impl From<&OperationRequest> for OriginalIntent {
+    fn from(request: &OperationRequest) -> Self {
+        Self {
+            version: 1,
+            action: request.action,
+            target: request.target.clone(),
+            activation_id: request.activation_id.clone(),
+            expected_session_id: request.expected_session_id.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceResult {
@@ -100,6 +122,33 @@ pub struct Operation {
     pub service_ids: Vec<String>,
     pub results: Vec<ServiceResult>,
     pub error: Option<AppError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_intent: Option<OriginalIntent>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub durable_state: Option<String>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub durable_result_count: Option<usize>,
+}
+
+impl Operation {
+    fn matches_intent(&self, intent: &OriginalIntent) -> bool {
+        if let Some(original) = &self.original_intent {
+            return original == intent;
+        }
+        // The old desktop target path and an explicit desktop release could produce
+        // identical receipts containing only the chosen activation.
+        if self.action == Action::Stop && self.actor.kind == "ui" && self.activation_id.is_some() {
+            return false;
+        }
+        self.action == intent.action
+            && self.target == intent.target
+            && self
+                .activation_id
+                .as_ref()
+                .filter(|_| self.action == Action::Stop)
+                == intent.activation_id.as_ref()
+            && self.runtime_session_id == intent.expected_session_id
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -110,11 +159,13 @@ pub struct Activation {
     pub actor: Actor,
     pub state: String,
     pub service_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    observed_service_ids: BTreeSet<String>,
 }
 
 impl Activation {
     fn owns(&self) -> bool {
-        !matches!(self.state.as_str(), "stopped" | "interrupted")
+        !self.service_ids.is_empty() && self.state != "interrupted"
     }
 }
 
@@ -131,6 +182,21 @@ struct Data {
     journal: Journal,
     warning: Option<String>,
     closing: bool,
+    durable_progress: BTreeMap<String, (String, usize)>,
+    unconfirmed_write: Option<Journal>,
+}
+
+impl Data {
+    fn receipt(&self, operation: &Operation) -> Operation {
+        let mut receipt = operation.clone();
+        if let Some((state, results)) = self.durable_progress.get(&operation.request_id) {
+            if *state != operation.state || *results != operation.results.len() {
+                receipt.durable_state = Some(state.clone());
+                receipt.durable_result_count = Some(*results);
+            }
+        }
+        receipt
+    }
 }
 
 #[derive(Serialize)]
@@ -180,7 +246,9 @@ pub struct HandyApplication {
     pub runtime: Arc<RuntimeManager>,
     pub changes: Arc<Changes>,
     gate: AsyncMutex<()>,
-    queue: tokio::sync::mpsc::UnboundedSender<(Operation, Config)>,
+    queue: tokio::sync::mpsc::Sender<(Operation, Config)>,
+    #[cfg(test)]
+    fail_after_replace: std::sync::atomic::AtomicBool,
     _owner: crate::ipc::InstanceGuard,
 }
 
@@ -218,7 +286,7 @@ impl HandyApplication {
             activation.state = "interrupted".into();
         }
         let changes = Arc::new(Changes::new());
-        let (queue, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (queue, mut receiver) = tokio::sync::mpsc::channel(64);
         let app = Arc::new(Self {
             data: Mutex::new(Data {
                 config: loaded.config,
@@ -226,6 +294,8 @@ impl HandyApplication {
                 journal,
                 warning: loaded.warning,
                 closing: false,
+                durable_progress: BTreeMap::new(),
+                unconfirmed_write: None,
             }),
             store,
             journal_path,
@@ -233,9 +303,16 @@ impl HandyApplication {
             changes,
             gate: AsyncMutex::new(()),
             queue,
+            #[cfg(test)]
+            fail_after_replace: false.into(),
             _owner: owner,
         });
-        app.persist(&app.data.lock().unwrap().journal)?;
+        {
+            let mut data = app.data.lock().unwrap();
+            let journal = data.journal.clone();
+            app.save_receipts(&mut data, &journal)
+                .map_err(|_| "Could not confirm recovery of operation receipts")?;
+        }
         let weak = Arc::downgrade(&app);
         tokio::spawn(async move {
             while let Some((operation, config)) = receiver.recv().await {
@@ -246,20 +323,70 @@ impl HandyApplication {
         Ok(app)
     }
 
-    fn persist(&self, journal: &Journal) -> Result<(), String> {
-        crate::store::write_private_json(&self.journal_path, journal)
+    fn persist(&self, journal: &Journal) -> Result<(), crate::store::PrivateWriteError> {
+        crate::store::replace_private_json(&self.journal_path, journal)?;
+        #[cfg(test)]
+        if self
+            .fail_after_replace
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::store::PrivateWriteError {
+                message: "Injected failure after replacement".into(),
+                replaced: true,
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_receipt_sync_after_replace(&self) {
+        self.fail_after_replace
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn mark_durable(data: &mut Data, journal: &Journal) {
+        data.durable_progress = journal
+            .operations
+            .iter()
+            .map(|(key, operation)| {
+                (
+                    key.clone(),
+                    (operation.state.clone(), operation.results.len()),
+                )
+            })
+            .collect();
+    }
+
+    fn reconcile_receipts(&self, data: &mut Data) -> Result<(), ()> {
+        if let Some(expected) = &data.unconfirmed_write {
+            let disk = fs::read(&self.journal_path).map_err(|_| ())?;
+            if serde_json::to_vec_pretty(expected).map_err(|_| ())? != disk {
+                return Err(());
+            }
+            crate::store::sync_parent(&self.journal_path).map_err(|_| ())?;
+            let confirmed = data.unconfirmed_write.take().unwrap();
+            Self::mark_durable(data, &confirmed);
+        }
+        Ok(())
+    }
+
+    fn save_receipts(&self, data: &mut Data, journal: &Journal) -> Result<(), bool> {
+        self.reconcile_receipts(data).map_err(|_| true)?;
+        match self.persist(journal) {
+            Ok(()) => Self::mark_durable(data, journal),
+            Err(error) if error.replaced => {
+                data.unconfirmed_write = Some(journal.clone());
+                self.reconcile_receipts(data).map_err(|_| true)?;
+            }
+            Err(_) => return Err(false),
+        }
+        Ok(())
     }
 
     pub fn snapshot(&self) -> Snapshot {
         let data = self.data.lock().unwrap();
-        let mut runtime: Vec<_> = data
-            .config
-            .commands
-            .keys()
-            .map(|id| self.runtime.entry(id))
-            .collect();
+        let (mut runtime, change) = self.runtime.view(data.config.commands.keys());
         runtime.sort_by(|a, b| a.command_id.cmp(&b.command_id));
-        let change = self.changes.current();
         Snapshot {
             session_id: change.session_id,
             revision: change.revision,
@@ -267,26 +394,19 @@ impl HandyApplication {
             config: data.config.clone(),
             runtime,
             activations: data.journal.activations.values().cloned().collect(),
-            operations: data.journal.operations.values().cloned().collect(),
+            operations: data
+                .journal
+                .operations
+                .values()
+                .map(|operation| data.receipt(operation))
+                .collect(),
             startup_warning: data.warning.clone(),
         }
     }
 
     pub fn agent_snapshot(&self) -> Value {
         let mut snapshot = serde_json::to_value(self.snapshot()).unwrap();
-        if let Some(commands) = snapshot
-            .pointer_mut("/config/commands")
-            .and_then(Value::as_object_mut)
-        {
-            for command in commands.values_mut() {
-                for key in ["command", "stopCommand", "statusCommand"] {
-                    if let Some(value) = command.get_mut(key) {
-                        *value = json!("[legacy shell text withheld]");
-                    }
-                }
-            }
-        }
-        self.runtime.environment.redact_value(&mut snapshot);
+        self.runtime.environment.project_agent(&mut snapshot);
         snapshot
     }
 
@@ -313,40 +433,74 @@ impl HandyApplication {
                 "The log cursor is ahead of the current runtime",
             ));
         }
-        let (entries, sequence, earliest_sequence, has_more, gap) = self.runtime.read_logs(
-            after,
-            request.command_id.as_deref(),
-            max_entries,
-            max_bytes - 512,
-        );
-        if has_more && entries.is_empty() && sequence == after {
-            return Err(AppError::new(
+        // Size the complete serialized page, including cursor, escaped strings and metadata.
+        // Search is bounded by log2(maxBytes); each read snapshots the buffer before sizing.
+        let snapshot = self.runtime.log_read_snapshot(after);
+        let mut low = 0usize;
+        let mut high = max_bytes;
+        let mut first = true;
+        let mut best = None;
+        while low <= high {
+            let budget = if first {
+                first = false;
+                max_bytes
+            } else {
+                low + (high - low) / 2
+            };
+            let (entries, sequence, earliest_sequence, has_more, gap) =
+                RuntimeManager::read_log_snapshot(
+                    &snapshot,
+                    after,
+                    request.command_id.as_deref(),
+                    max_entries,
+                    budget,
+                );
+            let page = LogPage {
+                entries,
+                cursor: LogCursor {
+                    session_id: self.changes.session_id.clone(),
+                    sequence,
+                },
+                earliest_sequence,
+                has_more,
+                gap,
+                reset,
+            };
+            if serde_json::to_vec(&page).unwrap().len() <= max_bytes {
+                best = Some(page);
+                low = budget + 1;
+            } else if budget == 0 {
+                break;
+            } else {
+                high = budget - 1;
+            }
+        }
+        match best {
+            Some(page)
+                if !(page.has_more && page.entries.is_empty() && page.cursor.sequence == after) =>
+            {
+                Ok(page)
+            }
+            _ => Err(AppError::new(
                 "LOG_BUDGET_TOO_SMALL",
                 "maxBytes cannot fit this entry's metadata; increase the byte budget",
-            ));
+            )),
         }
-        Ok(LogPage {
-            entries,
-            cursor: LogCursor {
-                session_id: self.changes.session_id.clone(),
-                sequence,
-            },
-            earliest_sequence,
-            has_more,
-            gap,
-            reset,
-        })
     }
 
     pub fn operation(&self, id: &str) -> Result<Operation, AppError> {
-        self.data
-            .lock()
-            .unwrap()
-            .journal
+        let id = Uuid::parse_str(id).map_or_else(|_| id.to_owned(), |id| id.to_string());
+        let data = self.data.lock().unwrap();
+        data.journal
             .operations
-            .values()
-            .find(|op| op.id == id || op.request_id == id)
-            .cloned()
+            .get(&id)
+            .or_else(|| {
+                data.journal
+                    .operations
+                    .values()
+                    .find(|operation| operation.id == id)
+            })
+            .map(|operation| data.receipt(operation))
             .ok_or_else(|| {
                 AppError::new(
                     "OPERATION_NOT_FOUND",
@@ -360,32 +514,42 @@ impl HandyApplication {
         mut request: OperationRequest,
         actor: Actor,
     ) -> Result<Operation, AppError> {
-        request.request_id = Uuid::parse_str(&request.request_id)
-            .map_err(|_| {
-                AppError::new(
-                    "INVALID_REQUEST_ID",
-                    "requestId must be a UUID reused for identical retries",
-                )
-            })?
-            .to_string();
         let mut data = self.data.lock().unwrap();
+        request.request_id = normalize_uuid(
+            &request.request_id,
+            "INVALID_REQUEST_ID",
+            "requestId must be a UUID reused for identical retries",
+        )?;
+        request.expected_session_id = normalize_uuid(
+            &request.expected_session_id,
+            "INVALID_SESSION_ID",
+            "expectedSessionId must be a UUID",
+        )?;
+        if let Some(id) = &mut request.activation_id {
+            *id = normalize_uuid(id, "INVALID_ACTIVATION_ID", "activationId must be a UUID")?;
+        }
+        if actor.kind == "mcp"
+            && !crate::security::safe_agent_routes(&json!({
+                "config": data.config,
+                "activations": data.journal.activations,
+                "operations": data.journal.operations,
+                "target": request.target,
+            }))
+        {
+            return Err(AppError::new("UNSAFE_IDENTIFIER", "A saved identifier cannot be exposed to automation. Repair it in Handy before using MCP."));
+        }
+        let intent = OriginalIntent::from(&request);
         if let Some(existing) = data.journal.operations.get(&request.request_id) {
-            if existing.action != request.action
-                || existing.target != request.target
-                || existing
-                    .activation_id
-                    .as_deref()
-                    .filter(|_| request.action == Action::Stop)
-                    != request.activation_id.as_deref()
-                || existing.runtime_session_id != request.expected_session_id
-            {
+            if !existing.matches_intent(&intent) {
                 return Err(AppError::new(
                     "IDEMPOTENCY_CONFLICT",
-                    "This request key was already used for different arguments",
+                    "This request key was already used for different or ambiguous arguments",
                 ));
             }
-            return Ok(existing.clone());
+            return Ok(data.receipt(existing));
         }
+        self.reconcile_receipts(&mut data)
+            .map_err(|_| receipt_uncertain(&request.request_id))?;
         if data.closing {
             return Err(AppError::new("SHUTTING_DOWN", "Handy is shutting down"));
         }
@@ -433,44 +597,75 @@ impl HandyApplication {
                         target: target.clone(),
                         actor: actor.clone(),
                         state: "starting".into(),
-                        service_ids: ids.clone(),
+                        service_ids: Vec::new(),
+                        observed_service_ids: BTreeSet::new(),
                     },
                 );
                 (ids, Some(id))
             }
             Action::Stop => {
-                if request.activation_id.is_none() && actor.kind == "ui" {
-                    let target = request.target.as_ref().ok_or_else(|| {
-                        AppError::new(
-                            "INVALID_ARGUMENTS",
-                            "Stop requires a target or activation ID",
-                        )
-                    })?;
-                    let mut ids: Vec<_> = data.config.resolve(target)?.into_iter().collect();
-                    ids.sort();
-                    (ids, None)
-                } else {
-                    if request.target.is_some() || request.activation_id.is_none() {
+                let selected = match (&request.target, &request.activation_id) {
+                    (Some(target), None) if actor.kind == "ui" => {
+                        let mut matching = journal.activations.values().filter(|activation| {
+                            activation.target == *target && activation.actor.kind == "ui"
+                        });
+                        matching
+                            .clone()
+                            .find(|activation| activation.owns())
+                            .or_else(|| matching.find(|activation| activation.state == "starting"))
+                    }
+                    (None, Some(id)) => Some(journal.activations.get(id).ok_or_else(|| {
+                        AppError::new("ACTIVATION_NOT_FOUND", "Unknown activation ID")
+                    })?),
+                    _ => {
                         return Err(AppError::new(
                             "INVALID_ARGUMENTS",
-                            "Stop requires activationId and no target",
-                        ));
+                            "Stop requires an activation ID or a desktop target",
+                        ))
                     }
-                    let id = request.activation_id.as_ref().unwrap();
-                    let activation = journal.activations.get(id).ok_or_else(|| {
-                        AppError::new("ACTIVATION_NOT_FOUND", "Unknown activation ID")
-                    })?;
+                };
+                if let Some(activation) = selected {
                     if activation.state == "interrupted" {
                         return Err(AppError::new("OWNERSHIP_LOST", "This activation predates the current runtime; inspect external services"));
                     }
-                    (activation.service_ids.clone(), Some(id.clone()))
+                    // An earlier queued start can acquire additional members before this release runs.
+                    let ids = if activation.state == "starting" {
+                        journal
+                            .operations
+                            .values()
+                            .find(|operation| {
+                                operation.action == Action::Start
+                                    && operation.activation_id.as_ref() == Some(&activation.id)
+                            })
+                            .map(|operation| operation.service_ids.clone())
+                            .unwrap_or_else(|| activation.service_ids.clone())
+                    } else {
+                        activation.service_ids.clone()
+                    };
+                    (ids, Some(activation.id.clone()))
+                } else {
+                    let mut ids: Vec<_> = data
+                        .config
+                        .resolve(request.target.as_ref().unwrap())?
+                        .into_iter()
+                        .collect();
+                    ids.sort();
+                    (ids, None)
                 }
             }
         };
         // Freeze definitions and environment before admitting the operation. Configuration edits
         // are blocked while any operation is queued or running.
         let config = data.config.clone();
-        let operation = Operation {
+        let slot = self.queue.try_reserve().map_err(|error| match error {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                AppError::new("RUNTIME_BUSY", "The operation queue is full; retry shortly")
+            }
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                AppError::new("RUNTIME_UNAVAILABLE", "The operation worker is unavailable")
+            }
+        })?;
+        let mut operation = Operation {
             id: Uuid::new_v4().to_string(),
             request_id: request.request_id.clone(),
             runtime_session_id: self.changes.session_id.clone(),
@@ -486,25 +681,40 @@ impl HandyApplication {
             service_ids,
             results: Vec::new(),
             error: None,
+            original_intent: Some(intent),
+            durable_state: None,
+            durable_result_count: None,
         };
         journal
             .operations
-            .insert(request.request_id, operation.clone());
-        self.persist(&journal).map_err(|_| {
-            AppError::new(
+            .insert(request.request_id.clone(), operation.clone());
+        match self.save_receipts(&mut data, &journal) {
+            Ok(()) => {
+                data.journal = journal;
+                self.changes.notify();
+                slot.send((operation.clone(), config));
+                Ok(operation)
+            }
+            Err(false) => Err(AppError::new(
                 "RECEIPT_WRITE_FAILED",
                 "No operation started because its receipt could not be saved",
-            )
-        })?;
-        data.journal = journal;
-        self.changes.notify();
-        self.queue.send((operation.clone(), config)).map_err(|_| {
-            AppError::new(
-                "RUNTIME_UNAVAILABLE",
-                "Operation worker is unavailable; inspect its durable receipt before retrying",
-            )
-        })?;
-        Ok(operation)
+            )),
+            Err(true) => {
+                let error = receipt_uncertain(&request.request_id);
+                operation.state = "interrupted".into();
+                operation.error = Some(error.clone());
+                if operation.action == Action::Start {
+                    if let Some(id) = &operation.activation_id {
+                        journal.activations.get_mut(id).unwrap().state = "interrupted".into();
+                    }
+                }
+                journal.operations.insert(request.request_id, operation);
+                data.journal = journal;
+                data.warning = Some(error.message.clone());
+                self.changes.notify();
+                Err(error)
+            }
+        }
     }
 
     async fn execute(self: Arc<Self>, mut operation: Operation, config: Config) {
@@ -517,75 +727,48 @@ impl HandyApplication {
                     "SHUTTING_DOWN",
                     "Queued operation was not executed because Handy is shutting down",
                 ));
-                if let Some(activation) = operation
-                    .activation_id
-                    .as_ref()
-                    .and_then(|id| data.journal.activations.get_mut(id))
-                {
-                    activation.state = "interrupted".into();
+                if operation.action == Action::Start {
+                    if let Some(id) = &operation.activation_id {
+                        data.journal.activations.get_mut(id).unwrap().state = "interrupted".into();
+                    }
                 }
                 self.checkpoint(&mut data, &operation);
                 return;
             }
+            operation.state = "running".into();
+            self.checkpoint(&mut data, &operation);
         }
-        operation.state = "running".into();
-        self.update_operation(&operation);
         for id in &operation.service_ids {
-            let released = operation.activation_id.as_ref().is_some_and(|id| {
-                self.data
-                    .lock()
-                    .unwrap()
-                    .journal
-                    .activations
-                    .get(id)
-                    .is_some_and(|activation| activation.state == "stopped")
-            });
-            if operation.action == Action::Stop && released {
-                operation.results.push(ServiceResult {
-                    command_id: id.clone(),
-                    outcome: "already_released".into(),
-                    status: self.runtime.entry(id).status,
-                    message: None,
-                });
-                self.update_operation(&operation);
-                continue;
-            }
             let command = &config.commands[id];
             let project = &config.projects[&command.project_id];
+            let mut acquisition = None;
             let outcome = if operation.action == Action::Start {
                 match self.runtime.start(command.clone(), project.clone()).await {
                     Err(error) => Err(error),
-                    Ok(()) => {
-                        // This is launch acknowledgement, not readiness. Catch immediate shell failures;
-                        // later exits remain authoritative in the runtime snapshot.
+                    Ok(StartDisposition::Observed) => {
+                        acquisition = Some(StartDisposition::Observed);
+                        Ok("observed")
+                    }
+                    Ok(StartDisposition::Managed) => {
+                        // Allow immediate shell failures to surface. This is launch acknowledgement.
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        if self.runtime.status(id) == Some(ProcessStatus::Failed) {
+                        let entry = self.runtime.entry(id);
+                        if entry.status == ProcessStatus::Failed {
+                            if entry.managed {
+                                acquisition = Some(StartDisposition::Managed);
+                            }
                             Err("START_FAILED: process exited during launch; inspect logs".into())
                         } else {
+                            acquisition = Some(StartDisposition::Managed);
                             Ok("started")
                         }
                     }
                 }
             } else {
-                let retained = {
-                    let data = self.data.lock().unwrap();
-                    data.journal.activations.values().any(|activation| {
-                        activation.owns()
-                            && Some(&activation.id) != operation.activation_id.as_ref()
-                            && activation.service_ids.contains(id)
-                    })
-                };
-                if retained {
-                    Ok("retained")
-                } else if self.runtime.can_stop(command)
-                    && (self.runtime.entry(id).managed
-                        || operation.actor.kind == "ui" && operation.target.is_some())
-                {
-                    self.runtime.stop(command, project).await.map(|_| "stopped")
-                } else {
-                    Ok("external_or_stopped")
-                }
+                self.release_service(&operation, command, project).await
             };
+
+            let succeeded = outcome.is_ok();
             let (outcome, message) = match outcome {
                 Ok(outcome) => (outcome.into(), None),
                 Err(error) => (
@@ -599,7 +782,23 @@ impl HandyApplication {
                 status: self.runtime.entry(id).status,
                 message,
             });
-            self.update_operation(&operation);
+            let mut data = self.data.lock().unwrap();
+            if let Some(activation) = operation
+                .activation_id
+                .as_ref()
+                .and_then(|id| data.journal.activations.get_mut(id))
+            {
+                if let Some(acquired) = acquisition {
+                    activation.service_ids.push(id.clone());
+                    if acquired == StartDisposition::Observed {
+                        activation.observed_service_ids.insert(id.clone());
+                    }
+                } else if operation.action == Action::Stop && succeeded {
+                    activation.service_ids.retain(|held| held != id);
+                    activation.observed_service_ids.remove(id);
+                }
+            }
+            self.checkpoint(&mut data, &operation);
         }
         let failures = operation
             .results
@@ -620,14 +819,10 @@ impl HandyApplication {
             .as_ref()
             .and_then(|id| data.journal.activations.get_mut(id))
         {
-            activation.state = if operation.action == Action::Start {
-                if failures == 0 {
-                    "active"
-                } else {
-                    "partial"
-                }
-            } else if failures == 0 {
+            activation.state = if activation.service_ids.is_empty() {
                 "stopped"
+            } else if failures == 0 {
+                "active"
             } else {
                 "partial"
             }
@@ -636,17 +831,52 @@ impl HandyApplication {
         self.checkpoint(&mut data, &operation);
     }
 
-    fn update_operation(&self, operation: &Operation) {
-        let mut data = self.data.lock().unwrap();
-        self.checkpoint(&mut data, operation);
+    async fn release_service(
+        &self,
+        operation: &Operation,
+        command: &HandyCommand,
+        project: &Project,
+    ) -> Result<&'static str, String> {
+        let explicit_desktop = operation.activation_id.is_none() && operation.actor.kind == "ui";
+        {
+            let data = self.data.lock().unwrap();
+            if let Some(id) = &operation.activation_id {
+                let activation = &data.journal.activations[id];
+                if !activation.service_ids.contains(&command.id) {
+                    return Ok("already_released");
+                }
+                if activation.observed_service_ids.contains(&command.id) {
+                    return Ok("external_or_stopped");
+                }
+            }
+            if data.journal.activations.values().any(|activation| {
+                activation.owns()
+                    && Some(&activation.id) != operation.activation_id.as_ref()
+                    && activation.service_ids.contains(&command.id)
+                    && (explicit_desktop || !activation.observed_service_ids.contains(&command.id))
+            }) {
+                return Ok("retained");
+            }
+        }
+        self.runtime
+            .release(command, project, explicit_desktop)
+            .await
+            .map(|stopped| {
+                if stopped {
+                    "stopped"
+                } else {
+                    "external_or_stopped"
+                }
+            })
     }
 
     fn checkpoint(&self, data: &mut Data, operation: &Operation) {
         data.journal
             .operations
             .insert(operation.request_id.clone(), operation.clone());
-        if self.persist(&data.journal).is_err() {
-            data.warning = Some("Operation progress could not be saved; accepted receipts remain authoritative after restart".into());
+        let journal = data.journal.clone();
+        if self.save_receipts(data, &journal).is_err() {
+            data.warning = Some("Operation progress could not be saved; the last durable checkpoint remains authoritative after restart".into());
         }
         self.changes.notify();
     }
@@ -655,36 +885,28 @@ impl HandyApplication {
         self: &Arc<Self>,
         target: &TargetRef,
         request_id: &str,
+        expected_session_id: &str,
     ) -> Result<Vec<Operation>, AppError> {
-        // Target controls release desktop acquisitions only. Explicit activation controls in the
-        // UI can release an agent acquisition without implicitly releasing another owner.
-        if let Ok(existing) = self.operation(request_id) {
-            return Ok(vec![existing]);
-        }
-        let activation = self.snapshot().activations.into_iter().find(|activation| {
-            activation.target == *target && activation.actor.kind == "ui" && activation.owns()
-        });
-        let (target, activation_id) = if let Some(activation) = activation {
-            (None, Some(activation.id))
-        } else {
-            (Some(target.clone()), None)
-        };
-        Ok(vec![self.submit(
+        self.submit(
             OperationRequest {
                 request_id: request_id.into(),
-                expected_session_id: self.changes.session_id.clone(),
+                expected_session_id: expected_session_id.into(),
                 action: Action::Stop,
-                target,
-                activation_id,
+                target: Some(target.clone()),
+                activation_id: None,
             },
             Actor::desktop(),
-        )?])
+        )
+        .map(|operation| vec![operation])
     }
 
     pub async fn reconcile(&self) {
         let _guard = self.gate.lock().await;
-        let config = self.data.lock().unwrap().config.clone();
-        self.runtime.refresh_statuses(&config).await;
+        let (config, revision) = {
+            let data = self.data.lock().unwrap();
+            (data.config.clone(), data.config_revision)
+        };
+        self.runtime.refresh_statuses(&config, revision).await;
     }
 
     pub async fn shutdown(&self) {
@@ -773,9 +995,27 @@ impl HandyApplication {
             }
         }
         self.store.save(&next)?;
+        let invalidated: Vec<_> = data
+            .config
+            .commands
+            .iter()
+            .filter_map(|(id, old)| {
+                let changed = next.commands.get(id).is_none_or(|new| {
+                    old.project_id != new.project_id
+                        || old.cwd != new.cwd
+                        || old.command != new.command
+                        || old.stop_command != new.stop_command
+                        || old.status_command != new.status_command
+                        || data.config.projects[&old.project_id].base_dir
+                            != next.projects[&new.project_id].base_dir
+                });
+                changed.then(|| id.clone())
+            })
+            .collect();
         data.config = next.clone();
         data.config_revision += 1;
-        self.changes.notify();
+        self.runtime
+            .configuration_changed(data.config_revision, &invalidated);
         Ok(next)
     }
 
@@ -908,4 +1148,19 @@ impl HandyApplication {
             Ok(())
         })
     }
+}
+
+fn normalize_uuid(value: &str, code: &str, message: &str) -> Result<String, AppError> {
+    Uuid::parse_str(value)
+        .map(|id| id.to_string())
+        .map_err(|_| AppError::new(code, message))
+}
+
+fn receipt_uncertain(request_id: &str) -> AppError {
+    AppError::new(
+        "RECEIPT_DURABILITY_UNCERTAIN",
+        format!(
+            "Could not confirm the receipt on disk. Look up request {request_id} before retrying."
+        ),
+    )
 }

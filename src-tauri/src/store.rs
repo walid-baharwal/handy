@@ -5,6 +5,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Sidecar receipts contain IDs and outcomes only, never execution environments or shell text.
 pub fn write_private_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
+    replace_private_json(path, value).map_err(|error| error.message)
+}
+
+pub(crate) struct PrivateWriteError {
+    pub(crate) message: String,
+    pub(crate) replaced: bool,
+}
+
+impl PrivateWriteError {
+    fn before_replace(error: impl std::fmt::Display) -> Self {
+        Self {
+            message: error.to_string(),
+            replaced: false,
+        }
+    }
+}
+
+pub(crate) fn replace_private_json(
+    path: &Path,
+    value: &impl serde::Serialize,
+) -> Result<(), PrivateWriteError> {
     use std::io::Write;
     let temporary = path.with_extension("tmp");
     let mut options = fs::OpenOptions::new();
@@ -16,10 +37,10 @@ pub fn write_private_json(path: &Path, value: &impl serde::Serialize) -> Result<
     }
     let mut file = options
         .open(&temporary)
-        .map_err(|error| error.to_string())?;
-    serde_json::to_writer_pretty(&mut file, value).map_err(|error| error.to_string())?;
-    file.flush().map_err(|error| error.to_string())?;
-    file.sync_all().map_err(|error| error.to_string())?;
+        .map_err(PrivateWriteError::before_replace)?;
+    serde_json::to_writer_pretty(&mut file, value).map_err(PrivateWriteError::before_replace)?;
+    file.flush().map_err(PrivateWriteError::before_replace)?;
+    file.sync_all().map_err(PrivateWriteError::before_replace)?;
     drop(file);
     #[cfg(windows)]
     {
@@ -31,15 +52,22 @@ pub fn write_private_json(path: &Path, value: &impl serde::Serialize) -> Result<
             fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
         }
         if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0x1 | 0x8) } == 0 {
-            return Err(std::io::Error::last_os_error().to_string());
+            return Err(PrivateWriteError::before_replace(
+                std::io::Error::last_os_error(),
+            ));
         }
     }
     #[cfg(not(windows))]
-    fs::rename(&temporary, path).map_err(|error| error.to_string())?;
+    fs::rename(&temporary, path).map_err(PrivateWriteError::before_replace)?;
+    sync_parent(path).map_err(|error| PrivateWriteError {
+        message: error.to_string(),
+        replaced: true,
+    })
+}
+
+pub(crate) fn sync_parent(_path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
-    fs::File::open(path.parent().unwrap())
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| error.to_string())?;
+    fs::File::open(_path.parent().unwrap())?.sync_all()?;
     Ok(())
 }
 

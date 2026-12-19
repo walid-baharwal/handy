@@ -212,6 +212,7 @@ async fn ui_and_real_mcp_share_services_and_preserve_two_recipe_owners_after_dis
         snapshot["activations"],
         serde_json::to_value(&fixture.app.snapshot().activations).unwrap()
     );
+    wait_started(&fixture.directory, "db").await;
     assert_eq!(
         std::fs::read_to_string(fixture.directory.join("db.starts"))
             .unwrap()
@@ -276,6 +277,13 @@ async fn ui_and_real_mcp_share_services_and_preserve_two_recipe_owners_after_dis
     assert_eq!(
         fixture.app.runtime.entry("worker").status,
         ProcessStatus::Stopped
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.directory.join("db.starts"))
+            .unwrap()
+            .matches("started")
+            .count(),
+        1
     );
     reconnected.cancel().await.unwrap();
     drop(endpoint);
@@ -462,7 +470,11 @@ async fn full_receipt_journal_allows_ui_and_mcp_releases_with_durable_idempotent
     let ui_stop_key = Uuid::new_v4().to_string();
     let ui_stop = fixture
         .app
-        .stop_desktop_target(&group_target("first"), &ui_stop_key)
+        .stop_desktop_target(
+            &group_target("first"),
+            &ui_stop_key,
+            &fixture.app.changes.session_id,
+        )
         .unwrap()
         .remove(0);
     let ui_result = finished(&fixture.app, &ui_stop).await;
@@ -486,7 +498,11 @@ async fn full_receipt_journal_allows_ui_and_mcp_releases_with_durable_idempotent
     assert_eq!(
         fixture
             .app
-            .stop_desktop_target(&group_target("first"), &ui_stop_key)
+            .stop_desktop_target(
+                &group_target("first"),
+                &ui_stop_key,
+                &fixture.app.changes.session_id
+            )
             .unwrap()[0]
             .id,
         ui_stop.id
@@ -541,7 +557,54 @@ async fn full_receipt_journal_allows_ui_and_mcp_releases_with_durable_idempotent
     assert_eq!(durable["operations"].as_object().unwrap().len(), 4098);
     client.cancel().await.unwrap();
     drop(endpoint);
-    fixture.close().await;
+    let old_session = fixture.app.changes.session_id.clone();
+    let Fixture { directory, app } = fixture;
+    app.shutdown().await;
+    let closed_app = Arc::downgrade(&app);
+    drop(app);
+    timeout(Duration::from_secs(5), async {
+        while closed_app.strong_count() != 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("desktop IPC tasks did not release the owner");
+    let app = HandyApplication::open(directory.clone()).unwrap();
+    assert_eq!(
+        app.stop_desktop_target(&group_target("first"), &ui_stop_key, &old_session)
+            .unwrap()[0]
+            .id,
+        ui_stop.id
+    );
+    let endpoint = LocalEndpoint::start(app.clone(), &directory).unwrap();
+    let status = endpoint.set_enabled(true).unwrap();
+    let client = ()
+        .serve(
+            connect(&PathBuf::from(status.connection_file))
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let retried: Operation = serde_json::from_value(
+        client
+            .call_tool(stop_call())
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(retried.id, stopped.id);
+    let mut stale = start_request(&app, command_target("api"));
+    stale.expected_session_id = old_session;
+    assert_eq!(
+        app.submit(stale, Actor::desktop()).unwrap_err().code,
+        "SESSION_CHANGED"
+    );
+    client.cancel().await.unwrap();
+    drop(endpoint);
+    Fixture { directory, app }.close().await;
 }
 
 #[tokio::test]
@@ -611,7 +674,11 @@ async fn individual_stop_cannot_break_another_recipe_and_edits_are_guarded() {
     finished(&fixture.app, &group).await;
     let stop = fixture
         .app
-        .stop_desktop_target(&command_target("db"), &Uuid::new_v4().to_string())
+        .stop_desktop_target(
+            &command_target("db"),
+            &Uuid::new_v4().to_string(),
+            &fixture.app.changes.session_id,
+        )
         .unwrap();
     let stop = finished(&fixture.app, &stop[0]).await;
     assert_eq!(stop.results[0].outcome, "retained");
@@ -769,10 +836,9 @@ fn only_one_runtime_owner_can_hold_a_data_directory() {
 #[tokio::test]
 async fn log_limits_redaction_and_cursors_survive_clear_and_restart() {
     let fixture = Fixture::new();
-    let env = Arc::new(Environment::from_values(BTreeMap::from([
-        ("HANDY_TEST_SECRET".into(), "private-fixture-value".into()),
-        ("PATH".into(), std::env::var_os("PATH").unwrap()),
-    ])));
+    let mut values: BTreeMap<_, _> = std::env::vars_os().collect();
+    values.insert("HANDY_TEST_SECRET".into(), "private-fixture-value".into());
+    let env = Arc::new(Environment::from_values(values));
     let directory = fixture.directory.join("secrets");
     let app = HandyApplication::with_environment(directory.clone(), env).unwrap();
     let project = Project {
@@ -785,7 +851,7 @@ async fn log_limits_redaction_and_cursors_survive_clear_and_restart() {
     let script = "printf '%s\\n' \"$HANDY_TEST_SECRET\"; i=0; while [ $i -lt 100 ]; do printf 'éééééééééééééééééééé\\n'; i=$((i+1)); done";
     #[cfg(windows)]
     let script =
-        "Write-Output $env:HANDY_TEST_SECRET; 1..100 | ForEach-Object { Write-Output ('é' * 20) }";
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); Write-Output $env:HANDY_TEST_SECRET; 1..100 | ForEach-Object { Write-Output ('é' * 20) }";
     app.save_project(
         project,
         vec![HandyCommand {
@@ -963,9 +1029,11 @@ async fn externally_surviving_service_is_observed_but_recipe_release_does_not_st
     fixture.app.shutdown().await;
     assert!(fixture.directory.join("external.marker").exists());
     // An explicit desktop target stop retains the existing configured cleanup capability.
-    let direct = fixture
-        .app
-        .stop_desktop_target(&command_target("db"), &Uuid::new_v4().to_string());
+    let direct = fixture.app.stop_desktop_target(
+        &command_target("db"),
+        &Uuid::new_v4().to_string(),
+        &fixture.app.changes.session_id,
+    );
     assert_eq!(direct.err().unwrap().code, "SHUTTING_DOWN");
     std::fs::remove_dir_all(fixture.directory).unwrap();
 }
@@ -1068,4 +1136,341 @@ async fn config_v1_round_trips_without_migration_or_execution_metadata() {
 
 fn snapshot_runtime(app: &HandyApplication) -> Vec<crate::runtime::RuntimeEntry> {
     app.snapshot().runtime
+}
+
+fn edit_command(fixture: &Fixture, id: &str, edit: impl FnOnce(&mut HandyCommand)) {
+    let snapshot = fixture.app.snapshot();
+    let mut commands: Vec<_> = snapshot.config.commands.values().cloned().collect();
+    edit(
+        commands
+            .iter_mut()
+            .find(|command| command.id == id)
+            .unwrap(),
+    );
+    fixture
+        .app
+        .save_project(
+            snapshot.config.projects["p"].clone(),
+            commands,
+            snapshot.config_revision,
+        )
+        .unwrap();
+}
+
+fn activation_services(app: &HandyApplication, operation: &Operation) -> Vec<String> {
+    app.snapshot()
+        .activations
+        .into_iter()
+        .find(|activation| Some(&activation.id) == operation.activation_id.as_ref())
+        .unwrap()
+        .service_ids
+}
+
+#[tokio::test]
+async fn partial_release_keeps_only_failed_cleanup_after_child_exit() {
+    let fixture = Fixture::new();
+    edit_command(&fixture, "api", |command| {
+        #[cfg(unix)]
+        {
+            command.command =
+                "printf started > api.starts; while [ ! -f api.exit ]; do sleep 0.05; done".into();
+            command.stop_command = Some("printf run >> cleanup.calls; if [ ! -f api.exit ]; then touch api.exit; sleep 0.2; exit 1; fi; printf done > cleanup.done".into());
+            command.status_command = Some("exit 1".into());
+        }
+        #[cfg(windows)]
+        {
+            command.command = "Set-Content api.starts started; while (!(Test-Path api.exit)) { Start-Sleep -Milliseconds 50 }".into();
+            command.stop_command = Some("Add-Content cleanup.calls run; if (!(Test-Path api.exit)) { New-Item api.exit; Start-Sleep -Milliseconds 200; exit 1 }; Set-Content cleanup.done done".into());
+            command.status_command = Some("exit 1".into());
+        }
+    });
+    let first = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, group_target("first")),
+            Actor::desktop(),
+        )
+        .unwrap();
+    let second = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, group_target("second")),
+            Actor::agent(),
+        )
+        .unwrap();
+    finished(&fixture.app, &first).await;
+    finished(&fixture.app, &second).await;
+    wait_started(&fixture.directory, "api").await;
+    wait_started(&fixture.directory, "db").await;
+    let request = OperationRequest {
+        request_id: Uuid::new_v4().to_string(),
+        expected_session_id: fixture.app.changes.session_id.clone(),
+        action: Action::Stop,
+        target: None,
+        activation_id: first.activation_id.clone(),
+    };
+    let receipt = fixture
+        .app
+        .submit(request.clone(), Actor::desktop())
+        .unwrap();
+    let failed = finished(&fixture.app, &receipt).await;
+    assert_eq!(failed.state, "partial");
+    assert_eq!(failed.results[0].outcome, "failed");
+    assert_eq!(failed.results[1].outcome, "retained");
+    assert_eq!(activation_services(&fixture.app, &first), ["api"]);
+    fixture.app.reconcile().await;
+    assert_eq!(
+        fixture.app.runtime.entry("api").status,
+        ProcessStatus::Stopped
+    );
+    assert!(fixture.app.runtime.entry("api").cleanup_pending);
+    let retry = fixture.app.submit(request, Actor::desktop()).unwrap();
+    assert_eq!(retry.id, failed.id);
+    assert_eq!(retry.state, "partial");
+    release(
+        &fixture.app,
+        second.activation_id.as_deref().unwrap(),
+        Actor::agent(),
+    )
+    .await;
+    assert_eq!(
+        fixture.app.runtime.entry("db").status,
+        ProcessStatus::Stopped
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.directory.join("cleanup.calls"))
+            .unwrap()
+            .matches("run")
+            .count(),
+        1
+    );
+    let recovered = release(
+        &fixture.app,
+        first.activation_id.as_deref().unwrap(),
+        Actor::desktop(),
+    )
+    .await;
+    assert_eq!(recovered.service_ids, ["api"]);
+    assert_eq!(recovered.state, "succeeded");
+    assert!(activation_services(&fixture.app, &first).is_empty());
+    assert!(!fixture.app.runtime.entry("api").cleanup_pending);
+    assert!(fixture.directory.join("cleanup.done").exists());
+    assert_eq!(
+        std::fs::read_to_string(fixture.directory.join("cleanup.calls"))
+            .unwrap()
+            .matches("run")
+            .count(),
+        2
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn failed_spawn_holds_nothing_and_does_not_retain_a_later_launch() {
+    let fixture = Fixture::new();
+    edit_command(&fixture, "api", |command| command.cwd = "absent".into());
+    let first = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, command_target("api")),
+            Actor::agent(),
+        )
+        .unwrap();
+    assert_eq!(finished(&fixture.app, &first).await.state, "failed");
+    assert!(activation_services(&fixture.app, &first).is_empty());
+    edit_command(&fixture, "api", |command| command.cwd = ".".into());
+    let second = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, command_target("api")),
+            Actor::agent(),
+        )
+        .unwrap();
+    assert_eq!(finished(&fixture.app, &second).await.state, "succeeded");
+    wait_started(&fixture.directory, "api").await;
+    let stopped = release(
+        &fixture.app,
+        second.activation_id.as_deref().unwrap(),
+        Actor::agent(),
+    )
+    .await;
+    assert_eq!(stopped.results[0].outcome, "stopped");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn later_queued_start_does_not_retain_an_earlier_stop_or_change_its_retry() {
+    let fixture = Fixture::new();
+    let target = command_target("db");
+    let first = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, target.clone()),
+            Actor::desktop(),
+        )
+        .unwrap();
+    finished(&fixture.app, &first).await;
+    wait_started(&fixture.directory, "db").await;
+    let key = Uuid::new_v4().to_string();
+    let session = &fixture.app.changes.session_id;
+    let stop = fixture
+        .app
+        .stop_desktop_target(&target, &key, session)
+        .unwrap()
+        .remove(0);
+    let second = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, target.clone()),
+            Actor::desktop(),
+        )
+        .unwrap();
+    assert_eq!(
+        finished(&fixture.app, &stop).await.results[0].outcome,
+        "stopped"
+    );
+    finished(&fixture.app, &second).await;
+    timeout(Duration::from_secs(10), async {
+        while std::fs::read_to_string(fixture.directory.join("db.starts"))
+            .unwrap()
+            .matches("started")
+            .count()
+            < 2
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let retried = fixture
+        .app
+        .stop_desktop_target(
+            &target,
+            &key.to_ascii_uppercase(),
+            &session.to_ascii_uppercase(),
+        )
+        .unwrap()
+        .remove(0);
+    assert_eq!(retried.id, stop.id);
+    assert_eq!(retried.activation_id, first.activation_id);
+    assert_eq!(
+        fixture
+            .app
+            .stop_desktop_target(&command_target("api"), &key, session)
+            .unwrap_err()
+            .code,
+        "IDEMPOTENCY_CONFLICT"
+    );
+    let mut bad_retry = start_request(&fixture.app, target);
+    bad_retry.request_id = key;
+    assert_eq!(
+        fixture
+            .app
+            .submit(bad_retry, Actor::desktop())
+            .unwrap_err()
+            .code,
+        "IDEMPOTENCY_CONFLICT"
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn stale_status_probe_does_not_publish_after_configuration_edit() {
+    let fixture = Fixture::new();
+    edit_command(&fixture, "api", |command| {
+        #[cfg(unix)]
+        let probe = "printf started > probe.starts; while [ ! -f probe.finish ]; do sleep 0.05; done; exit 0";
+        #[cfg(windows)]
+        let probe = "Set-Content probe.starts started; while (!(Test-Path probe.finish)) { Start-Sleep -Milliseconds 50 }; exit 0";
+        command.status_command = Some(probe.into());
+    });
+    let app = fixture.app.clone();
+    let probe = tokio::spawn(async move { app.reconcile().await });
+    wait_started(&fixture.directory, "probe").await;
+    edit_command(&fixture, "api", |command| command.status_command = None);
+    let edited = fixture.app.snapshot();
+    std::fs::write(fixture.directory.join("probe.finish"), "allow exit").unwrap();
+    probe.await.unwrap();
+    let reconciled = fixture.app.snapshot();
+    assert_eq!(edited.revision, reconciled.revision);
+    assert_eq!(
+        fixture.app.runtime.entry("api").status,
+        ProcessStatus::Stopped
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn receipt_failure_before_replacement_has_no_effect_and_after_replacement_is_reconciled() {
+    let fixture = Fixture::new();
+    let temporary = fixture.directory.join("operations.v1.tmp");
+    std::fs::create_dir(&temporary).unwrap();
+    let request = start_request(&fixture.app, command_target("api"));
+    let error = fixture
+        .app
+        .submit(request.clone(), Actor::desktop())
+        .unwrap_err();
+    assert_eq!(error.code, "RECEIPT_WRITE_FAILED");
+    assert!(fixture.app.snapshot().operations.is_empty());
+    assert!(fixture.app.snapshot().activations.is_empty());
+    assert!(!fixture.directory.join("api.starts").exists());
+    std::fs::remove_dir(&temporary).unwrap();
+
+    fixture.app.fail_receipt_sync_after_replace();
+    let receipt = fixture
+        .app
+        .submit(request.clone(), Actor::desktop())
+        .unwrap();
+    assert_eq!(finished(&fixture.app, &receipt).await.state, "succeeded");
+    wait_started(&fixture.directory, "api").await;
+    let retry = fixture.app.submit(request, Actor::desktop()).unwrap();
+    assert_eq!(retry.id, receipt.id);
+    assert_eq!(fixture.app.snapshot().activations.len(), 1);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn legacy_desktop_release_receipt_is_readable_but_ambiguous_retry_conflicts() {
+    let Fixture { directory, app } = Fixture::new();
+    let started = app
+        .submit(start_request(&app, command_target("api")), Actor::desktop())
+        .unwrap();
+    finished(&app, &started).await;
+    let session = app.changes.session_id.clone();
+    let key = Uuid::new_v4().to_string();
+    let stopped = app
+        .stop_desktop_target(&command_target("api"), &key, &session)
+        .unwrap()
+        .remove(0);
+    finished(&app, &stopped).await;
+    app.shutdown().await;
+    drop(app);
+    let path = directory.join("operations.v1.json");
+    let mut journal: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let legacy = journal["operations"][&key].as_object_mut().unwrap();
+    legacy.remove("originalIntent");
+    legacy.insert("target".into(), json!(null));
+    std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let app = HandyApplication::open(directory.clone()).unwrap();
+    assert_eq!(app.operation(&key).unwrap().id, stopped.id);
+    assert_eq!(
+        app.stop_desktop_target(&command_target("api"), &key, &session)
+            .unwrap_err()
+            .code,
+        "IDEMPOTENCY_CONFLICT"
+    );
+    let explicit = OperationRequest {
+        request_id: key,
+        expected_session_id: session,
+        action: Action::Stop,
+        target: None,
+        activation_id: stopped.activation_id,
+    };
+    assert_eq!(
+        app.submit(explicit, Actor::desktop()).unwrap_err().code,
+        "IDEMPOTENCY_CONFLICT"
+    );
+    assert_eq!(app.snapshot().operations.len(), 2);
+    Fixture { directory, app }.close().await;
 }

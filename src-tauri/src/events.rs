@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -12,7 +12,7 @@ pub struct Change {
 
 pub struct Changes {
     pub session_id: String,
-    revision: AtomicU64,
+    revision: Mutex<u64>,
     sender: broadcast::Sender<Change>,
 }
 
@@ -21,7 +21,7 @@ impl Changes {
         let (sender, _) = broadcast::channel(128);
         Self {
             session_id: Uuid::new_v4().to_string(),
-            revision: AtomicU64::new(1),
+            revision: Mutex::new(1),
             sender,
         }
     }
@@ -29,15 +29,16 @@ impl Changes {
     pub fn current(&self) -> Change {
         Change {
             session_id: self.session_id.clone(),
-            revision: self.revision.load(Ordering::SeqCst),
+            revision: *self.revision.lock().unwrap(),
         }
     }
 
     pub fn notify(&self) {
-        let revision = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut revision = self.revision.lock().unwrap();
+        *revision += 1;
         let _ = self.sender.send(Change {
             session_id: self.session_id.clone(),
-            revision,
+            revision: *revision,
         });
     }
 
