@@ -25,6 +25,10 @@ pub mod generation_claims;
 #[cfg(feature = "core")]
 mod instance;
 #[cfg(feature = "core")]
+pub mod integration_review;
+#[cfg(feature = "core")]
+mod integration_sample;
+#[cfg(feature = "core")]
 pub mod ipc;
 #[cfg(feature = "core")]
 pub mod lab_isolation;
@@ -52,6 +56,7 @@ mod desktop {
         LabCleanupRequest, LabCleanupResult, LabRestoreApply, LabRestoreRequest, LogPage,
         LogRequest, Operation, OperationRequest,
     };
+    use crate::application::{IntegrationApply, IntegrationPreview, IntegrationReceipt};
     use crate::approved_endpoints::{
         EndpointObservation, EndpointView, RemoveApprovedEndpointRequest,
         SaveApprovedEndpointRequest,
@@ -76,6 +81,7 @@ mod desktop {
         ImageDiscoverRequest, ImageDiscoveryPage, RegistrySource, RegistrySourceSave,
     };
     use crate::instance::DEFAULT_LAB_ID;
+    use crate::integration_review::IntegrationRequest;
     use crate::ipc::{ConnectionStatus, LocalEndpoint};
     use crate::lab_isolation::lab_records::{LabCreateRequest, LabRecord};
     use crate::lab_isolation::lab_resources::CleanupReview;
@@ -753,6 +759,30 @@ mod desktop {
         state.core.preview_portable_binding(request)
     }
 
+    #[tauri::command]
+    fn preview_integration_check(
+        scenario: IntegrationRequest,
+        state: State<'_, AppState>,
+    ) -> Result<IntegrationPreview, AppError> {
+        state.core.preview_integration(scenario)
+    }
+
+    #[tauri::command]
+    async fn apply_integration_check(
+        request: IntegrationApply,
+        state: State<'_, AppState>,
+    ) -> Result<IntegrationReceipt, AppError> {
+        state.core.apply_integration(request).await
+    }
+
+    #[tauri::command]
+    fn get_integration_receipt(
+        request_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<IntegrationReceipt, AppError> {
+        state.core.integration_receipt(&request_id)
+    }
+
     fn show_main(app: &AppHandle) {
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.show();
@@ -845,6 +875,9 @@ mod desktop {
             })
             .invoke_handler(tauri::generate_handler![
                 get_snapshot,
+                preview_integration_check,
+                apply_integration_check,
+                get_integration_receipt,
                 preview_portable_export,
                 save_portable_export,
                 preview_portable_import_file,

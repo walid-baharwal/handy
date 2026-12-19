@@ -7,6 +7,9 @@ pub use lab_application::{
     LabCleanupApply, LabCleanupRequest, LabCleanupResult, LabProcessBindingRequest,
     LabRestoreApply, LabRestoreRequest,
 };
+#[path = "integration_application.rs"]
+mod integration_application;
+pub use integration_application::{IntegrationApply, IntegrationPreview, IntegrationReceipt};
 #[path = "endpoint_bridge.rs"]
 mod endpoint_bridge;
 #[path = "image_catalog_bridge.rs"]
@@ -291,6 +294,7 @@ struct PendingBinding {
 
 struct Data {
     lab_records: Arc<LabRecords>,
+    integration_previews: BTreeMap<String, integration_application::PendingIntegration>,
     lab_cleanup_previews: BTreeMap<String, CleanupPreview>,
     lab_restore_previews: BTreeMap<String, PendingLabRestore>,
     lab_cleanup_active: BTreeSet<String>,
@@ -439,6 +443,7 @@ pub struct HandyApplication {
     pub runtime: Arc<RuntimeManager>,
     pub changes: Arc<Changes>,
     gate: AsyncMutex<()>,
+    integration_gate: AsyncMutex<()>,
     queue: tokio::sync::mpsc::Sender<Operation>,
     #[cfg(test)]
     start_limit: std::sync::atomic::AtomicUsize,
@@ -476,6 +481,7 @@ impl HandyApplication {
         let app = Arc::new(Self {
             data: Mutex::new(Data {
                 lab_records,
+                integration_previews: BTreeMap::new(),
                 lab_cleanup_previews: BTreeMap::new(),
                 lab_restore_previews: BTreeMap::new(),
                 lab_cleanup_active: BTreeSet::new(),
@@ -512,6 +518,7 @@ impl HandyApplication {
             runtime,
             changes,
             gate: AsyncMutex::new(()),
+            integration_gate: AsyncMutex::new(()),
             queue,
             #[cfg(test)]
             start_limit: START_LIMIT.into(),

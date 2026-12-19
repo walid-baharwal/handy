@@ -6,6 +6,7 @@ import { TrustReview } from "./features/definitions/trust";
 import { EndpointSettings } from "./features/execution/endpoints";
 import { GroupEditor, GroupsView } from "./features/groups";
 import { VersionPicker } from "./features/images";
+import { IntegrationSettings } from "./features/integration";
 import { ProjectEditor, ProjectsView } from "./features/projects";
 import { LaunchPlan, ReadinessResults } from "./features/readiness/plan";
 import { ReadinessSettings } from "./features/readiness/settings";
@@ -74,6 +75,7 @@ export default function App() {
   const [readinessServiceId, setReadinessServiceId] = useState<string | null>(null);
   const [plannedRecipe, setPlannedRecipe] = useState<Group | null>(null);
   const [endpointSettings, setEndpointSettings] = useState(false);
+  const [integrationSettings, setIntegrationSettings] = useState(false);
   const [unresolvedServices, setUnresolvedServices] = useState<ReadonlySet<string>>(new Set());
   const [pendingTrust, setPendingTrust] = useState<ReadonlySet<string>>(new Set());
   const [selectedLog, setSelectedLog] = useState<string | null>(null);
@@ -371,6 +373,13 @@ export default function App() {
               )}
               <button type="button" onClick={() => setEndpointSettings(true)}>
                 Remote dependencies
+              </button>
+              <button
+                type="button"
+                disabled={!sessionId}
+                onClick={() => setIntegrationSettings(true)}
+              >
+                Integration verification
               </button>
             </div>
             {mcp.enabled && (
@@ -736,6 +745,14 @@ export default function App() {
             if (editor === "endpoint") setEndpointSettings(true);
             if (editor === "readiness") setReadinessServiceId(command.id);
           }}
+        />
+      )}
+      {integrationSettings && (
+        <IntegrationSettings
+          labId={labId}
+          sessionId={sessionId}
+          configRevision={configRevision}
+          onClose={() => setIntegrationSettings(false)}
         />
       )}
     </div>

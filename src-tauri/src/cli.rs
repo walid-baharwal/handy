@@ -40,6 +40,7 @@ const HELP: &str = "Handy local automation\n\
   switch                Apply a previewed binding switch\n\
   images                List, discover, refresh, preview, switch or restore images\n\
   endpoints             List, inspect or observe approved endpoints\n\
+  integration           Review a disposable integration scenario\n\
   mcp                   Forward MCP over standard input and output\n\
 \nHandy must be open with local automation enabled. Help and version work offline.\n\
 Use --json for a single JSON result. Run handy COMMAND --help for options.\n\
@@ -54,6 +55,7 @@ enum Command {
     LabInspect,
     LabSnapshot,
     LabRestorePreview,
+    IntegrationPreview,
     LabRestoreApply,
     Status,
     Projects,
@@ -180,6 +182,10 @@ impl Command {
                     "Usage: handy images list|discover|refresh|preview|switch|restore|build preview",
                 )),
             },
+            "integration" => {
+                subcommand(arguments, "preview")?;
+                Ok(Self::IntegrationPreview)
+            }
             "endpoints" => match arguments.next().as_deref().and_then(|arg| arg.to_str()) {
                 Some("list") => Ok(Self::EndpointList),
                 Some("inspect") => Ok(Self::EndpointInspect),
@@ -254,7 +260,9 @@ impl Command {
         match self {
             Self::LabCreate => matches!(option, "--name" | "--session" | "--request-id"),
             Self::LabInspect | Self::LabSnapshot => option == "--lab",
-            Self::LabRestorePreview => matches!(option, "--file" | "--stdin"),
+            Self::LabRestorePreview | Self::IntegrationPreview => {
+                matches!(option, "--file" | "--stdin")
+            }
             Self::LabRestoreApply => matches!(option, "--lab" | "--preview" | "--session"),
             Self::RecipeExport => matches!(option, "--recipe" | "--project"),
             Self::RecipeImportPreview => matches!(option, "--input" | "--stdin" | "--reuse"),
@@ -331,6 +339,7 @@ impl Command {
             Self::LabInspect => "handy_lab_inspect",
             Self::LabSnapshot => "handy_lab_snapshot",
             Self::LabRestorePreview => "handy_lab_restore_preview",
+            Self::IntegrationPreview => "handy_integration_preview",
             Self::LabRestoreApply => "handy_lab_restore_apply",
             Self::Status => "handy_health",
             Self::Projects => "handy_list_projects",
@@ -730,6 +739,7 @@ fn parse(
             | Command::DefinitionPreview
             | Command::ImageBuildPreview
             | Command::LabRestorePreview
+            | Command::IntegrationPreview
     ) {
         definition_input = match (file, flags.contains_key("--stdin")) {
             (Some(path), false) if path == PathBuf::from("-") => Some(JsonInput::Stdin),
@@ -957,6 +967,7 @@ fn command_help(name: &str) -> Option<&'static str> {
         "switch" => "Usage: handy switch --instance ID --binding ID --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]",
         "labs" => "Usage: handy labs list | inspect [--lab ID] | snapshot [--lab ID] [--json]\n       handy labs create --name NAME --session ID --request-id UUID\n       handy labs restore preview (--file PATH | --stdin)\n       handy labs restore apply --lab ID --preview UUID --session ID",
         "images" => "Usage: handy images list|refresh --service ID [--lab ID] [--source ID] [--pr N] [--commit SHA] [--limit N] [--cursor CURSOR] [--json]\n       handy images preview --service ID [--lab ID] (--candidate ID | --restore) [--session ID] [--allow-pull] [--json]\n       handy images switch|restore --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]\nUse images discover --service ID --source ID [--lab ID] [--commit SHA] [--pr N] [--tag TAG] [--after-tag TAG] to query an approved publication source. Use images build preview (--file JSON | --stdin) to preview an exact local build for approval in the desktop. Run images refresh explicitly to update the local catalog. Image pulls require a preview with --allow-pull.",
+        "integration" => "Usage: handy integration preview (--file PATH | --stdin) [--json]\nReview scoped deployment evidence, fixture data and host capacity.",
         "endpoints" => "Usage: handy endpoints list [--json]\n       handy endpoints inspect|observe --endpoint ID [--json]\nObservation sends a bounded HEAD request to a desktop-approved endpoint.",
         "mcp" => "Usage: handy mcp [--connection PATH]\nConnect an MCP client over standard input and output.",
         _ => return None,
@@ -1101,6 +1112,7 @@ impl Failure {
         };
         let exit = match code {
             "INVALID_ARGUMENTS"
+            | "INVALID_INTEGRATION_SCENARIO"
             | "VALIDATION_ERROR"
             | "INVALID_LIMIT"
             | "INVALID_ACTIVATION_ID"
