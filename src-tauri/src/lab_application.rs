@@ -934,6 +934,19 @@ pub(super) struct IsolatedAllocation {
 }
 
 impl Data {
+    pub(super) fn lab_start_selections(
+        &self,
+        lab_id: &str,
+    ) -> Result<BTreeMap<String, VersionReference>, AppError> {
+        #[cfg(test)]
+        if self.fixture_labs.contains(lab_id) {
+            return Ok(BTreeMap::new());
+        }
+        self.lab_records
+            .desired_selections(lab_id)
+            .map_err(lab_error)
+    }
+
     pub(super) fn is_isolated_lab(&self, lab_id: &str) -> bool {
         if lab_id == DEFAULT_LAB_ID {
             return false;
@@ -1419,6 +1432,55 @@ impl HandyApplication {
         self.ensure_worktree_root_available(data, key, binding)
     }
 
+    pub(super) fn ensure_lab_worktree_retargets(
+        &self,
+        data: &Data,
+        next: &DefinitionDocument,
+    ) -> Result<(), AppError> {
+        let current = &data.definitions.local.bindings.worktrees;
+        let proposed = &next.local.bindings.worktrees;
+        let retargeted: BTreeSet<_> = proposed
+            .iter()
+            .filter(|(id, binding)| {
+                current
+                    .get(*id)
+                    .is_some_and(|previous| previous.root != binding.root)
+            })
+            .map(|(id, _)| id.as_str())
+            .collect();
+        if retargeted.is_empty() {
+            return Ok(());
+        }
+        let mut claims = Vec::new();
+        for lab in data.lab_records.list().map_err(lab_error)? {
+            for id in persisted_worktree_claims(&data.lab_records, &lab.lab_id)? {
+                if let Some(binding) = proposed.get(&id) {
+                    let changed = retargeted.contains(id.as_str());
+                    let root = match binding.root.canonicalize() {
+                        Ok(root) => root,
+                        Err(_) if changed => return Err(lab_error(LabError::ReadFailed)),
+                        Err(_) => binding.root.clone(),
+                    };
+                    claims.push((lab.lab_id.clone(), root, changed));
+                }
+            }
+        }
+        for (lab, root, changed) in &claims {
+            if *changed
+                && claims.iter().any(|(other_lab, other_root, _)| {
+                    lab != other_lab
+                        && (root.starts_with(other_root) || other_root.starts_with(root))
+                })
+            {
+                return Err(AppError::new(
+                    "LAB_RESOURCE_CONFLICT",
+                    "The worktree change overlaps a root already declared by another lab",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_worktree_root_available(
         &self,
         data: &Data,
@@ -1433,24 +1495,7 @@ impl HandyApplication {
             if lab.lab_id == key.lab_id() {
                 continue;
             }
-            let configured = data
-                .lab_records
-                .process_bindings(&lab.lab_id)
-                .map_err(lab_error)?;
-            let mut worktrees = configured
-                .values()
-                .map(|binding| binding.worktree_binding_id.clone())
-                .collect::<BTreeSet<_>>();
-            worktrees.extend(
-                data.lab_records
-                    .desired_selections(&lab.lab_id)
-                    .map_err(lab_error)?
-                    .into_values()
-                    .filter_map(|version| match version {
-                        VersionReference::Worktree { binding_id, .. } => Some(binding_id),
-                        _ => None,
-                    }),
-            );
+            let mut worktrees = persisted_worktree_claims(&data.lab_records, &lab.lab_id)?;
             worktrees.extend(
                 data.binding_overrides
                     .iter()
@@ -1485,6 +1530,29 @@ impl HandyApplication {
         }
         Ok(())
     }
+}
+
+fn persisted_worktree_claims(
+    records: &LabRecords,
+    lab_id: &str,
+) -> Result<BTreeSet<String>, AppError> {
+    let mut worktrees: BTreeSet<_> = records
+        .process_bindings(lab_id)
+        .map_err(lab_error)?
+        .into_values()
+        .map(|binding| binding.worktree_binding_id)
+        .collect();
+    worktrees.extend(
+        records
+            .desired_selections(lab_id)
+            .map_err(lab_error)?
+            .into_values()
+            .filter_map(|version| match version {
+                VersionReference::Worktree { binding_id, .. } => Some(binding_id),
+                _ => None,
+            }),
+    );
+    Ok(worktrees)
 }
 
 #[cfg(test)]

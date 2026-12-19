@@ -410,10 +410,8 @@ impl HandyApplication {
                 "The target contains no services",
             ));
         }
-        let desired_selections = if strict && data.is_isolated_lab(lab_id) {
-            data.lab_records
-                .desired_selections(lab_id)
-                .map_err(super::lab_application::lab_error)?
+        let desired_selections = if strict {
+            data.lab_start_selections(lab_id)?
         } else {
             BTreeMap::new()
         };
@@ -476,8 +474,14 @@ impl HandyApplication {
                     _ => None,
                 };
                 let key = InstanceKey::new(lab_id, id);
-                let selected_worktree =
-                    data.selected_standard_worktree(definitions, Some(target), &key);
+                let selected_worktree = data
+                    .selected_standard_worktree(
+                        definitions,
+                        Some(target),
+                        &key,
+                        desired_selections.get(id),
+                    )
+                    .map(|(binding, _)| binding);
                 let isolated = isolation.as_ref().ok().and_then(Option::as_ref);
                 let active = isolated.and_then(|_| {
                     let entry = self.runtime.entry_instance(&key);
@@ -955,6 +959,7 @@ impl HandyApplication {
     ) -> Result<ApplicationReadiness, AppError> {
         let (revision, config, selected, probe_slots, launch_slots) = {
             let data = self.data.lock().unwrap();
+            let desired = data.lab_start_selections(&operation.lab_id)?;
             let selected: BTreeMap<_, _> = graph
                 .nodes
                 .keys()
@@ -964,8 +969,9 @@ impl HandyApplication {
                         &data.definitions,
                         operation.target.as_ref(),
                         &key,
+                        desired.get(id),
                     )
-                    .map(|binding| (id.clone(), binding.to_owned()))
+                    .map(|(binding, evidence)| (id.clone(), (binding.to_owned(), evidence)))
                 })
                 .collect();
             (
@@ -1050,10 +1056,16 @@ impl HandyApplication {
                             revision,
                             declaration,
                         )
-                    } else if let Some(binding) = selected.get(id) {
+                    } else if let Some((binding, evidence)) = selected.get(id) {
                         PreparedNode::Worktree(
-                            self.prepare_binding(id, binding, revision, &operation.id, None)
-                                .await?,
+                            self.prepare_binding(
+                                id,
+                                binding,
+                                revision,
+                                &operation.id,
+                                evidence.as_ref(),
+                            )
+                            .await?,
                             revision,
                         )
                     } else {
@@ -1144,27 +1156,10 @@ impl ApplicationReadiness {
         revision: u64,
         deadline: TokioInstant,
     ) -> Result<(), LaunchFailure> {
-        let evidence = settings
-            .worktree_evidence()
-            .ok_or_else(|| failed_launch("BINDING_CHANGED"))?;
-        {
-            let data = self.app.data.lock().unwrap();
-            let (binding, _, _) =
-                HandyApplication::worktree_inputs(&data, key.command_id(), &evidence.binding_id)
-                    .map_err(|_| failed_launch("BINDING_CHANGED"))?;
-            self.app
-                .ensure_replacement_worktree_root(&data, key, &binding)
-                .map_err(|_| failed_launch("BINDING_CHANGED"))?;
-        }
-        let current = tokio::time::timeout_at(
+        tokio::time::timeout_at(
             deadline,
-            self.app.prepare_binding(
-                key.command_id(),
-                &evidence.binding_id,
-                revision,
-                &self.operation_id,
-                Some(evidence),
-            ),
+            self.app
+                .revalidate_worktree_launch(key, settings, revision, &self.operation_id),
         )
         .await
         .map_err(|_| failed_launch("OPERATION_DEADLINE"))?
@@ -1172,11 +1167,7 @@ impl ApplicationReadiness {
         if *self.cancelled.borrow() {
             return Err(failed_launch("READINESS_CANCELLED"));
         }
-        if settings.matches(&current.with_one_shot(settings.one_shot())) {
-            Ok(())
-        } else {
-            Err(failed_launch("BINDING_CHANGED"))
-        }
+        Ok(())
     }
 }
 

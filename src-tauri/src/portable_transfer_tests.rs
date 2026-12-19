@@ -670,3 +670,203 @@ async fn portable_transfer_rebinds_a_nested_stack_and_preserves_neighboring_owne
     close_profile(app, &recipient).await;
     close_profile(author, &source).await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn default_restore_pins_both_start_paths_and_rejects_checkout_drift() {
+    use crate::application::{LabRestoreApply, LabRestoreRequest};
+    use crate::dependency_graph::ReadinessTiming;
+    use crate::instance::DEFAULT_LAB_ID;
+    use crate::lab_isolation::lab_snapshots::VersionReference;
+
+    for readiness in [false, true] {
+        let (directory, app) = profile(AUTHOR_REF, AUTHOR_TOKEN);
+        let git = git_executable();
+        let configured = directory.join("configured-checkout");
+        let restored = directory.join("restored-checkout");
+        checkout(&git, &configured, "configured checkout");
+        let revision = checkout(&git, &restored, "restored checkout");
+        app.save_project(
+            project("fixture", &directory),
+            vec![command("fixture", "api", "API")],
+            app.snapshot().config_revision,
+        )
+        .unwrap();
+        set_process(&app, "api", "../exact-default", None);
+        for (id, root, service_id) in [
+            ("configured", configured, Some("api".into())),
+            ("restored", restored.clone(), None),
+        ] {
+            let preview = app
+                .preview_binding_change(
+                    BindingChangeRequest {
+                        id: Some(id.into()),
+                        name: id.into(),
+                        slot: "fixture".into(),
+                        root,
+                        git: git.clone(),
+                        expected_head: None,
+                        environment: Vec::new(),
+                        service_id,
+                        recipe_id: None,
+                    },
+                    app.snapshot().config_revision,
+                )
+                .unwrap();
+            app.apply_definition(definition_apply_request(&preview), Actor::desktop())
+                .unwrap();
+        }
+        if readiness {
+            set_policy(
+                &app,
+                "api",
+                ReadinessPolicy {
+                    timing: ReadinessTiming {
+                        deadline_ms: 20_000,
+                        ..ReadinessTiming::default()
+                    },
+                    ..ReadinessPolicy::default()
+                },
+            );
+        }
+        let mut snapshot = app.snapshot_lab(DEFAULT_LAB_ID).unwrap();
+        snapshot.services.get_mut("api").unwrap().desired = VersionReference::Worktree {
+            binding_id: "restored".into(),
+            revision: revision.clone(),
+            dirty: false,
+        };
+        let review = app
+            .preview_lab_restore(LabRestoreRequest {
+                lab_id: DEFAULT_LAB_ID.into(),
+                expected_session_id: app.changes.session_id.clone(),
+                snapshot,
+                selected_service_ids: ["api".into()].into_iter().collect(),
+            })
+            .await
+            .unwrap();
+        assert!(review.blockers.is_empty(), "{:?}", review.blockers);
+        app.apply_lab_restore(LabRestoreApply {
+            lab_id: DEFAULT_LAB_ID.into(),
+            expected_session_id: app.changes.session_id.clone(),
+            preview_id: review.preview_id,
+        })
+        .await
+        .unwrap();
+
+        let started = app
+            .submit(start_request(&app, command_target("api")), Actor::desktop())
+            .unwrap();
+        let outcome = finished(&app, &started).await;
+        assert_eq!(outcome.state, "succeeded", "{:?}", outcome.error);
+        assert_eq!(!outcome.readiness.is_empty(), readiness);
+        let evidence = app.runtime.entry("api").worktree.unwrap();
+        assert_eq!(evidence.binding_id, "restored");
+        assert_eq!(evidence.revision, revision);
+        assert!(!evidence.dirty);
+        assert_eq!(
+            release(
+                &app,
+                outcome.activation_id.as_deref().unwrap(),
+                Actor::desktop(),
+            )
+            .await
+            .state,
+            "succeeded"
+        );
+
+        assert_ne!(checkout(&git, &restored, "new checkout HEAD"), revision);
+        let rejected = app
+            .submit(start_request(&app, command_target("api")), Actor::desktop())
+            .unwrap();
+        let outcome = finished(&app, &rejected).await;
+        assert_eq!(outcome.state, "failed");
+        assert_eq!(outcome.error.unwrap().code, "BINDING_CHANGED");
+        assert!(!app.runtime.entry("api").managed);
+        close_profile(app, &directory).await;
+    }
+}
+
+#[tokio::test]
+async fn binding_retarget_rechecks_cross_lab_claims_after_preview() {
+    use crate::application::LabProcessBindingRequest;
+    use crate::instance::DEFAULT_LAB_ID;
+    use crate::lab_isolation::lab_records::LabCreateRequest;
+    use crate::lab_isolation::process_settings::LabProcessBinding;
+
+    let (directory, app) = profile(AUTHOR_REF, AUTHOR_TOKEN);
+    let git = git_executable();
+    app.save_project(
+        project("fixture", &directory),
+        vec![command("fixture", "api", "API")],
+        app.snapshot().config_revision,
+    )
+    .unwrap();
+    set_process(&app, "api", "unused", None);
+    let binding = |id: &str, root: &str| BindingChangeRequest {
+        id: Some(id.into()),
+        name: id.into(),
+        slot: "fixture".into(),
+        root: directory.join(root),
+        git: git.clone(),
+        expected_head: None,
+        environment: Vec::new(),
+        service_id: None,
+        recipe_id: None,
+    };
+    for id in ["left", "right", "future"] {
+        std::fs::create_dir(directory.join(id)).unwrap();
+        let preview = app
+            .preview_binding_change(binding(id, id), app.snapshot().config_revision)
+            .unwrap();
+        app.apply_definition(definition_apply_request(&preview), Actor::desktop())
+            .unwrap();
+    }
+    let create_lab = |name: &str| {
+        app.create_lab(LabCreateRequest {
+            name: name.into(),
+            expected_session_id: app.changes.session_id.clone(),
+            request_id: Uuid::new_v4().to_string(),
+        })
+        .unwrap()
+    };
+    let configure = |lab_id: &str, binding_id: &str| {
+        app.configure_lab_process(LabProcessBindingRequest {
+            lab_id: lab_id.into(),
+            service_id: "api".into(),
+            expected_session_id: app.changes.session_id.clone(),
+            expected_manifest_revision: app.lab_resource_manifest(lab_id).unwrap().revision,
+            binding: LabProcessBinding {
+                worktree_binding_id: binding_id.into(),
+                data_variable: "FIXTURE_DATA".into(),
+                ports: Vec::new(),
+                dependency_ports: Vec::new(),
+            },
+        })
+        .unwrap();
+    };
+    let left = create_lab("Left");
+    let right = create_lab("Right");
+    configure(&left.lab_id, "left");
+    configure(&right.lab_id, "right");
+
+    let conflict = app
+        .preview_binding_change(binding("left", "right"), app.snapshot().config_revision)
+        .unwrap_err();
+    assert_eq!(conflict.code, "LAB_RESOURCE_CONFLICT");
+
+    let preview = app
+        .preview_binding_change(binding("left", "future"), app.snapshot().config_revision)
+        .unwrap();
+    configure(&right.lab_id, "future");
+    let conflict = app
+        .apply_definition(definition_apply_request(&preview), Actor::desktop())
+        .unwrap_err();
+    assert_eq!(conflict.code, "LAB_RESOURCE_CONFLICT");
+    assert_eq!(
+        app.inspect_desktop_binding(DEFAULT_LAB_ID, "left")
+            .unwrap()
+            .root,
+        Some(directory.join("left").canonicalize().unwrap()),
+    );
+    close_profile(app, &directory).await;
+}
