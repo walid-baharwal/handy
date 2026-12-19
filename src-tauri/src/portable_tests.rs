@@ -211,3 +211,56 @@ fn portable_registry_pins_exclude_private_address_forms() {
         assert!(!portable_repository(repository), "{repository}");
     }
 }
+
+#[test]
+fn portable_container_jobs_can_satisfy_completion_but_cannot_run_process_probes() {
+    let mut bundle = fixture();
+    bundle
+        .slots
+        .retain(|slot| !matches!(slot.id.as_str(), "api-launch" | "api-health" | "api-tree"));
+    bundle.slots.push(BindingSlot {
+        id: "engine".into(),
+        name: "Approved container engine".into(),
+        kind: SlotKind::DockerEngine,
+    });
+    bundle.slots.push(BindingSlot {
+        id: "image".into(),
+        name: "Local immutable image".into(),
+        kind: SlotKind::ContainerImage,
+    });
+    let job = &mut bundle.services[0];
+    job.launch = LaunchSpec::BoundContainer {
+        image_slot: "image".into(),
+        engine_slot: "engine".into(),
+    };
+    job.one_shot = true;
+    job.probe = None;
+    job.bindings.clear();
+    bundle.services[1].dependencies[0].condition = DependencyCondition::Completed;
+    let exported = project_export(
+        bundle.clone(),
+        &crate::security::Environment::from_values(BTreeMap::new()),
+    )
+    .unwrap();
+    let parsed = PortableBundle::parse(&serde_json::to_vec(&exported.bundle).unwrap()).unwrap();
+    assert!(parsed
+        .services
+        .iter()
+        .any(|service| service.one_shot
+            && matches!(&service.launch, LaunchSpec::BoundContainer { .. })));
+    assert!(parsed
+        .services
+        .iter()
+        .flat_map(|service| &service.dependencies)
+        .any(|edge| edge.condition == DependencyCondition::Completed));
+
+    bundle.slots.push(BindingSlot {
+        id: "process-probe".into(),
+        name: "Local process readiness".into(),
+        kind: SlotKind::LocalProbe,
+    });
+    bundle.services[0].probe = Some(ProbeSpec::Local {
+        slot: "process-probe".into(),
+    });
+    assert_eq!(bundle.validate(), Err(PortableError::InvalidReference));
+}

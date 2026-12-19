@@ -11,3 +11,5 @@ Import previews show new IDs, explicitly matched compatible definitions and miss
 ## Supply local bindings
 
 In the recipient profile, open the imported service's settings. Choose the project folder and set the executable with its arguments. Use the existing worktree, container and readiness settings when the recipe requires them. Link a configured worktree, approved endpoint or declared port to its matching requirement in the service's portable bindings. For a lab-specific worktree and data folder, configure the service in that lab. Review the local executable before an explicit start. Export and import never configure or acquire these local resources.
+
+A one-shot container job can satisfy a completed dependency after it exits successfully. Readiness checks that run a local program apply to process services. Container services use a declared TCP or approved HTTP check when readiness is needed.
