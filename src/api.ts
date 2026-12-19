@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   CommandSuggestion,
+  CompactSnapshot,
   Config,
   Group,
   HandyCommand,
@@ -10,12 +11,11 @@ import type {
   Operation,
   ConnectionStatus,
   Project,
-  Snapshot,
   TargetRef,
 } from "./types";
 
 export const api = {
-  snapshot: () => invoke<Snapshot>("get_snapshot"),
+  compactSnapshot: () => invoke<CompactSnapshot>("get_snapshot"),
   detect: (baseDir: string) => invoke<CommandSuggestion[]>("detect_commands", { baseDir }),
   saveProject: (project: Project, commands: HandyCommand[], expectedRevision: number) =>
     invoke<Config>("save_project", { project, commands, expectedRevision }),

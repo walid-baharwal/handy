@@ -1,5 +1,7 @@
 #[cfg(feature = "core")]
 pub mod application;
+#[cfg(feature = "core")]
+pub mod cli;
 #[cfg(all(test, feature = "core"))]
 mod core_tests;
 #[cfg(feature = "core")]
@@ -7,10 +9,14 @@ mod detector;
 #[cfg(feature = "core")]
 pub mod events;
 #[cfg(feature = "core")]
+mod instance;
+#[cfg(feature = "core")]
 pub mod ipc;
 #[cfg(feature = "core")]
 pub mod mcp;
 mod model;
+#[cfg(feature = "core")]
+mod receipt_store;
 #[cfg(feature = "core")]
 mod runtime;
 #[cfg(feature = "core")]
@@ -39,10 +45,10 @@ mod desktop {
     }
 
     #[tauri::command]
-    fn get_snapshot(state: State<'_, AppState>) -> serde_json::Value {
-        let mut snapshot = serde_json::to_value(state.core.snapshot()).unwrap();
+    fn get_snapshot(state: State<'_, AppState>) -> Result<serde_json::Value, AppError> {
+        let mut snapshot = serde_json::to_value(state.core.compact_snapshot()?).unwrap();
         snapshot["mcp"] = serde_json::to_value(state.endpoint.status()).unwrap();
-        snapshot
+        Ok(snapshot)
     }
 
     #[tauri::command]

@@ -8,7 +8,7 @@
 
 A developer can start a recipe in the desktop app. A coding agent can start a second recipe from the terminal, inspect failures and release its own run. Both see the same services. If they share a database, Handy starts it once and stops it after the last owner releases it. Changing one API's worktree leaves the worker, database and other labs alone.
 
-The last acceptance test runs that workflow with two Git worktrees, a pinned container and a remote dependency, then transfers the recipe to a fresh profile without credentials or machine paths.
+The last acceptance test runs a mixed-source lab with two Git worktrees, published and local immutable images, an explicitly approved local build and a remote dependency. It snapshots and safely restores selected versions, then transfers the recipe to a fresh profile without credentials or machine paths.
 
 ## Roadmap and progress
 
@@ -19,9 +19,9 @@ Use the row for the current phase and its linked checklist. The phase numbers be
 | [1 · Shared runtime](plan/01-runtime.md) | Correct releases, retries, snapshots and bounded logs. Merge the existing MCP work. | In review, local only | `feature/shared-runtime-mcp` |
 | [2 · Service instances and CLI](plan/02-instances.md) | Stable instance identity, sustainable receipt history and a compact [agent CLI](plan/cli.md) | Planned | `feature/instances-cli` |
 | [3 · Recipe editing](plan/03-editing.md) | Preview and apply validated definitions from the UI, CLI or MCP | Planned | `feature/recipe-editing` |
-| [4 · Execution bindings](plan/04-bindings.md) | Switch one worktree, run pinned containers and inspect approved remote dependencies | Planned | `feature/execution-bindings` |
+| [4 · Execution bindings](plan/04-bindings.md) | Switch one worktree, resolve immutable images, approve exact local builds and inspect approved remote dependencies | Planned | `feature/execution-bindings` |
 | [5 · Dependency readiness](plan/05-readiness.md) | Start in dependency order, wait with deadlines and recover from partial failure | Planned | `feature/dependency-readiness` |
-| [6 · Isolated labs](plan/06-isolation.md) | Run the same recipe twice with independent resources and explicit cleanup | Planned | `feature/isolated-labs` |
+| [6 · Isolated labs](plan/06-isolation.md) | Run independent labs with scoped snapshots, restore and explicit cleanup | Planned | `feature/isolated-labs` |
 | [7 · Portability](plan/07-portability.md) | Export, preview and import recipes. Demonstrate the packaged workflow end to end. | Planned | `feature/portable-recipes` |
 
 ## Baseline verified on 19 December 2026

@@ -99,7 +99,7 @@ impl Config {
         Ok(commands)
     }
 
-    fn ensure_target_exists(&self, target: &TargetRef) -> Result<(), String> {
+    pub(crate) fn ensure_target_exists(&self, target: &TargetRef) -> Result<(), String> {
         let exists = match target.kind {
             TargetKind::Project => self.projects.contains_key(&target.id),
             TargetKind::Command => self.commands.contains_key(&target.id),

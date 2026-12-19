@@ -11,7 +11,7 @@ This first implementation includes:
 - Shared-service ownership: stopping one group keeps commands needed by another active group
 - Per-command and merged live logs with smart scroll following and a 32 MiB session limit
 - Optional status commands that detect services started or stopped outside Handy
-- Versioned JSON persistence with an automatic backup; no database or cloud service
+- Versioned JSON configuration with an automatic backup and a local SQLite receipt history; no cloud service
 - Linux, macOS, and Windows process-tree termination
 
 ## Development
@@ -130,3 +130,11 @@ Recipe editing through MCP, worktree and cloud bindings, dependency readiness, i
 ## License
 
 MIT
+
+## Backups and upgrading
+
+On Fedora, Handy normally stores its profile at `$XDG_DATA_HOME/app.handy.desktop`, or `~/.local/share/app.handy.desktop` when `XDG_DATA_HOME` is unset. Quit Handy from the tray before backing up; copy the entire profile directory so configuration, receipt database, migration marker and backups remain together. Do not copy a live SQLite database by itself.
+
+On first launch this version imports legacy `operations.v1.json` receipts into a local SQLite database and keeps `operations.v1.backup.json` as a private copy. It replaces the old journal with a migration marker; keep that marker and its matching database together. If migration is interrupted, reopen Handy and retain the profile files for recovery. If Handy reports a missing or mismatched database, restore a complete matching profile backup rather than deleting the marker or receipt history.
+
+For rollback, quit Handy and preserve a separate copy of the newer profile. Restore the complete pre-upgrade profile before running an older binary. Changes and retry receipts created after that backup will not be present in the restored profile; do not replay operations based on stale history. Receipt history grows on disk and is not automatically evicted.

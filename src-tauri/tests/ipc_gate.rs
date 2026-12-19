@@ -1,10 +1,9 @@
 #![cfg(feature = "core")]
 
 use handy_lib::application::HandyApplication;
-use handy_lib::ipc::{bridge, connect, LocalEndpoint};
+use handy_lib::ipc::{bridge, connect, InstanceGuard, LocalEndpoint};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
 use tokio::time::{sleep, timeout, Duration};
 use uuid::Uuid;
 
@@ -50,7 +49,14 @@ async fn rotated_credentials_are_revoked_and_reopening_disables_access() {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         let directory = connection_file.parent().unwrap();
         let directory_metadata = fs::metadata(directory).unwrap();
-        let socket_metadata = fs::metadata(directory.join("runtime.sock")).unwrap();
+        let credential: serde_json::Value =
+            serde_json::from_slice(&fs::read(&connection_file).unwrap()).unwrap();
+        let socket = PathBuf::from(credential["endpoint"].as_str().unwrap());
+        let socket_metadata = fs::metadata(&socket).unwrap();
+        assert_eq!(
+            fs::metadata(socket.parent().unwrap()).unwrap().mode() & 0o777,
+            0o700
+        );
         let file_metadata = fs::metadata(&connection_file).unwrap();
         assert_eq!(directory_metadata.mode() & 0o777, 0o700);
         assert!(socket_metadata.file_type().is_socket());
@@ -68,11 +74,16 @@ async fn rotated_credentials_are_revoked_and_reopening_disables_access() {
 
     drop(endpoint);
     app.shutdown().await;
-    let closed_app = Arc::downgrade(&app);
     drop(app);
-    timeout(Duration::from_secs(3), async {
-        while closed_app.strong_count() != 0 {
-            sleep(Duration::from_millis(10)).await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match InstanceGuard::acquire(&profile.0) {
+                Ok(_owner) => break,
+                Err(error) if error.contains("HANDY_ALREADY_RUNNING") => {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("Could not reacquire fixture ownership: {error}"),
+            }
         }
     })
     .await
@@ -89,4 +100,39 @@ async fn rotated_credentials_are_revoked_and_reopening_disables_access() {
     assert!(connect(&connection_file).await.is_ok());
     drop(endpoint);
     reopened.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn long_profile_paths_use_a_private_short_socket_and_clean_it_up() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let profile = TempProfile::new();
+    let directory = profile.0.join("long profile ".repeat(12));
+    let app = HandyApplication::open(directory.clone()).unwrap();
+    let endpoint = LocalEndpoint::start(app.clone(), &directory).unwrap();
+    let connection_file = PathBuf::from(endpoint.set_enabled(true).unwrap().connection_file);
+    assert_eq!(connection_file, directory.join("ipc/connection.json"));
+    let connection: serde_json::Value =
+        serde_json::from_slice(&fs::read(&connection_file).unwrap()).unwrap();
+    let socket = PathBuf::from(connection["endpoint"].as_str().unwrap());
+    let socket_dir = socket.parent().unwrap();
+    assert!(!socket.starts_with(&directory));
+
+    let socket_metadata = fs::metadata(&socket).unwrap();
+    let directory_metadata = fs::metadata(socket_dir).unwrap();
+    let file_metadata = fs::metadata(&connection_file).unwrap();
+    assert!(socket_metadata.file_type().is_socket());
+    assert_eq!(directory_metadata.mode() & 0o777, 0o700);
+    assert_eq!(socket_metadata.mode() & 0o777, 0o600);
+    assert_eq!(file_metadata.mode() & 0o077, 0);
+    assert_eq!(socket_metadata.uid(), file_metadata.uid());
+    assert_eq!(directory_metadata.uid(), file_metadata.uid());
+    assert!(connect(&connection_file).await.is_ok());
+
+    drop(endpoint);
+    assert!(!socket.exists());
+    assert!(!socket_dir.exists());
+    assert!(!connection_file.exists());
+    app.shutdown().await;
 }

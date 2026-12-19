@@ -43,7 +43,13 @@ export type ProcessStatus =
   | "completed"
   | "failed";
 
-export interface RuntimeEntry {
+interface InstanceIdentity {
+  instanceId: string;
+  labId: string;
+  generationId?: string;
+}
+
+export interface RuntimeEntry extends InstanceIdentity {
   commandId: string;
   status: ProcessStatus;
   managed: boolean;
@@ -53,7 +59,7 @@ export interface RuntimeEntry {
   startedAt?: number;
 }
 
-export interface LogEntry {
+export interface LogEntry extends InstanceIdentity {
   sequence: number;
   timestamp: number;
   commandId: string;
@@ -61,13 +67,14 @@ export interface LogEntry {
   text: string;
 }
 
-export interface Snapshot {
+export interface CompactSnapshot {
   sessionId: string;
   revision: number;
   configRevision: number;
   config: Config;
   runtime: RuntimeEntry[];
   activations: Activation[];
+  /** Pending operations and up to twelve terminal receipts. */
   operations: Operation[];
   mcp: ConnectionStatus;
   startupWarning?: string;
@@ -84,6 +91,9 @@ export interface Activation {
   actor: Actor;
   state: "starting" | "active" | "partial" | "stopped" | "interrupted";
   serviceIds: string[];
+  labId?: string;
+  instanceIds?: string[];
+  retryCleanup?: boolean;
 }
 
 export interface Operation {
@@ -96,7 +106,13 @@ export interface Operation {
   actor: Actor;
   state: "queued" | "running" | "succeeded" | "partial" | "failed" | "interrupted";
   serviceIds: string[];
-  results: { commandId: string; outcome: string; status: ProcessStatus; message?: string }[];
+  labId?: string;
+  results: (Partial<InstanceIdentity> & {
+    commandId: string;
+    outcome: string;
+    status: ProcessStatus;
+    message?: string;
+  })[];
   error?: { code: string; message: string };
   createdAt: number;
   durableState?: Operation["state"];

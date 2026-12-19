@@ -250,11 +250,16 @@ def run(args):
         application = wait_for("packaged desktop", lambda: next((node for node in descendants(desktop)
                                 if node.get_role_name() == "application" and node.get_name() == "handy"), None))
         ui = NativeUI(application, args.xdotool)
-        ui.click("Enable MCP")
+        ui.click("Enable local automation")
         connection_file = root / "data/app.handy.desktop/ipc/connection.json"
         wait_for("MCP enabled through UI", connection_file.exists)
         client = McpClient(args.binary, connection_file, native_log)
-        assert len(client.rpc("tools/list", {})["tools"]) == 10
+        tools = {tool["name"]: tool for tool in client.rpc("tools/list", {})["tools"]}
+        required_tools = {"handy_snapshot", "handy_start", "handy_stop", "handy_operation",
+                          "handy_logs", "handy_list_activations", "handy_list_operations"}
+        assert required_tools <= tools.keys(), required_tools - tools.keys()
+        for name in required_tools:
+            assert tools[name]["inputSchema"]["type"] == "object", tools[name]
 
         # Create all definitions through the packaged UI; MCP never writes configuration files.
         service = lab / "service.py"
@@ -324,13 +329,29 @@ def run(args):
                            check=True, stderr=native_log)
             return snapshot
 
+        def cli(*arguments):
+            result = subprocess.run([str(args.binary), "--connection", str(connection_file), *arguments, "--json"],
+                                    capture_output=True, text=True, timeout=45)
+            assert result.returncode == 0, (arguments, result.returncode, result.stderr, result.stdout)
+            envelope = json.loads(result.stdout)
+            assert envelope["ok"], envelope
+            return envelope
+
+        status = cli("status")
+        assert status["sessionId"] == snapshot["sessionId"]
+        cli_start = cli("start", "--recipe", groups["Agent recipe"], "--session", status["sessionId"],
+                        "--request-id", str(uuid.uuid4()), "--wait")
+        cli_activation = cli_start["data"]["activationId"]
         both = checkpoint("01-both-recipes", dict.fromkeys(services, "running"))
         owners = [activation for activation in both["activations"] if activation["state"] == "active"]
-        assert len(owners) == 2 and {owner["actor"]["kind"] for owner in owners} == {"ui", "mcp"}
+        assert len(owners) == 3 and {owner["actor"]["kind"] for owner in owners} >= {"ui", "mcp"}
+        mcp_owners = [owner for owner in owners if owner["actor"]["kind"] == "mcp"]
+        assert len(mcp_owners) == 2 and len({owner["actor"]["sessionId"] for owner in mcp_owners}) == 2
+        assert cli_activation in {owner["id"] for owner in mcp_owners}
         for index in range(3):
             assert len((lab / (str(index) + ".starts")).read_text().splitlines()) == 1
         report["processLaunchCounts"] = dict.fromkeys(services, 1)
-        report["checks"].append("UI and MCP each acquired a recipe; UI and MCP showed all three services running; shared process launched once")
+        report["checks"].append("UI, CLI and MCP acquired recipes with distinct agent sessions; all services ran and each process launched once")
         client.close()
         client = McpClient(args.binary, connection_file, native_log)
         assert_states(dict.fromkeys(services, "running"))
@@ -341,8 +362,11 @@ def run(args):
         report["checks"].append("UI released its recipe; shared and worker processes remained running for the agent recipe")
         client.operation(client.tool("handy_stop", {"requestId": str(uuid.uuid4()), "expectedSessionId": both["sessionId"],
                                                   "activationId": agent["activationId"]}))
+        assert_states({services[0]: "stopped", services[1]: "running", services[2]: "running"})
+        cli("stop", "--activation", cli_activation, "--session", status["sessionId"],
+            "--request-id", str(uuid.uuid4()), "--wait")
         checkpoint("03-all-released", dict.fromkeys(services, "stopped"))
-        report["checks"].append("MCP released the final acquisition; UI and MCP showed every service stopped")
+        report["checks"].append("MCP release retained the CLI acquisition; CLI released the final acquisition and all services stopped")
         pages = []
         while True:
             arguments = {"maxEntries": 2, "maxBytes": 1024}
@@ -359,6 +383,11 @@ def run(args):
                 break
             assert len(pages) < 100, "Unexpectedly unbounded fixture logs"
         assert len(pages) > 1 and "[redacted]" in json.dumps(pages)
+        cli_logs = cli("logs", "--service", ids[services[1]], "--contains", "ready",
+                       "--stream", "stdout", "--limit", "10", "--max-bytes", "1024")
+        assert cli_logs["data"]["entries"] and secret not in json.dumps(cli_logs)
+        assert any("ready" in json.dumps(entry) for entry in cli_logs["data"]["entries"])
+        (evidence / "cli-logs.json").write_text(json.dumps(cli_logs, indent=2) + "\n")
         (evidence / "log-pages.json").write_text(json.dumps(pages, indent=2) + "\n")
         report["checks"].append("Bounded log cursors advanced and inherited fixture secret was absent from UI and MCP logs")
         client.close()
@@ -367,10 +396,10 @@ def run(args):
         assert app.wait(timeout=15) == 0
         report["checks"].append("Quit Handy through the native tray menu exited cleanly")
         app = subprocess.Popen([str(args.binary)], stdout=native_log, stderr=native_log)
-        wait_for("reopened packaged UI", lambda: any(node.get_role_name() == "button" and node.get_name() == "Enable MCP" for node in descendants(desktop)))
+        wait_for("reopened packaged UI", lambda: any(node.get_role_name() == "button" and node.get_name() == "Enable local automation" for node in descendants(desktop)))
         application = next(node for node in descendants(desktop) if node.get_role_name() == "application" and node.get_name() == "handy")
         ui = NativeUI(application, args.xdotool)
-        ui.click("Enable MCP")
+        ui.click("Enable local automation")
         client = McpClient(args.binary, connection_file, native_log)
         reopened = client.tool("handy_snapshot")
         assert reopened["config"] == both["config"]

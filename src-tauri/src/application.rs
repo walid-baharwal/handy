@@ -1,18 +1,20 @@
 use crate::events::Changes;
+use crate::instance::{InstanceKey, DEFAULT_LAB_ID};
 use crate::model::{Config, Group, HandyCommand, Project, TargetKind, TargetRef};
+use crate::receipt_store::{HistoryCursor, HistoryFilter, HistoryPage, ReceiptStore};
 use crate::runtime::{LogEntry, ProcessStatus, RuntimeEntry, RuntimeManager, StartDisposition};
 use crate::security::Environment;
 use crate::store::ConfigStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
-const JOURNAL_LIMIT: usize = 4096;
+const START_LIMIT: usize = 4096;
+const RELEASE_QUEUE_RESERVE: usize = 64;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,16 +85,19 @@ struct OriginalIntent {
     target: Option<TargetRef>,
     activation_id: Option<String>,
     expected_session_id: String,
+    #[serde(default = "default_lab_id")]
+    lab_id: String,
 }
 
-impl From<&OperationRequest> for OriginalIntent {
-    fn from(request: &OperationRequest) -> Self {
+impl OriginalIntent {
+    fn new(request: &OperationRequest, lab_id: &str) -> Self {
         Self {
             version: 1,
             action: request.action,
             target: request.target.clone(),
             activation_id: request.activation_id.clone(),
             expected_session_id: request.expected_session_id.clone(),
+            lab_id: lab_id.into(),
         }
     }
 }
@@ -101,6 +106,12 @@ impl From<&OperationRequest> for OriginalIntent {
 #[serde(rename_all = "camelCase")]
 pub struct ServiceResult {
     pub command_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lab_id: Option<String>,
     pub outcome: String,
     pub status: ProcessStatus,
     pub message: Option<String>,
@@ -112,6 +123,8 @@ pub struct Operation {
     pub id: String,
     pub request_id: String,
     pub runtime_session_id: String,
+    #[serde(default = "default_lab_id")]
+    pub lab_id: String,
     pub action: Action,
     pub target: Option<TargetRef>,
     pub activation_id: Option<String>,
@@ -141,6 +154,7 @@ impl Operation {
             return false;
         }
         self.action == intent.action
+            && self.lab_id == intent.lab_id
             && self.target == intent.target
             && self
                 .activation_id
@@ -155,47 +169,127 @@ impl Operation {
 #[serde(rename_all = "camelCase")]
 pub struct Activation {
     pub id: String,
+    #[serde(default = "default_lab_id")]
+    pub lab_id: String,
+    #[serde(default)]
+    pub instance_ids: Vec<String>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub current_instance_ids: Option<Vec<String>>,
     pub target: TargetRef,
     pub actor: Actor,
     pub state: String,
     pub service_ids: Vec<String>,
+    #[serde(default)]
+    pub retry_cleanup: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     observed_service_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    acquired_generations: BTreeMap<String, String>,
 }
 
 impl Activation {
     fn owns(&self) -> bool {
         !self.service_ids.is_empty() && self.state != "interrupted"
     }
-}
 
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Journal {
-    operations: BTreeMap<String, Operation>,
-    activations: BTreeMap<String, Activation>,
+    fn project_current_instances(&mut self, runtime: &[RuntimeEntry]) {
+        if !self.owns() || self.acquired_generations.is_empty() {
+            self.current_instance_ids = Some(Vec::new());
+            return;
+        }
+        self.current_instance_ids = Some(
+            runtime
+                .iter()
+                .filter(|entry| {
+                    entry.managed
+                        && self
+                            .acquired_generations
+                            .get(&entry.command_id)
+                            .is_some_and(|generation| {
+                                entry.generation_id.as_ref() == Some(generation)
+                            })
+                })
+                .map(|entry| entry.instance_id.clone())
+                .collect(),
+        );
+    }
 }
 
 struct Data {
     config: Config,
     config_revision: u64,
-    journal: Journal,
-    warning: Option<String>,
+    receipts: ReceiptStore,
+    operations: BTreeMap<String, Operation>,
+    activations: BTreeMap<String, Activation>,
+    dirty_operations: BTreeMap<String, Operation>,
+    dirty_activations: BTreeMap<String, Activation>,
+    uncertain_admission: Option<(Operation, Option<Activation>)>,
+    initial_warning: Option<String>,
+    storage_warning: Option<String>,
     closing: bool,
-    durable_progress: BTreeMap<String, (String, usize)>,
-    unconfirmed_write: Option<Journal>,
+    #[cfg(test)]
+    fixture_labs: BTreeSet<String>,
 }
 
 impl Data {
-    fn receipt(&self, operation: &Operation) -> Operation {
+    fn operation_by_request(&self, key: &str) -> Result<Option<Operation>, AppError> {
+        if let Some(operation) = self.operations.get(key) {
+            return Ok(Some(self.project_progress(operation)));
+        }
+        self.receipts
+            .operation_by_request(key)
+            .map_err(receipt_read_error)
+    }
+
+    fn project_progress(&self, operation: &Operation) -> Operation {
         let mut receipt = operation.clone();
-        if let Some((state, results)) = self.durable_progress.get(&operation.request_id) {
-            if *state != operation.state || *results != operation.results.len() {
-                receipt.durable_state = Some(state.clone());
-                receipt.durable_result_count = Some(*results);
+        if self.dirty_operations.contains_key(&receipt.request_id) {
+            if let Ok(Some(saved)) = self.receipts.operation_by_request(&receipt.request_id) {
+                receipt.durable_state = Some(saved.state);
+                receipt.durable_result_count = Some(saved.results.len());
             }
         }
         receipt
+    }
+
+    fn active_operation(operation: &Operation) -> bool {
+        matches!(operation.state.as_str(), "queued" | "running")
+    }
+
+    fn current_activation(activation: &Activation) -> bool {
+        !matches!(activation.state.as_str(), "stopped" | "interrupted")
+    }
+
+    fn flush_receipts(&mut self) -> Result<(), String> {
+        if let Some((operation, activation)) = &self.uncertain_admission {
+            match self.receipts.operation_by_request(&operation.request_id)? {
+                Some(saved) if saved.id == operation.id => {
+                    self.receipts.checkpoint(operation, activation.as_ref())?
+                }
+                Some(_) => {
+                    return Err(
+                        "The receipt on disk does not match the interrupted admission".into(),
+                    )
+                }
+                None => self.receipts.accept(operation, activation.as_ref())?,
+            }
+            self.operations.remove(&operation.request_id);
+            self.uncertain_admission = None;
+        }
+        if !self.dirty_operations.is_empty() || !self.dirty_activations.is_empty() {
+            self.receipts.checkpoints(
+                self.dirty_operations.values(),
+                self.dirty_activations.values(),
+            )?;
+            self.dirty_operations.clear();
+            self.dirty_activations.clear();
+        }
+        self.operations
+            .retain(|_, operation| Self::active_operation(operation));
+        self.activations
+            .retain(|_, activation| Self::current_activation(activation));
+        self.storage_warning = None;
+        Ok(())
     }
 }
 
@@ -203,6 +297,7 @@ impl Data {
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub session_id: String,
+    pub lab_id: String,
     pub revision: u64,
     pub config_revision: u64,
     pub config: Config,
@@ -242,13 +337,14 @@ pub struct LogPage {
 pub struct HandyApplication {
     data: Mutex<Data>,
     store: ConfigStore,
-    journal_path: PathBuf,
     pub runtime: Arc<RuntimeManager>,
     pub changes: Arc<Changes>,
     gate: AsyncMutex<()>,
-    queue: tokio::sync::mpsc::Sender<(Operation, Config)>,
+    queue: tokio::sync::mpsc::Sender<Operation>,
     #[cfg(test)]
-    fail_after_replace: std::sync::atomic::AtomicBool,
+    start_limit: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    uncertain_receipt_after_commit: std::sync::atomic::AtomicBool,
     _owner: crate::ipc::InstanceGuard,
 }
 
@@ -264,143 +360,330 @@ impl HandyApplication {
         let owner = crate::ipc::InstanceGuard::acquire(&directory)?;
         let store = ConfigStore::new(directory.clone())?;
         let loaded = store.load();
-        let journal_path = directory.join("operations.v1.json");
-        let mut journal: Journal = if journal_path.exists() {
-            serde_json::from_slice(
-                &fs::read(&journal_path).map_err(|_| "Could not read operation receipts")?,
-            )
-            .map_err(|_| "Operation receipts are unreadable; refusing to forget retry keys")?
-        } else {
-            Journal::default()
-        };
-        for operation in journal.operations.values_mut() {
-            if matches!(operation.state.as_str(), "queued" | "running") {
-                operation.state = "interrupted".into();
-                operation.error = Some(AppError::new(
-                    "RUNTIME_RESTARTED",
-                    "Handy restarted; inspect a fresh snapshot before a new operation",
-                ));
-            }
-        }
-        for activation in journal.activations.values_mut() {
-            activation.state = "interrupted".into();
-        }
+        let receipts = ReceiptStore::open(&directory)?;
         let changes = Arc::new(Changes::new());
-        let (queue, mut receiver) = tokio::sync::mpsc::channel(64);
+        let (queue, mut receiver) = tokio::sync::mpsc::channel(START_LIMIT + RELEASE_QUEUE_RESERVE);
         let app = Arc::new(Self {
             data: Mutex::new(Data {
                 config: loaded.config,
                 config_revision: 1,
-                journal,
-                warning: loaded.warning,
+                receipts,
+                operations: BTreeMap::new(),
+                activations: BTreeMap::new(),
+                dirty_operations: BTreeMap::new(),
+                dirty_activations: BTreeMap::new(),
+                uncertain_admission: None,
+                initial_warning: loaded.warning,
+                storage_warning: None,
                 closing: false,
-                durable_progress: BTreeMap::new(),
-                unconfirmed_write: None,
+                #[cfg(test)]
+                fixture_labs: BTreeSet::new(),
             }),
             store,
-            journal_path,
             runtime: Arc::new(RuntimeManager::new(changes.clone(), environment)),
             changes,
             gate: AsyncMutex::new(()),
             queue,
             #[cfg(test)]
-            fail_after_replace: false.into(),
+            start_limit: START_LIMIT.into(),
+            #[cfg(test)]
+            uncertain_receipt_after_commit: false.into(),
             _owner: owner,
         });
-        {
-            let mut data = app.data.lock().unwrap();
-            let journal = data.journal.clone();
-            app.save_receipts(&mut data, &journal)
-                .map_err(|_| "Could not confirm recovery of operation receipts")?;
-        }
         let weak = Arc::downgrade(&app);
         tokio::spawn(async move {
-            while let Some((operation, config)) = receiver.recv().await {
+            while let Some(operation) = receiver.recv().await {
                 let Some(app) = weak.upgrade() else { break };
-                app.execute(operation, config).await;
+                app.execute(operation).await;
             }
         });
         Ok(app)
     }
 
-    fn persist(&self, journal: &Journal) -> Result<(), crate::store::PrivateWriteError> {
-        crate::store::replace_private_json(&self.journal_path, journal)?;
+    fn start_limit(&self) -> usize {
         #[cfg(test)]
-        if self
-            .fail_after_replace
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(crate::store::PrivateWriteError {
-                message: "Injected failure after replacement".into(),
-                replaced: true,
-            });
-        }
-        Ok(())
+        return self.start_limit.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        return START_LIMIT;
     }
 
     #[cfg(test)]
-    pub(crate) fn fail_receipt_sync_after_replace(&self) {
-        self.fail_after_replace
+    pub(crate) fn register_fixture_lab(&self, id: &str) {
+        self.data.lock().unwrap().fixture_labs.insert(id.into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_start_limit(&self, limit: usize) {
+        self.start_limit
+            .store(limit, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_receipt_confirmation_after_commit(&self) {
+        self.uncertain_receipt_after_commit
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn mark_durable(data: &mut Data, journal: &Journal) {
-        data.durable_progress = journal
-            .operations
-            .iter()
-            .map(|(key, operation)| {
-                (
-                    key.clone(),
-                    (operation.state.clone(), operation.results.len()),
-                )
-            })
-            .collect();
-    }
-
-    fn reconcile_receipts(&self, data: &mut Data) -> Result<(), ()> {
-        if let Some(expected) = &data.unconfirmed_write {
-            let disk = fs::read(&self.journal_path).map_err(|_| ())?;
-            if serde_json::to_vec_pretty(expected).map_err(|_| ())? != disk {
-                return Err(());
-            }
-            crate::store::sync_parent(&self.journal_path).map_err(|_| ())?;
-            let confirmed = data.unconfirmed_write.take().unwrap();
-            Self::mark_durable(data, &confirmed);
-        }
-        Ok(())
-    }
-
-    fn save_receipts(&self, data: &mut Data, journal: &Journal) -> Result<(), bool> {
-        self.reconcile_receipts(data).map_err(|_| true)?;
-        match self.persist(journal) {
-            Ok(()) => Self::mark_durable(data, journal),
-            Err(error) if error.replaced => {
-                data.unconfirmed_write = Some(journal.clone());
-                self.reconcile_receipts(data).map_err(|_| true)?;
-            }
-            Err(_) => return Err(false),
-        }
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn forbid_receipt_writes(&self, forbidden: bool) {
+        self.data.lock().unwrap().receipts.forbid_writes(forbidden);
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        match self.checked_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let data = self.data.lock().unwrap();
+                let mut snapshot = self.build_snapshot(
+                    &data,
+                    DEFAULT_LAB_ID,
+                    data.activations
+                        .values()
+                        .filter(|activation| activation.lab_id == DEFAULT_LAB_ID)
+                        .cloned()
+                        .collect(),
+                    data.operations
+                        .values()
+                        .filter(|operation| operation.lab_id == DEFAULT_LAB_ID)
+                        .map(|operation| data.project_progress(operation))
+                        .collect(),
+                );
+                snapshot.startup_warning = Some(error.message);
+                snapshot
+            }
+        }
+    }
+
+    pub fn checked_snapshot(&self) -> Result<Snapshot, AppError> {
         let data = self.data.lock().unwrap();
-        let (mut runtime, change) = self.runtime.view(data.config.commands.keys());
+        let lab = DEFAULT_LAB_ID;
+        let mut operations: BTreeMap<_, _> = data
+            .receipts
+            .operations_for_lab(lab)
+            .map_err(receipt_read_error)?
+            .into_iter()
+            .map(|operation| (operation.request_id.clone(), operation))
+            .collect();
+        operations.extend(
+            data.operations
+                .values()
+                .filter(|operation| operation.lab_id == lab)
+                .map(|operation| {
+                    (
+                        operation.request_id.clone(),
+                        data.project_progress(operation),
+                    )
+                }),
+        );
+        let activations = Self::legacy_activations(&data)?;
+        Ok(self.build_snapshot(&data, lab, activations, operations.into_values().collect()))
+    }
+
+    pub(crate) fn bounded_agent_snapshot(
+        &self,
+        include_operations: bool,
+        envelope_budget: usize,
+    ) -> Result<Value, AppError> {
+        let data = self.data.lock().unwrap();
+        let lab = DEFAULT_LAB_ID;
+        let base = self.build_snapshot(&data, lab, Vec::new(), Vec::new());
+        let mut snapshot = self.agent_projection(&base)?;
+        // CallToolResult carries both structured JSON and its escaped text representation.
+        // Leave room for the fixed envelope in addition to the projected JSON itself.
+        let mut remaining = envelope_budget
+            .checked_sub(256)
+            .ok_or_else(snapshot_too_large)?;
+        consume_snapshot_budget(&mut remaining, &snapshot, false)?;
+
+        let mut activations = BTreeMap::new();
+        for activation in data
+            .activations
+            .values()
+            .filter(|activation| activation.lab_id == lab)
+        {
+            let mut activation = activation.clone();
+            activation.project_current_instances(&base.runtime);
+            let projected = self.agent_projection(&activation)?;
+            consume_snapshot_budget(&mut remaining, &projected, !activations.is_empty())?;
+            activations.insert(activation.id.clone(), projected);
+        }
+        data.receipts
+            .visit_lab_activations(lab, envelope_budget, |id, payload| {
+                if !activations.contains_key(id) {
+                    let mut activation: Activation =
+                        serde_json::from_str(payload).map_err(|_| {
+                            AppError::new(
+                                "RECEIPT_READ_FAILED",
+                                "Stored activation metadata is unreadable",
+                            )
+                        })?;
+                    activation.project_current_instances(&base.runtime);
+                    let projected = self.agent_projection(activation)?;
+                    consume_snapshot_budget(&mut remaining, &projected, !activations.is_empty())?;
+                    activations.insert(id.to_owned(), projected);
+                }
+                Ok(())
+            })?;
+        snapshot["activations"] = Value::Array(activations.into_values().collect());
+
+        if include_operations {
+            let mut operations = BTreeMap::new();
+            for operation in data
+                .operations
+                .values()
+                .filter(|operation| operation.lab_id == lab)
+            {
+                let projected = self.agent_projection(data.project_progress(operation))?;
+                consume_snapshot_budget(&mut remaining, &projected, !operations.is_empty())?;
+                operations.insert(operation.request_id.clone(), projected);
+            }
+            data.receipts
+                .visit_lab_operations(lab, envelope_budget, |key, payload| {
+                    if !operations.contains_key(key) {
+                        let projected = self.agent_receipt_projection(payload)?;
+                        consume_snapshot_budget(
+                            &mut remaining,
+                            &projected,
+                            !operations.is_empty(),
+                        )?;
+                        operations.insert(key.to_owned(), projected);
+                    }
+                    Ok(())
+                })?;
+            snapshot["operations"] = Value::Array(operations.into_values().collect());
+        }
+        Ok(snapshot)
+    }
+
+    fn agent_projection(&self, value: impl Serialize) -> Result<Value, AppError> {
+        let mut value = serde_json::to_value(value).map_err(|_| {
+            AppError::new("INTERNAL_ERROR", "Could not encode the runtime snapshot")
+        })?;
+        self.runtime.environment.project_agent(&mut value);
+        Ok(value)
+    }
+
+    fn agent_receipt_projection(&self, payload: &str) -> Result<Value, AppError> {
+        let mut value = serde_json::from_str(payload).map_err(|_| {
+            AppError::new(
+                "RECEIPT_READ_FAILED",
+                "Stored receipt metadata is unreadable",
+            )
+        })?;
+        self.runtime.environment.project_agent(&mut value);
+        Ok(value)
+    }
+
+    fn legacy_activations(data: &Data) -> Result<Vec<Activation>, AppError> {
+        let mut activations: BTreeMap<_, _> = data
+            .receipts
+            .activations_for_lab(DEFAULT_LAB_ID)
+            .map_err(receipt_read_error)?
+            .into_iter()
+            .map(|activation| (activation.id.clone(), activation))
+            .collect();
+        activations.extend(
+            data.activations
+                .iter()
+                .filter(|(_, activation)| activation.lab_id == DEFAULT_LAB_ID)
+                .map(|(id, activation)| (id.clone(), activation.clone())),
+        );
+        Ok(activations.into_values().collect())
+    }
+
+    pub fn compact_snapshot(&self) -> Result<Snapshot, AppError> {
+        self.compact_snapshot_for_lab(DEFAULT_LAB_ID)
+    }
+
+    pub fn compact_snapshot_for_lab(&self, lab: &str) -> Result<Snapshot, AppError> {
+        validate_lab(lab)?;
+        let data = self.data.lock().unwrap();
+        let mut operations: Vec<_> = data
+            .operations
+            .values()
+            .filter(|operation| operation.lab_id == lab)
+            .map(|operation| data.project_progress(operation))
+            .collect();
+        operations.extend(
+            data.receipts
+                .history_for_lab(lab, None, 12, &HistoryFilter::default())
+                .map_err(receipt_read_error)?
+                .operations,
+        );
+        Ok(self.build_snapshot(
+            &data,
+            lab,
+            data.activations
+                .values()
+                .filter(|activation| {
+                    activation.lab_id == lab && Data::current_activation(activation)
+                })
+                .cloned()
+                .collect(),
+            operations,
+        ))
+    }
+
+    pub(crate) fn operation_history_view(
+        &self,
+        lab: &str,
+        after: Option<(&HistoryCursor, u64)>,
+        limit: usize,
+        filter: &HistoryFilter,
+    ) -> Result<(HistoryPage, crate::events::Change, u64, bool), AppError> {
+        validate_lab(lab)?;
+        if !(1..=200).contains(&limit) {
+            return Err(AppError::new(
+                "INVALID_LIMIT",
+                "Receipt history limit must be 1..200",
+            ));
+        }
+        if filter.state.as_deref().is_some_and(|state| {
+            !matches!(
+                state,
+                "queued" | "running" | "succeeded" | "partial" | "failed" | "interrupted"
+            )
+        }) {
+            return Err(AppError::new(
+                "INVALID_FILTER",
+                "Unknown operation state filter",
+            ));
+        }
+        let data = self.data.lock().unwrap();
+        let reset = after.is_some_and(|(_, revision)| revision != data.config_revision);
+        let cursor = after.filter(|_| !reset).map(|(cursor, _)| cursor);
+        let page = data
+            .receipts
+            .history_for_lab(lab, cursor, limit, filter)
+            .map_err(receipt_read_error)?;
+        Ok((page, self.changes.current(), data.config_revision, reset))
+    }
+
+    fn build_snapshot(
+        &self,
+        data: &Data,
+        lab_id: &str,
+        mut activations: Vec<Activation>,
+        operations: Vec<Operation>,
+    ) -> Snapshot {
+        let (mut runtime, change) = self.runtime.view_lab(lab_id, data.config.commands.keys());
         runtime.sort_by(|a, b| a.command_id.cmp(&b.command_id));
+        for activation in &mut activations {
+            activation.project_current_instances(&runtime);
+        }
         Snapshot {
             session_id: change.session_id,
+            lab_id: lab_id.into(),
             revision: change.revision,
             config_revision: data.config_revision,
             config: data.config.clone(),
             runtime,
-            activations: data.journal.activations.values().cloned().collect(),
-            operations: data
-                .journal
-                .operations
-                .values()
-                .map(|operation| data.receipt(operation))
-                .collect(),
-            startup_warning: data.warning.clone(),
+            activations,
+            operations,
+            startup_warning: data
+                .storage_warning
+                .clone()
+                .or_else(|| data.initial_warning.clone()),
         }
     }
 
@@ -491,16 +774,16 @@ impl HandyApplication {
     pub fn operation(&self, id: &str) -> Result<Operation, AppError> {
         let id = Uuid::parse_str(id).map_or_else(|_| id.to_owned(), |id| id.to_string());
         let data = self.data.lock().unwrap();
-        data.journal
-            .operations
-            .get(&id)
-            .or_else(|| {
-                data.journal
-                    .operations
-                    .values()
-                    .find(|operation| operation.id == id)
-            })
-            .map(|operation| data.receipt(operation))
+        if let Some(operation) = data.operations.get(&id).or_else(|| {
+            data.operations
+                .values()
+                .find(|operation| operation.id == id)
+        }) {
+            return Ok(data.project_progress(operation));
+        }
+        data.receipts
+            .operation(&id)
+            .map_err(receipt_read_error)?
             .ok_or_else(|| {
                 AppError::new(
                     "OPERATION_NOT_FOUND",
@@ -511,9 +794,19 @@ impl HandyApplication {
 
     pub fn submit(
         self: &Arc<Self>,
-        mut request: OperationRequest,
+        request: OperationRequest,
         actor: Actor,
     ) -> Result<Operation, AppError> {
+        self.submit_in_lab(request, actor, DEFAULT_LAB_ID)
+    }
+
+    pub fn submit_in_lab(
+        self: &Arc<Self>,
+        mut request: OperationRequest,
+        actor: Actor,
+        lab_id: &str,
+    ) -> Result<Operation, AppError> {
+        validate_lab(lab_id)?;
         let mut data = self.data.lock().unwrap();
         request.request_id = normalize_uuid(
             &request.request_id,
@@ -533,15 +826,14 @@ impl HandyApplication {
         {
             return Err(AppError::new("UNSAFE_IDENTIFIER", "This identifier cannot be exposed to automation. Repair it in Handy before using MCP."));
         }
-        let intent = OriginalIntent::from(&request);
-        if let Some(existing) = data.journal.operations.get(&request.request_id) {
-            if !existing.matches_intent(&intent) {
+        let intent = OriginalIntent::new(&request, lab_id);
+        if let Some(receipt) = data.operation_by_request(&request.request_id)? {
+            if !receipt.matches_intent(&intent) {
                 return Err(AppError::new(
                     "IDEMPOTENCY_CONFLICT",
                     "This request key was already used for different or ambiguous arguments",
                 ));
             }
-            let receipt = data.receipt(existing);
             if actor.kind == "mcp"
                 && !crate::security::safe_agent_routes(&serde_json::to_value(&receipt).unwrap())
             {
@@ -549,8 +841,8 @@ impl HandyApplication {
             }
             return Ok(receipt);
         }
-        self.reconcile_receipts(&mut data)
-            .map_err(|_| receipt_uncertain(&request.request_id))?;
+        data.flush_receipts()
+            .map_err(|message| AppError::new("RECEIPT_WRITE_FAILED", message))?;
         if data.closing {
             return Err(AppError::new("SHUTTING_DOWN", "Handy is shutting down"));
         }
@@ -560,16 +852,31 @@ impl HandyApplication {
                 "Read a fresh snapshot; this request refers to an older Handy runtime",
             ));
         }
-        // This is an admission limit for new acquisitions, never a barrier to cleanup.
-        // Release receipts remain durable beyond the limit so retries cannot repeat cleanup
-        // or force us to discard an earlier request's idempotency key.
-        if request.action == Action::Start && data.journal.operations.len() >= JOURNAL_LIMIT {
+        #[cfg(test)]
+        let fixture_lab = data.fixture_labs.contains(lab_id);
+        #[cfg(not(test))]
+        let fixture_lab = false;
+        if lab_id != DEFAULT_LAB_ID && !fixture_lab {
             return Err(AppError::new(
-                "RECEIPT_CAPACITY",
-                "The receipt limit prevents new starts; stopping and releasing services remain available, and no retry keys were discarded",
+                "LAB_NOT_FOUND",
+                "The requested lab is not available",
             ));
         }
-        let mut journal = data.journal.clone();
+        if request.action == Action::Start
+            && data
+                .operations
+                .values()
+                .filter(|op| op.action == Action::Start && Data::active_operation(op))
+                .count()
+                >= self.start_limit()
+        {
+            return Err(AppError::new(
+                "RUNTIME_BUSY",
+                "The start queue is full; stopping and releasing services remain available",
+            ));
+        }
+        let mut new_activation = None;
+        let mut selected_activation = None;
         let (service_ids, activation_id) = match request.action {
             Action::Start => {
                 if request.activation_id.is_some() {
@@ -582,7 +889,7 @@ impl HandyApplication {
                     .target
                     .as_ref()
                     .ok_or_else(|| AppError::new("INVALID_ARGUMENTS", "Start requires target"))?;
-                let mut ids: Vec<_> = data.config.resolve(target)?.into_iter().collect();
+                let mut ids: Vec<_> = resolve_operation_target(&data.config, target)?;
                 ids.sort();
                 if ids.is_empty() {
                     return Err(AppError::new(
@@ -591,33 +898,45 @@ impl HandyApplication {
                     ));
                 }
                 let id = Uuid::new_v4().to_string();
-                journal.activations.insert(
-                    id.clone(),
-                    Activation {
-                        id: id.clone(),
-                        target: target.clone(),
-                        actor: actor.clone(),
-                        state: "starting".into(),
-                        service_ids: Vec::new(),
-                        observed_service_ids: BTreeSet::new(),
-                    },
-                );
+                new_activation = Some(Activation {
+                    id: id.clone(),
+                    lab_id: lab_id.into(),
+                    instance_ids: Vec::new(),
+                    current_instance_ids: None,
+                    target: target.clone(),
+                    actor: actor.clone(),
+                    state: "starting".into(),
+                    service_ids: Vec::new(),
+                    retry_cleanup: false,
+                    observed_service_ids: BTreeSet::new(),
+                    acquired_generations: BTreeMap::new(),
+                });
                 (ids, Some(id))
             }
             Action::Stop => {
                 let selected = match (&request.target, &request.activation_id) {
                     (Some(target), None) if actor.kind == "ui" => {
-                        let mut matching = journal.activations.values().filter(|activation| {
-                            activation.target == *target && activation.actor.kind == "ui"
+                        let mut matching = data.activations.values().filter(|activation| {
+                            activation.lab_id == lab_id
+                                && activation.target == *target
+                                && activation.actor.kind == "ui"
                         });
                         matching
                             .clone()
                             .find(|activation| activation.owns())
                             .or_else(|| matching.find(|activation| activation.state == "starting"))
+                            .cloned()
                     }
-                    (None, Some(id)) => Some(journal.activations.get(id).ok_or_else(|| {
-                        AppError::new("ACTIVATION_NOT_FOUND", "Unknown activation ID")
-                    })?),
+                    (None, Some(id)) => Some(match data.activations.get(id) {
+                        Some(activation) => activation.clone(),
+                        None => data
+                            .receipts
+                            .activation(id)
+                            .map_err(receipt_read_error)?
+                            .ok_or_else(|| {
+                                AppError::new("ACTIVATION_NOT_FOUND", "Unknown activation ID")
+                            })?,
+                    }),
                     _ => {
                         return Err(AppError::new(
                             "INVALID_ARGUMENTS",
@@ -626,13 +945,18 @@ impl HandyApplication {
                     }
                 };
                 if let Some(activation) = selected {
+                    if activation.lab_id != lab_id {
+                        return Err(AppError::new(
+                            "ACTIVATION_NOT_FOUND",
+                            "Unknown activation ID in this lab",
+                        ));
+                    }
                     if activation.state == "interrupted" {
                         return Err(AppError::new("OWNERSHIP_LOST", "This activation predates the current runtime; inspect external services"));
                     }
                     // An earlier queued start can acquire additional members before this release runs.
                     let ids = if activation.state == "starting" {
-                        journal
-                            .operations
+                        data.operations
                             .values()
                             .find(|operation| {
                                 operation.action == Action::Start
@@ -643,22 +967,19 @@ impl HandyApplication {
                     } else {
                         activation.service_ids.clone()
                     };
-                    (ids, Some(activation.id.clone()))
+                    let id = activation.id.clone();
+                    selected_activation = Some(activation);
+                    (ids, Some(id))
                 } else {
-                    let mut ids: Vec<_> = data
-                        .config
-                        .resolve(request.target.as_ref().unwrap())?
-                        .into_iter()
-                        .collect();
+                    let mut ids =
+                        resolve_operation_target(&data.config, request.target.as_ref().unwrap())?;
                     ids.sort();
                     (ids, None)
                 }
             }
         };
         if actor.kind == "mcp" {
-            let selected = activation_id
-                .as_ref()
-                .and_then(|id| journal.activations.get(id));
+            let selected = selected_activation.as_ref().or(new_activation.as_ref());
             if !crate::security::safe_agent_routes(
                 &json!({"serviceIds": service_ids, "activation": selected}),
             ) {
@@ -667,7 +988,6 @@ impl HandyApplication {
         }
         // Freeze definitions and environment before admitting the operation. Configuration edits
         // are blocked while any operation is queued or running.
-        let config = data.config.clone();
         let slot = self.queue.try_reserve().map_err(|error| match error {
             tokio::sync::mpsc::error::TrySendError::Full(_) => {
                 AppError::new("RUNTIME_BUSY", "The operation queue is full; retry shortly")
@@ -680,6 +1000,7 @@ impl HandyApplication {
             id: Uuid::new_v4().to_string(),
             request_id: request.request_id.clone(),
             runtime_session_id: self.changes.session_id.clone(),
+            lab_id: lab_id.into(),
             action: request.action,
             target: request.target,
             activation_id,
@@ -696,41 +1017,54 @@ impl HandyApplication {
             durable_state: None,
             durable_result_count: None,
         };
-        journal
-            .operations
-            .insert(request.request_id.clone(), operation.clone());
-        match self.save_receipts(&mut data, &journal) {
-            Ok(()) => {
-                data.journal = journal;
-                self.changes.notify();
-                slot.send((operation.clone(), config));
-                Ok(operation)
+        let stored = data.receipts.accept(&operation, new_activation.as_ref());
+        #[cfg(test)]
+        let stored = stored.and_then(|()| {
+            if self
+                .uncertain_receipt_after_commit
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                Err("Injected confirmation error after SQLite commit".into())
+            } else {
+                Ok(())
             }
-            Err(false) => Err(AppError::new(
-                "RECEIPT_WRITE_FAILED",
-                "No operation started because its receipt could not be saved",
-            )),
-            Err(true) => {
-                let error = receipt_uncertain(&request.request_id);
-                operation.state = "interrupted".into();
-                operation.error = Some(error.clone());
-                if operation.action == Action::Start {
-                    if let Some(id) = &operation.activation_id {
-                        journal.activations.get_mut(id).unwrap().state = "interrupted".into();
-                    }
-                }
-                journal.operations.insert(request.request_id, operation);
-                data.journal = journal;
-                data.warning = Some(error.message.clone());
-                self.changes.notify();
-                Err(error)
+        });
+        if stored.is_err() {
+            if matches!(
+                data.receipts.operation_by_request(&request.request_id),
+                Ok(None)
+            ) {
+                return Err(AppError::new(
+                    "RECEIPT_WRITE_FAILED",
+                    "No operation started because its receipt could not be saved",
+                ));
             }
+            let error = receipt_uncertain(&request.request_id);
+            operation.state = "interrupted".into();
+            operation.error = Some(error.clone());
+            if let Some(activation) = &mut new_activation {
+                activation.state = "interrupted".into();
+            }
+            data.operations
+                .insert(request.request_id, operation.clone());
+            data.uncertain_admission = Some((operation, new_activation));
+            data.storage_warning = Some(error.message.clone());
+            self.changes.notify();
+            return Err(error);
         }
+        if let Some(activation) = new_activation {
+            data.activations.insert(activation.id.clone(), activation);
+        }
+        data.operations
+            .insert(request.request_id, operation.clone());
+        self.changes.notify();
+        slot.send(operation.clone());
+        Ok(operation)
     }
 
-    async fn execute(self: Arc<Self>, mut operation: Operation, config: Config) {
+    async fn execute(self: Arc<Self>, mut operation: Operation) {
         let _guard = self.gate.lock().await;
-        {
+        let config = {
             let mut data = self.data.lock().unwrap();
             if data.closing {
                 operation.state = "interrupted".into();
@@ -740,7 +1074,7 @@ impl HandyApplication {
                 ));
                 if operation.action == Action::Start {
                     if let Some(id) = &operation.activation_id {
-                        data.journal.activations.get_mut(id).unwrap().state = "interrupted".into();
+                        data.activations.get_mut(id).unwrap().state = "interrupted".into();
                     }
                 }
                 self.checkpoint(&mut data, &operation);
@@ -748,13 +1082,30 @@ impl HandyApplication {
             }
             operation.state = "running".into();
             self.checkpoint(&mut data, &operation);
-        }
+            data.config.clone()
+        };
         for id in &operation.service_ids {
+            let instance = InstanceKey::new(&operation.lab_id, id);
             let command = &config.commands[id];
             let project = &config.projects[&command.project_id];
             let mut acquisition = None;
+            let intended_generation = if operation.action == Action::Stop {
+                let data = self.data.lock().unwrap();
+                operation
+                    .activation_id
+                    .as_ref()
+                    .and_then(|activation_id| data.activations.get(activation_id))
+                    .and_then(|activation| activation.acquired_generations.get(id))
+                    .cloned()
+            } else {
+                None
+            };
             let outcome = if operation.action == Action::Start {
-                match self.runtime.start(command.clone(), project.clone()).await {
+                match self
+                    .runtime
+                    .start_instance(&instance, command.clone(), project.clone())
+                    .await
+                {
                     Err(error) => Err(error),
                     Ok(StartDisposition::Observed) => {
                         acquisition = Some(StartDisposition::Observed);
@@ -763,7 +1114,7 @@ impl HandyApplication {
                     Ok(StartDisposition::Managed) => {
                         // Allow immediate shell failures to surface. This is launch acknowledgement.
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        let entry = self.runtime.entry(id);
+                        let entry = self.runtime.entry_instance(&instance);
                         if entry.status == ProcessStatus::Failed {
                             if entry.managed {
                                 acquisition = Some(StartDisposition::Managed);
@@ -776,7 +1127,8 @@ impl HandyApplication {
                     }
                 }
             } else {
-                self.release_service(&operation, command, project).await
+                self.release_service(&operation, &instance, command, project)
+                    .await
             };
 
             let succeeded = outcome.is_ok();
@@ -787,26 +1139,45 @@ impl HandyApplication {
                     Some(self.runtime.environment.redact(&error)),
                 ),
             };
+            let entry = self.runtime.entry_instance(&instance);
+            let generation =
+                if operation.action == Action::Stop && operation.activation_id.is_some() {
+                    intended_generation
+                } else {
+                    entry.generation_id
+                };
             operation.results.push(ServiceResult {
                 command_id: id.clone(),
+                instance_id: Some(entry.instance_id),
+                generation_id: generation.clone(),
+                lab_id: Some(entry.lab_id),
                 outcome,
-                status: self.runtime.entry(id).status,
+                status: entry.status,
                 message,
             });
             let mut data = self.data.lock().unwrap();
             if let Some(activation) = operation
                 .activation_id
                 .as_ref()
-                .and_then(|id| data.journal.activations.get_mut(id))
+                .and_then(|id| data.activations.get_mut(id))
             {
                 if let Some(acquired) = acquisition {
                     activation.service_ids.push(id.clone());
+                    activation.instance_ids.push(instance.encoded());
                     if acquired == StartDisposition::Observed {
                         activation.observed_service_ids.insert(id.clone());
+                    } else if let Some(generation) = generation {
+                        activation
+                            .acquired_generations
+                            .insert(id.clone(), generation);
                     }
                 } else if operation.action == Action::Stop && succeeded {
                     activation.service_ids.retain(|held| held != id);
+                    activation
+                        .instance_ids
+                        .retain(|held| held != &instance.encoded());
                     activation.observed_service_ids.remove(id);
+                    activation.acquired_generations.remove(id);
                 }
             }
             self.checkpoint(&mut data, &operation);
@@ -828,8 +1199,11 @@ impl HandyApplication {
         if let Some(activation) = operation
             .activation_id
             .as_ref()
-            .and_then(|id| data.journal.activations.get_mut(id))
+            .and_then(|id| data.activations.get_mut(id))
         {
+            if operation.action == Action::Stop {
+                activation.retry_cleanup = failures != 0;
+            }
             activation.state = if activation.service_ids.is_empty() {
                 "stopped"
             } else if failures == 0 {
@@ -845,32 +1219,45 @@ impl HandyApplication {
     async fn release_service(
         &self,
         operation: &Operation,
+        instance: &InstanceKey,
         command: &HandyCommand,
         project: &Project,
     ) -> Result<&'static str, String> {
         let explicit_desktop = operation.activation_id.is_none() && operation.actor.kind == "ui";
+        let current_generation = self.runtime.entry_instance(instance).generation_id;
         {
             let data = self.data.lock().unwrap();
             if let Some(id) = &operation.activation_id {
-                let activation = &data.journal.activations[id];
+                let Some(activation) = data.activations.get(id) else {
+                    return Ok("already_released");
+                };
                 if !activation.service_ids.contains(&command.id) {
                     return Ok("already_released");
                 }
                 if activation.observed_service_ids.contains(&command.id) {
                     return Ok("external_or_stopped");
                 }
+                if activation.acquired_generations.get(&command.id) != current_generation.as_ref() {
+                    return Ok("already_released");
+                }
             }
-            if data.journal.activations.values().any(|activation| {
-                activation.owns()
+            if data.activations.values().any(|activation| {
+                activation.lab_id == operation.lab_id
+                    && activation.owns()
                     && Some(&activation.id) != operation.activation_id.as_ref()
                     && activation.service_ids.contains(&command.id)
-                    && (explicit_desktop || !activation.observed_service_ids.contains(&command.id))
+                    && if activation.observed_service_ids.contains(&command.id) {
+                        explicit_desktop && current_generation.is_none()
+                    } else {
+                        activation.acquired_generations.get(&command.id)
+                            == current_generation.as_ref()
+                    }
             }) {
                 return Ok("retained");
             }
         }
         self.runtime
-            .release(command, project, explicit_desktop)
+            .release_instance(instance, command, project, explicit_desktop)
             .await
             .map(|stopped| {
                 if stopped {
@@ -882,12 +1269,20 @@ impl HandyApplication {
     }
 
     fn checkpoint(&self, data: &mut Data, operation: &Operation) {
-        data.journal
-            .operations
+        data.operations
             .insert(operation.request_id.clone(), operation.clone());
-        let journal = data.journal.clone();
-        if self.save_receipts(data, &journal).is_err() {
-            data.warning = Some("Operation progress could not be saved; the last durable checkpoint remains authoritative after restart".into());
+        data.dirty_operations
+            .insert(operation.request_id.clone(), operation.clone());
+        if let Some(activation) = operation
+            .activation_id
+            .as_ref()
+            .and_then(|id| data.activations.get(id))
+        {
+            data.dirty_activations
+                .insert(activation.id.clone(), activation.clone());
+        }
+        if data.flush_receipts().is_err() {
+            data.storage_warning = Some("Operation progress could not be saved; the last durable checkpoint remains authoritative after restart".into());
         }
         self.changes.notify();
     }
@@ -945,7 +1340,6 @@ impl HandyApplication {
         }
         if data.closing
             || data
-                .journal
                 .operations
                 .values()
                 .any(|operation| matches!(operation.state.as_str(), "queued" | "running"))
@@ -958,7 +1352,6 @@ impl HandyApplication {
         let mut next = data.config.clone();
         mutate(&mut next)?;
         for activation in data
-            .journal
             .activations
             .values()
             .filter(|activation| activation.owns())
@@ -1174,4 +1567,77 @@ fn receipt_uncertain(request_id: &str) -> AppError {
             "Could not confirm the receipt on disk. Look up request {request_id} before retrying."
         ),
     )
+}
+
+fn receipt_read_error(message: String) -> AppError {
+    AppError::new("RECEIPT_READ_FAILED", message)
+}
+
+fn default_lab_id() -> String {
+    DEFAULT_LAB_ID.into()
+}
+
+pub(crate) fn validate_lab(id: &str) -> Result<(), AppError> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(AppError::new(
+            "INVALID_LAB",
+            "Lab IDs must contain 1–128 letters, digits, hyphens or underscores",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_operation_target(config: &Config, target: &TargetRef) -> Result<Vec<String>, AppError> {
+    config
+        .ensure_target_exists(target)
+        .map_err(|error| AppError::new("TARGET_NOT_FOUND", error))?;
+    Ok(config.resolve(target)?.into_iter().collect())
+}
+
+fn snapshot_too_large() -> AppError {
+    AppError::new(
+        "RESPONSE_TOO_LARGE",
+        "Use a compact view or paged history to retrieve this result",
+    )
+}
+
+fn consume_snapshot_budget(
+    remaining: &mut usize,
+    value: &Value,
+    needs_comma: bool,
+) -> Result<(), AppError> {
+    struct EnvelopeBytes(usize);
+
+    impl std::io::Write for EnvelopeBytes {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            // The minified object is copied verbatim into structuredContent. In text,
+            // its quotation marks and backslashes acquire one more escape byte.
+            let escaped = bytes
+                .iter()
+                .filter(|byte| matches!(**byte, b'"' | b'\\'))
+                .count();
+            self.0 = self
+                .0
+                .saturating_add(bytes.len().saturating_mul(2))
+                .saturating_add(escaped);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut bytes = EnvelopeBytes(if needs_comma { 2 } else { 0 });
+    serde_json::to_writer(&mut bytes, value)
+        .map_err(|_| AppError::new("INTERNAL_ERROR", "Could not size the runtime snapshot"))?;
+    *remaining = remaining
+        .checked_sub(bytes.0)
+        .ok_or_else(snapshot_too_large)?;
+    Ok(())
 }
