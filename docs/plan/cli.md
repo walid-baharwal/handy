@@ -88,6 +88,16 @@ handy stop --activation "$activation" --session "$session" --request-id "$stop_u
 
 Use a failed service ID with `handy logs --service ID --since 5m --limit 20 --max-bytes 8192 --json`. Return the failing service, reason and relevant lines to the model. Keep intermediate pages in the host. Do not infer readiness from an empty failed list.
 
+## Later mixed-source and lab operations
+
+Phase 4 binding inspection and switch previews must distinguish a published digest, an existing local immutable image ID, a verified worktree revision and an explicitly approved local build. Discovery from commit to published digest is an explicit read; CI test status alone cannot select an image. Pull and build are separate explicit actions with bounded output and time, and a missing image never triggers either. Build approval binds the exact commit, recipe, context, limits and credential references. CLI and MCP return sanitized provenance and actual runtime version evidence without secret values.
+
+The desktop version picker and CLI/MCP expose the same scoped operations: list local and configured-registry candidates for a stable lab and service ID, explicitly refresh with filters and pagination, preview current → candidate, switch the exact instance and restore its previous selection. Results identify candidates, PR/commit/tag associations, immutable digest or local image ID, platform, date, provenance and current/previous state. Tested-only CI results are not selectable; archived blobs need explicit verified import. Preview discloses any pull and shared-owner conflicts. A switch may pull only the disclosed digest, verifies before stopping, and applies a temporary override to that lab service. Restore follows the same preflight and ownership checks. Exact command names and schemas ship with phase 4.
+
+Ordinary start remains selective. Verified local artifact matches avoid network and rebuild; reuse requires current generation and health evidence. An opt-in integration plan reports version and compatibility inventory, resource headroom and sanitized test receipts separately from health and provenance.
+
+Phase 6 adds lab snapshot and restore preview/apply operations scoped to an exact lab. The preview reports unavailable inputs, affected instances, shared owners and preserved data. Apply revalidates the preview and never implicitly fetches, pulls, builds, checks out or starts. Restore does not recreate authority or overwrite data. Exact command spelling and schemas ship with those phases.
+
 ## Verification
 
 - [ ] Run the built binary through core integration tests with an authenticated endpoint. Assert a single parseable document, exit codes, help without a desktop, access rotation, unknown arguments, repeated keys, conflicting requests, timeout and reconnect.
