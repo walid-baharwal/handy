@@ -107,7 +107,11 @@ pub struct ExactBuildInputs {
 /// Typed artifact stored by configuration and, after successful execution, by
 /// the runtime version record. No machine paths or credentials are stored.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ImageArtifactRef {
     Published {
         repository: String,
@@ -125,16 +129,31 @@ pub enum ImageArtifactRef {
 impl ImageArtifactRef {
     pub fn selection(&self, pull_requested: bool) -> ImageSelection<'_> {
         match self {
-            Self::Published { repository, digest, platform } => ImageSelection::Published {
-                repository, digest, platform, pull_requested,
+            Self::Published {
+                repository,
+                digest,
+                platform,
+            } => ImageSelection::Published {
+                repository,
+                digest,
+                platform,
+                pull_requested,
             },
-            Self::Local { image_id, platform, exact_build: None } => ImageSelection::Local {
-                image_id, platform,
-            },
-            Self::Local { image_id, platform, exact_build: Some(build) } => ImageSelection::ExactLocalBuild {
+            Self::Local {
+                image_id,
+                platform,
+                exact_build: None,
+            } => ImageSelection::Local { image_id, platform },
+            Self::Local {
+                image_id,
+                platform,
+                exact_build: Some(build),
+            } => ImageSelection::ExactLocalBuild {
                 image_id,
                 inputs: BuildInputs {
-                    revision: &build.revision, platform, recipe_digest: &build.recipe_digest,
+                    revision: &build.revision,
+                    platform,
+                    recipe_digest: &build.recipe_digest,
                 },
             },
         }
@@ -142,13 +161,21 @@ impl ImageArtifactRef {
 
     pub fn project(&self) -> ImageArtifact {
         match self {
-            Self::Published { repository, digest, platform } => ImageArtifact {
+            Self::Published {
+                repository,
+                digest,
+                platform,
+            } => ImageArtifact {
                 kind: ImageKind::Published,
                 identity: format!("{repository}@{digest}"),
                 platform: platform.clone(),
                 provenance: ImageProvenance::ConfiguredRegistry,
             },
-            Self::Local { image_id, platform, exact_build } => ImageArtifact {
+            Self::Local {
+                image_id,
+                platform,
+                exact_build,
+            } => ImageArtifact {
                 kind: ImageKind::Local,
                 identity: image_id.clone(),
                 platform: platform.clone(),
@@ -163,12 +190,26 @@ impl ImageArtifactRef {
 
     pub(crate) fn valid(&self) -> bool {
         match self {
-            Self::Published { repository, digest, platform } => {
-                repository.len() <= 255 && valid_repository(repository) && valid_sha256(digest) && valid_platform_name(platform)
+            Self::Published {
+                repository,
+                digest,
+                platform,
+            } => {
+                repository.len() <= 255
+                    && valid_repository(repository)
+                    && valid_sha256(digest)
+                    && valid_platform_name(platform)
             }
-            Self::Local { image_id, platform, exact_build } => {
-                valid_sha256(image_id) && valid_platform_name(platform)
-                    && exact_build.as_ref().is_none_or(|build| valid_commit(&build.revision) && valid_sha256(&build.recipe_digest))
+            Self::Local {
+                image_id,
+                platform,
+                exact_build,
+            } => {
+                valid_sha256(image_id)
+                    && valid_platform_name(platform)
+                    && exact_build.as_ref().is_none_or(|build| {
+                        valid_commit(&build.revision) && valid_sha256(&build.recipe_digest)
+                    })
             }
         }
     }
@@ -229,19 +270,34 @@ impl ImageCandidateRecord {
         if !routing_id(&self.candidate_id)
             || !routing_id(&self.source_id)
             || self.pull_request == Some(0)
-            || self.commit.as_deref().is_some_and(|commit| !valid_commit(commit))
+            || self
+                .commit
+                .as_deref()
+                .is_some_and(|commit| !valid_commit(commit))
             || self.tag.as_deref().is_some_and(|tag| !routing_id(tag))
-            || self.artifact.as_ref().is_some_and(|artifact| !artifact.valid())
+            || self
+                .artifact
+                .as_ref()
+                .is_some_and(|artifact| !artifact.valid())
         {
             return false;
         }
         match (self.evidence, self.artifact.as_ref()) {
             (ImageEvidence::PublishedDigest, Some(ImageArtifactRef::Published { .. }))
-            | (ImageEvidence::InspectedLocalImage, Some(ImageArtifactRef::Local { exact_build: None, .. }))
+            | (
+                ImageEvidence::InspectedLocalImage,
+                Some(ImageArtifactRef::Local {
+                    exact_build: None, ..
+                }),
+            )
             | (ImageEvidence::ArchivedBlob, None) => true,
-            (ImageEvidence::ExactLocalBuild, Some(ImageArtifactRef::Local { exact_build: Some(build), .. })) => {
-                self.commit.as_deref() == Some(build.revision.as_str())
-            }
+            (
+                ImageEvidence::ExactLocalBuild,
+                Some(ImageArtifactRef::Local {
+                    exact_build: Some(build),
+                    ..
+                }),
+            ) => self.commit.as_deref() == Some(build.revision.as_str()),
             (ImageEvidence::CheckedCommit, None) => self.commit.is_some(),
             _ => false,
         }
@@ -258,7 +314,10 @@ pub struct ImageVersionRecord {
 impl ImageVersionRecord {
     /// Call only after the backend verified a successful replacement.
     pub fn switched(&self, selected: ImageArtifactRef) -> Self {
-        Self { current: Some(selected), previous: self.current.clone() }
+        Self {
+            current: Some(selected),
+            previous: self.current.clone(),
+        }
     }
 }
 
@@ -354,8 +413,12 @@ struct StoredPreview {
 impl ImageCatalogApp {
     pub fn remove_service(&self, service_id: &str) {
         let mut state = self.state.lock().unwrap();
-        state.catalogs.retain(|scope, _| scope.service_id != service_id);
-        state.previews.retain(|_, preview| preview.intent.scope.service_id != service_id);
+        state
+            .catalogs
+            .retain(|scope, _| scope.service_id != service_id);
+        state
+            .previews
+            .retain(|_, preview| preview.intent.scope.service_id != service_id);
     }
 
     /// Reconcile one configured source after an explicitly requested read.
@@ -387,11 +450,18 @@ impl ImageCatalogApp {
             return Err(ImageCatalogError::TooManyCandidates);
         }
         let catalog = state.catalogs.entry(scope).or_default();
-        let existing = catalog.values().filter(|record| record.source_id != source_id).count();
+        let existing = catalog
+            .values()
+            .filter(|record| record.source_id != source_id)
+            .count();
         if existing + rows.len() > MAX_CANDIDATES {
             return Err(ImageCatalogError::TooManyCandidates);
         }
-        if rows.keys().any(|id| catalog.get(id).is_some_and(|record| record.source_id != source_id)) {
+        if rows.keys().any(|id| {
+            catalog
+                .get(id)
+                .is_some_and(|record| record.source_id != source_id)
+        }) {
             return Err(ImageCatalogError::DuplicateCandidate);
         }
         catalog.retain(|_, record| record.source_id != source_id);
@@ -407,21 +477,41 @@ impl ImageCatalogApp {
         validate_scope(&request.scope)?;
         let limit = request.limit.unwrap_or(DEFAULT_PAGE);
         if !(1..=MAX_PAGE).contains(&limit)
-            || request.source_id.as_deref().is_some_and(|id| !routing_id(id))
+            || request
+                .source_id
+                .as_deref()
+                .is_some_and(|id| !routing_id(id))
             || request.cursor.as_deref().is_some_and(|id| !routing_id(id))
-            || request.commit.as_deref().is_some_and(|commit| !valid_commit(commit))
+            || request
+                .commit
+                .as_deref()
+                .is_some_and(|commit| !valid_commit(commit))
             || request.pull_request == Some(0)
         {
             return Err(ImageCatalogError::InvalidFilter);
         }
         let state = self.state.lock().unwrap();
-        let mut candidates: Vec<_> = state.catalogs.get(&request.scope).into_iter()
+        let mut candidates: Vec<_> = state
+            .catalogs
+            .get(&request.scope)
+            .into_iter()
             .flat_map(|rows| rows.values())
             .filter(|record| {
-                request.source_id.as_ref().is_none_or(|id| id == &record.source_id)
-                    && request.commit.as_ref().is_none_or(|commit| Some(commit) == record.commit.as_ref())
-                    && request.pull_request.is_none_or(|pr| Some(pr) == record.pull_request)
-                    && request.cursor.as_ref().is_none_or(|cursor| cursor < &record.candidate_id)
+                request
+                    .source_id
+                    .as_ref()
+                    .is_none_or(|id| id == &record.source_id)
+                    && request
+                        .commit
+                        .as_ref()
+                        .is_none_or(|commit| Some(commit) == record.commit.as_ref())
+                    && request
+                        .pull_request
+                        .is_none_or(|pr| Some(pr) == record.pull_request)
+                    && request
+                        .cursor
+                        .as_ref()
+                        .is_none_or(|cursor| cursor < &record.candidate_id)
             })
             .take(limit + 1)
             .map(ImageCandidateRecord::project)
@@ -433,7 +523,8 @@ impl ImageCatalogApp {
             None
         };
         Ok(ImageCandidatePage {
-            candidates, next_cursor,
+            candidates,
+            next_cursor,
             current: versions.current.as_ref().map(ImageArtifactRef::project),
             previous: versions.previous.as_ref().map(ImageArtifactRef::project),
         })
@@ -450,11 +541,19 @@ impl ImageCatalogApp {
         }
         if let Some(id) = &request.candidate_id {
             let state = self.state.lock().unwrap();
-            return state.catalogs.get(&request.scope).and_then(|rows| rows.get(id))
+            return state
+                .catalogs
+                .get(&request.scope)
+                .and_then(|rows| rows.get(id))
                 .ok_or(ImageCatalogError::CandidateNotFound)?
-                .artifact.clone().ok_or(ImageCatalogError::CandidateUnavailable);
+                .artifact
+                .clone()
+                .ok_or(ImageCatalogError::CandidateUnavailable);
         }
-        versions.previous.clone().ok_or(ImageCatalogError::CandidateUnavailable)
+        versions
+            .previous
+            .clone()
+            .ok_or(ImageCatalogError::CandidateUnavailable)
     }
 
     pub fn preview(
@@ -473,20 +572,31 @@ impl ImageCatalogApp {
             return Err(ImageCatalogError::InvalidCandidate);
         }
         let mut state = self.state.lock().unwrap();
-        let candidate = request.candidate_id.as_ref().map(|id| {
-            if !routing_id(id) {
-                return Err(ImageCatalogError::InvalidCandidate);
-            }
-            state.catalogs.get(&request.scope).and_then(|rows| rows.get(id))
-                .cloned().ok_or(ImageCatalogError::CandidateNotFound)
-        }).transpose()?;
+        let candidate = request
+            .candidate_id
+            .as_ref()
+            .map(|id| {
+                if !routing_id(id) {
+                    return Err(ImageCatalogError::InvalidCandidate);
+                }
+                state
+                    .catalogs
+                    .get(&request.scope)
+                    .and_then(|rows| rows.get(id))
+                    .cloned()
+                    .ok_or(ImageCatalogError::CandidateNotFound)
+            })
+            .transpose()?;
         let artifact = if let Some(candidate) = &candidate {
             candidate.artifact.clone()
         } else {
             authority.versions.previous.clone()
-        }.filter(ImageArtifactRef::valid).ok_or(ImageCatalogError::CandidateUnavailable)?;
+        }
+        .filter(ImageArtifactRef::valid)
+        .ok_or(ImageCatalogError::CandidateUnavailable)?;
         let pull_required = matches!(
-            resolve_selected(artifact.selection(true), cache, builds).map_err(ImageCatalogError::Artifact)?,
+            resolve_selected(artifact.selection(true), cache, builds)
+                .map_err(ImageCatalogError::Artifact)?,
             LaunchImage::RegistryPin { .. }
         );
         let now = Instant::now();
@@ -495,35 +605,44 @@ impl ImageCatalogApp {
             return Err(ImageCatalogError::TooManyPreviews);
         }
         let preview_id = Uuid::new_v4().to_string();
-        let projected = candidate.as_ref().map(ImageCandidateRecord::project)
+        let projected = candidate
+            .as_ref()
+            .map(ImageCandidateRecord::project)
             .unwrap_or_else(|| restore_candidate(&artifact));
         let preview = ImageVersionPreview {
             preview_id: preview_id.clone(),
             scope: request.scope.clone(),
             generation_id: authority.generation_id.into(),
-            current: authority.versions.current.as_ref().map(ImageArtifactRef::project),
+            current: authority
+                .versions
+                .current
+                .as_ref()
+                .map(ImageArtifactRef::project),
             candidate: projected,
             restoring: request.restore,
             pull_required,
             expires_at: epoch_millis().saturating_add(PREVIEW_TTL.as_millis() as u64),
         };
-        state.previews.insert(preview_id, StoredPreview {
-            expires: now + PREVIEW_TTL,
-            session: authority.session_id.into(),
-            actor: authority.actor_id.into(),
-            versions: authority.versions.clone(),
-            candidate,
-            intent: ImageSwitchIntent {
-                scope: request.scope,
-                expected_generation: authority.generation_id.into(),
-                expected_owner: owner.into(),
-                expected_current: authority.versions.current.clone(),
-                artifact,
-                pull_requested: pull_required && request.pull_requested,
-                restoring: request.restore,
+        state.previews.insert(
+            preview_id,
+            StoredPreview {
+                expires: now + PREVIEW_TTL,
+                session: authority.session_id.into(),
+                actor: authority.actor_id.into(),
+                versions: authority.versions.clone(),
+                candidate,
+                intent: ImageSwitchIntent {
+                    scope: request.scope,
+                    expected_generation: authority.generation_id.into(),
+                    expected_owner: owner.into(),
+                    expected_current: authority.versions.current.clone(),
+                    artifact,
+                    pull_requested: pull_required && request.pull_requested,
+                    restoring: request.restore,
+                },
+                pull_required,
             },
-            pull_required,
-        });
+        );
         Ok(preview)
     }
 
@@ -532,10 +651,16 @@ impl ImageCatalogApp {
         request: &ImageSwitchRequest,
         actor_id: &str,
     ) -> Result<ImageCatalogScope, ImageCatalogError> {
-        self.state.lock().unwrap().previews.get(&request.preview_id)
-            .filter(|row| row.expires > Instant::now()
-                && row.session == request.expected_session_id
-                && row.actor == actor_id)
+        self.state
+            .lock()
+            .unwrap()
+            .previews
+            .get(&request.preview_id)
+            .filter(|row| {
+                row.expires > Instant::now()
+                    && row.session == request.expected_session_id
+                    && row.actor == actor_id
+            })
             .map(|row| row.intent.scope.clone())
             .ok_or(ImageCatalogError::PreviewExpired)
     }
@@ -548,21 +673,29 @@ impl ImageCatalogApp {
         authority: ImageAuthority<'_>,
     ) -> Result<ImageSwitchIntent, ImageCatalogError> {
         let owner = check_authority(&request.expected_session_id, &authority)?;
-        if Uuid::parse_str(&request.preview_id).is_err() || Uuid::parse_str(&request.request_id).is_err() {
+        if Uuid::parse_str(&request.preview_id).is_err()
+            || Uuid::parse_str(&request.request_id).is_err()
+        {
             return Err(ImageCatalogError::InvalidCandidate);
         }
         let state = self.state.lock().unwrap();
-        let preview = state.previews.get(&request.preview_id)
+        let preview = state
+            .previews
+            .get(&request.preview_id)
             .filter(|row| row.expires > Instant::now())
             .ok_or(ImageCatalogError::PreviewExpired)?;
         if &preview.intent.scope != authority.scope
-            || preview.session != authority.session_id || preview.actor != authority.actor_id
+            || preview.session != authority.session_id
+            || preview.actor != authority.actor_id
             || preview.intent.expected_generation != authority.generation_id
             || preview.intent.expected_owner != owner
             || &preview.versions != authority.versions
             || preview.candidate.as_ref().is_some_and(|candidate| {
-                state.catalogs.get(&preview.intent.scope)
-                    .and_then(|rows| rows.get(&candidate.candidate_id)) != Some(candidate)
+                state
+                    .catalogs
+                    .get(&preview.intent.scope)
+                    .and_then(|rows| rows.get(&candidate.candidate_id))
+                    != Some(candidate)
             })
         {
             return Err(ImageCatalogError::StalePreview);
@@ -601,7 +734,10 @@ fn restore_candidate(artifact: &ImageArtifactRef) -> ImageCandidate {
         availability: ImageAvailability::Selectable,
         evidence: match artifact {
             ImageArtifactRef::Published { .. } => ImageEvidence::PublishedDigest,
-            ImageArtifactRef::Local { exact_build: Some(_), .. } => ImageEvidence::ExactLocalBuild,
+            ImageArtifactRef::Local {
+                exact_build: Some(_),
+                ..
+            } => ImageEvidence::ExactLocalBuild,
             ImageArtifactRef::Local { .. } => ImageEvidence::InspectedLocalImage,
         },
         artifact: Some(artifact.project()),
@@ -616,14 +752,18 @@ fn validate_scope(scope: &ImageCatalogScope) -> Result<(), ImageCatalogError> {
 }
 
 fn routing_id(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 128 && value.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)
-    })
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
 }
 
 fn valid_commit(value: &str) -> bool {
     matches!(value.len(), 40 | 64)
-        && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn valid_platform_name(value: &str) -> bool {
@@ -631,7 +771,10 @@ fn valid_platform_name(value: &str) -> bool {
 }
 
 fn epoch_millis() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 #[cfg(test)]
@@ -641,7 +784,10 @@ mod tests {
     const DIGEST: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 
     fn scope(service: &str) -> ImageCatalogScope {
-        ImageCatalogScope { lab_id: "default".into(), service_id: service.into() }
+        ImageCatalogScope {
+            lab_id: "default".into(),
+            service_id: service.into(),
+        }
     }
 
     fn published() -> ImageArtifactRef {
@@ -654,42 +800,95 @@ mod tests {
 
     fn candidate() -> ImageCandidateRecord {
         ImageCandidateRecord {
-            candidate_id: "pr-17".into(), source_id: "registry".into(),
-            pull_request: Some(17), commit: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
-            tag: None, recorded_at: 50, evidence: ImageEvidence::PublishedDigest,
+            candidate_id: "pr-17".into(),
+            source_id: "registry".into(),
+            pull_request: Some(17),
+            commit: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            tag: None,
+            recorded_at: 50,
+            evidence: ImageEvidence::PublishedDigest,
             artifact: Some(published()),
         }
     }
 
-    fn authority<'a>(scope: &'a ImageCatalogScope, owners: &'a [String], versions: &'a ImageVersionRecord) -> ImageAuthority<'a> {
-        ImageAuthority { scope, session_id: "session", actor_id: "mcp", generation_id: "generation", owner_ids: owners, versions }
+    fn authority<'a>(
+        scope: &'a ImageCatalogScope,
+        owners: &'a [String],
+        versions: &'a ImageVersionRecord,
+    ) -> ImageAuthority<'a> {
+        ImageAuthority {
+            scope,
+            session_id: "session",
+            actor_id: "mcp",
+            generation_id: "generation",
+            owner_ids: owners,
+            versions,
+        }
     }
 
     fn preview_request(scope: &ImageCatalogScope, pull_requested: bool) -> ImagePreviewRequest {
-        ImagePreviewRequest { scope: scope.clone(), candidate_id: Some("pr-17".into()), restore: false, pull_requested, expected_session_id: "session".into() }
+        ImagePreviewRequest {
+            scope: scope.clone(),
+            candidate_id: Some("pr-17".into()),
+            restore: false,
+            pull_requested,
+            expected_session_id: "session".into(),
+        }
     }
 
     #[test]
     fn cold_preview_discloses_pull_and_needs_distinct_explicit_consent() {
         let catalog = ImageCatalogApp::default();
         let scope = scope("api");
-        catalog.refresh_source(scope.clone(), "registry", [candidate()]).unwrap();
+        catalog
+            .refresh_source(scope.clone(), "registry", [candidate()])
+            .unwrap();
         let owners = ["owner".into()];
         let versions = ImageVersionRecord::default();
-        let requested = catalog.preview(preview_request(&scope, false), authority(&scope, &owners, &versions), &[], &[]).unwrap();
+        let requested = catalog
+            .preview(
+                preview_request(&scope, false),
+                authority(&scope, &owners, &versions),
+                &[],
+                &[],
+            )
+            .unwrap();
         assert!(requested.pull_required);
         let request = ImageSwitchRequest {
             preview_id: requested.preview_id,
             expected_session_id: "session".into(),
             request_id: Uuid::new_v4().to_string(),
         };
-        assert_eq!(catalog.authorize_switch(&request, authority(&scope, &owners, &versions)), Err(ImageCatalogError::PullApprovalRequired));
+        assert_eq!(
+            catalog.authorize_switch(&request, authority(&scope, &owners, &versions)),
+            Err(ImageCatalogError::PullApprovalRequired)
+        );
 
-        let requested = catalog.preview(preview_request(&scope, true), authority(&scope, &owners, &versions), &[], &[]).unwrap();
-        let request = ImageSwitchRequest { preview_id: requested.preview_id, ..request };
-        assert!(catalog.authorize_switch(&request, authority(&scope, &owners, &versions)).unwrap().pull_requested);
-        catalog.refresh_source(scope.clone(), "registry", []).unwrap();
-        assert_eq!(catalog.authorize_switch(&request, authority(&scope, &owners, &versions)), Err(ImageCatalogError::StalePreview));
+        let requested = catalog
+            .preview(
+                preview_request(&scope, true),
+                authority(&scope, &owners, &versions),
+                &[],
+                &[],
+            )
+            .unwrap();
+        let request = ImageSwitchRequest {
+            preview_id: requested.preview_id,
+            ..request
+        };
+        assert!(
+            catalog
+                .authorize_switch(&request, authority(&scope, &owners, &versions))
+                .unwrap()
+                .pull_requested
+        );
+        catalog
+            .refresh_source(scope.clone(), "registry", [])
+            .unwrap();
+        assert_eq!(
+            catalog.authorize_switch(&request, authority(&scope, &owners, &versions)),
+            Err(ImageCatalogError::StalePreview)
+        );
     }
 
     #[test]
@@ -697,16 +896,47 @@ mod tests {
         let catalog = ImageCatalogApp::default();
         let api = scope("api");
         let worker = scope("worker");
-        catalog.refresh_source(api.clone(), "registry", [ImageCandidateRecord {
-            artifact: None, evidence: ImageEvidence::CheckedCommit, ..candidate()
-        }]).unwrap();
-        catalog.refresh_source(worker.clone(), "registry", [candidate()]).unwrap();
+        catalog
+            .refresh_source(
+                api.clone(),
+                "registry",
+                [ImageCandidateRecord {
+                    artifact: None,
+                    evidence: ImageEvidence::CheckedCommit,
+                    ..candidate()
+                }],
+            )
+            .unwrap();
+        catalog
+            .refresh_source(worker.clone(), "registry", [candidate()])
+            .unwrap();
         let versions = ImageVersionRecord::default();
-        let page = catalog.list(&ImageCatalogRequest {
-            scope: api.clone(), source_id: None, pull_request: Some(17), commit: None, cursor: None, limit: None,
-        }, &versions).unwrap();
+        let page = catalog
+            .list(
+                &ImageCatalogRequest {
+                    scope: api.clone(),
+                    source_id: None,
+                    pull_request: Some(17),
+                    commit: None,
+                    cursor: None,
+                    limit: None,
+                },
+                &versions,
+            )
+            .unwrap();
         assert_eq!(page.candidates.len(), 1);
-        assert_eq!(page.candidates[0].availability, ImageAvailability::CheckedOnly);
-        assert_eq!(catalog.preview(preview_request(&api, true), authority(&api, &["one".into()], &versions), &[], &[]), Err(ImageCatalogError::CandidateUnavailable));
+        assert_eq!(
+            page.candidates[0].availability,
+            ImageAvailability::CheckedOnly
+        );
+        assert_eq!(
+            catalog.preview(
+                preview_request(&api, true),
+                authority(&api, &["one".into()], &versions),
+                &[],
+                &[]
+            ),
+            Err(ImageCatalogError::CandidateUnavailable)
+        );
     }
 }

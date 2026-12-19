@@ -1,7 +1,5 @@
 #[path = "image_catalog_bridge.rs"]
 mod image_catalog_bridge;
-pub use image_catalog_bridge::ContainerBinding;
-use image_catalog_bridge::{DurableImageIntent, ImageOperations};
 use crate::bindings::{
     binding_error, BindingChangeRequest, BindingOperationRequest, BindingSwitchPreview,
     BindingView, WorktreeBinding, WorktreeEvidence,
@@ -21,6 +19,8 @@ use crate::runtime::{
     LaunchSettings, LogEntry, ProcessStatus, RuntimeEntry, RuntimeManager, StartDisposition,
 };
 use crate::security::Environment;
+pub use image_catalog_bridge::ContainerBinding;
+use image_catalog_bridge::{DurableImageIntent, ImageOperations};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -1215,7 +1215,11 @@ impl HandyApplication {
             self.checkpoint(&mut data, &operation);
             data.config.clone()
         };
-        if let Some(image) = operation.original_intent.as_ref().and_then(|intent| intent.image.clone()) {
+        if let Some(image) = operation
+            .original_intent
+            .as_ref()
+            .and_then(|intent| intent.image.clone())
+        {
             self.execute_image_operation(&mut operation, image).await;
             return;
         }
@@ -1307,12 +1311,20 @@ impl HandyApplication {
                 None
             };
             let outcome = if operation.action == Action::Start {
-                let started = if let Some(container) = self.prepare_container_start(&operation.lab_id, id).await {
+                let started = if let Some(container) =
+                    self.prepare_container_start(&operation.lab_id, id).await
+                {
                     match container {
                         Ok((engine, prepared, artifact)) => {
-                            let started = self.runtime.launch_container(
-                                &instance, engine, prepared, self.runtime.environment.clone(),
-                            ).await;
+                            let started = self
+                                .runtime
+                                .launch_container(
+                                    &instance,
+                                    engine,
+                                    prepared,
+                                    self.runtime.environment.clone(),
+                                )
+                                .await;
                             if matches!(&started, Ok(StartDisposition::Managed)) {
                                 self.record_started_image(&operation.lab_id, id, artifact);
                             }

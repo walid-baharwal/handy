@@ -465,9 +465,12 @@ impl DefinitionDocument {
         if self.schema_version != CONFIG_VERSION || self.revision == 0 {
             return Err("Unsupported definition document version or revision".into());
         }
-        if self.local.containers.iter().any(|(id, binding)| {
-            !self.definitions.services.contains_key(id) || !binding.validate()
-        }) {
+        if self
+            .local
+            .containers
+            .iter()
+            .any(|(id, binding)| !self.definitions.services.contains_key(id) || !binding.validate())
+        {
             return Err("A local container binding has invalid image or service settings".into());
         }
         for (id, project) in &self.definitions.projects {

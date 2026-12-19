@@ -334,7 +334,10 @@ impl<'a> DockerLifecycle<'a> {
             .await?)
     }
 
-    pub async fn cleanup_pending(&self, claim: &PendingContainerClaim) -> Result<(), LifecycleError> {
+    pub async fn cleanup_pending(
+        &self,
+        claim: &PendingContainerClaim,
+    ) -> Result<(), LifecycleError> {
         self.stop(&claim.0).await
     }
 

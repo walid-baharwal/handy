@@ -66,22 +66,52 @@ fn image_error(error: ImageCatalogError) -> AppError {
     use ImageCatalogError::*;
     let (code, message) = match error {
         InvalidScope => ("INVALID_TARGET", "Choose a valid lab and service"),
-        InvalidFilter => ("INVALID_FILTER", "Use valid image filters and a limit between 1 and 200"),
-        InvalidCandidate | DuplicateCandidate => ("INVALID_IMAGE_CANDIDATE", "Image candidate records are invalid or ambiguous"),
-        TooManyCandidates | TooManyPreviews => ("RUNTIME_BUSY", "The image catalog or preview capacity is full"),
-        CandidateNotFound => ("TARGET_NOT_FOUND", "The image candidate is no longer available"),
-        CandidateUnavailable => ("IMAGE_UNAVAILABLE", "The selected record does not contain a runnable image"),
-        OwnershipConflict => ("INSTANCE_SHARED", "Release competing activations before replacing this instance"),
+        InvalidFilter => (
+            "INVALID_FILTER",
+            "Use valid image filters and a limit between 1 and 200",
+        ),
+        InvalidCandidate | DuplicateCandidate => (
+            "INVALID_IMAGE_CANDIDATE",
+            "Image candidate records are invalid or ambiguous",
+        ),
+        TooManyCandidates | TooManyPreviews => (
+            "RUNTIME_BUSY",
+            "The image catalog or preview capacity is full",
+        ),
+        CandidateNotFound => (
+            "TARGET_NOT_FOUND",
+            "The image candidate is no longer available",
+        ),
+        CandidateUnavailable => (
+            "IMAGE_UNAVAILABLE",
+            "The selected record does not contain a runnable image",
+        ),
+        OwnershipConflict => (
+            "INSTANCE_SHARED",
+            "Release competing activations before replacing this instance",
+        ),
         SessionChanged => ("SESSION_CHANGED", "Read a fresh runtime snapshot"),
-        PreviewExpired | StalePreview => ("IMAGE_PREVIEW_CHANGED", "Preview the image again before applying"),
-        PullApprovalRequired => ("PULL_APPROVAL_REQUIRED", "Preview the exact digest again with pull approval"),
-        Artifact(_) => ("IMAGE_UNAVAILABLE", "The exact image or its provenance could not be verified"),
+        PreviewExpired | StalePreview => (
+            "IMAGE_PREVIEW_CHANGED",
+            "Preview the image again before applying",
+        ),
+        PullApprovalRequired => (
+            "PULL_APPROVAL_REQUIRED",
+            "Preview the exact digest again with pull approval",
+        ),
+        Artifact(_) => (
+            "IMAGE_UNAVAILABLE",
+            "The exact image or its provenance could not be verified",
+        ),
     };
     AppError::new(code, message)
 }
 
 fn docker_unavailable() -> AppError {
-    AppError::new("DOCKER_UNAVAILABLE", "The configured local Docker engine could not be verified")
+    AppError::new(
+        "DOCKER_UNAVAILABLE",
+        "The configured local Docker engine could not be verified",
+    )
 }
 
 fn scope_binding(data: &Data, scope: &ImageCatalogScope) -> Result<ContainerBinding, AppError> {
@@ -98,15 +128,30 @@ fn scope_binding(data: &Data, scope: &ImageCatalogScope) -> Result<ContainerBind
 
 fn service_binding(data: &Data, service_id: &str) -> Result<ContainerBinding, AppError> {
     if !data.config.commands.contains_key(service_id) {
-        return Err(AppError::new("TARGET_NOT_FOUND", "The service is unavailable"));
+        return Err(AppError::new(
+            "TARGET_NOT_FOUND",
+            "The service is unavailable",
+        ));
     }
-    data.definitions.local.containers.get(service_id).cloned().ok_or_else(|| {
-        AppError::new("CONTAINER_BINDING_REQUIRED", "Configure a local container binding for this service")
-    })
+    data.definitions
+        .local
+        .containers
+        .get(service_id)
+        .cloned()
+        .ok_or_else(|| {
+            AppError::new(
+                "CONTAINER_BINDING_REQUIRED",
+                "Configure a local container binding for this service",
+            )
+        })
 }
 
 fn versions(data: &Data, scope: &ImageCatalogScope) -> ImageVersionRecord {
-    data.image_operations.versions.get(scope).cloned().unwrap_or_default()
+    data.image_operations
+        .versions
+        .get(scope)
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn instance(scope: &ImageCatalogScope) -> InstanceKey {
@@ -119,14 +164,20 @@ fn configured_candidate(artifact: &ImageArtifactRef) -> ImageCandidateRecord {
         source_id: "configured".into(),
         pull_request: None,
         commit: match artifact {
-            ImageArtifactRef::Local { exact_build: Some(build), .. } => Some(build.revision.clone()),
+            ImageArtifactRef::Local {
+                exact_build: Some(build),
+                ..
+            } => Some(build.revision.clone()),
             _ => None,
         },
         tag: None,
         recorded_at: 0,
         evidence: match artifact {
             ImageArtifactRef::Published { .. } => ImageEvidence::PublishedDigest,
-            ImageArtifactRef::Local { exact_build: Some(_), .. } => ImageEvidence::ExactLocalBuild,
+            ImageArtifactRef::Local {
+                exact_build: Some(_),
+                ..
+            } => ImageEvidence::ExactLocalBuild,
             _ => ImageEvidence::InspectedLocalImage,
         },
         artifact: Some(artifact.clone()),
@@ -139,40 +190,76 @@ fn cache_catalog_configuration(
     binding: &ContainerBinding,
 ) -> Result<(), AppError> {
     let mut sources = BTreeMap::<&str, Vec<ImageCandidateRecord>>::new();
-    sources.entry("configured").or_default().push(configured_candidate(&binding.artifact));
+    sources
+        .entry("configured")
+        .or_default()
+        .push(configured_candidate(&binding.artifact));
     for candidate in &binding.candidates {
         if candidate.source_id == "local-cache" {
             return Err(image_error(ImageCatalogError::InvalidCandidate));
         }
-        sources.entry(&candidate.source_id).or_default().push(candidate.clone());
+        sources
+            .entry(&candidate.source_id)
+            .or_default()
+            .push(candidate.clone());
     }
     for (source, candidates) in sources {
-        operations.catalog.refresh_source(scope.clone(), source, candidates).map_err(image_error)?;
+        operations
+            .catalog
+            .refresh_source(scope.clone(), source, candidates)
+            .map_err(image_error)?;
     }
     Ok(())
 }
 
 impl HandyApplication {
-    async fn local_container_engine(&self, binding: &ContainerBinding) -> Result<Arc<LocalDockerImages>, AppError> {
+    async fn local_container_engine(
+        &self,
+        binding: &ContainerBinding,
+    ) -> Result<Arc<LocalDockerImages>, AppError> {
         let key = ContainerBindingKey::from(binding);
-        if let Some(configured) = self.data.lock().unwrap().image_operations.engines.get(&key).cloned() {
+        if let Some(configured) = self
+            .data
+            .lock()
+            .unwrap()
+            .image_operations
+            .engines
+            .get(&key)
+            .cloned()
+        {
             return Ok(configured);
         }
-        let opened = Arc::new(LocalDockerImages::open(
-            key.executable.clone(), key.config.clone(), &key.context,
-        ).await.map_err(|_| docker_unavailable())?);
+        let opened = Arc::new(
+            LocalDockerImages::open(key.executable.clone(), key.config.clone(), &key.context)
+                .await
+                .map_err(|_| docker_unavailable())?,
+        );
         let mut data = self.data.lock().unwrap();
-        Ok(data.image_operations.engines.entry(key).or_insert(opened).clone())
+        Ok(data
+            .image_operations
+            .engines
+            .entry(key)
+            .or_insert(opened)
+            .clone())
     }
 
-    pub fn list_images(&self, request: ImageCatalogRequest) -> Result<ImageCandidatePage, AppError> {
+    pub fn list_images(
+        &self,
+        request: ImageCatalogRequest,
+    ) -> Result<ImageCandidatePage, AppError> {
         let data = self.data.lock().unwrap();
         let binding = scope_binding(&data, &request.scope)?;
         cache_catalog_configuration(&data.image_operations, &request.scope, &binding)?;
-        data.image_operations.catalog.list(&request, &versions(&data, &request.scope)).map_err(image_error)
+        data.image_operations
+            .catalog
+            .list(&request, &versions(&data, &request.scope))
+            .map_err(image_error)
     }
 
-    pub async fn refresh_images(&self, request: ImageCatalogRequest) -> Result<ImageCandidatePage, AppError> {
+    pub async fn refresh_images(
+        &self,
+        request: ImageCatalogRequest,
+    ) -> Result<ImageCandidatePage, AppError> {
         let binding = {
             let data = self.data.lock().unwrap();
             scope_binding(&data, &request.scope)?
@@ -184,7 +271,10 @@ impl HandyApplication {
             // Bound explicit discovery to four daemon pages. Report a bounded
             // scope overflow instead of silently publishing a partial catalog.
             for _ in 0..4 {
-                let page = engine.list(cursor.as_deref(), 50).await.map_err(|_| docker_unavailable())?;
+                let page = engine
+                    .list(cursor.as_deref(), 50)
+                    .await
+                    .map_err(|_| docker_unavailable())?;
                 candidates.extend(page.images.into_iter().map(|image| ImageCandidateRecord {
                     candidate_id: format!("local-{}", image.image_id.trim_start_matches("sha256:")),
                     source_id: "local-cache".into(),
@@ -194,7 +284,9 @@ impl HandyApplication {
                     recorded_at: 0,
                     evidence: ImageEvidence::InspectedLocalImage,
                     artifact: Some(ImageArtifactRef::Local {
-                        image_id: image.image_id, platform: image.platform, exact_build: None,
+                        image_id: image.image_id,
+                        platform: image.platform,
+                        exact_build: None,
                     }),
                 }));
                 cursor = page.next_cursor;
@@ -209,7 +301,10 @@ impl HandyApplication {
             if scope_binding(&data, &request.scope)? != binding {
                 return Err(image_error(ImageCatalogError::StalePreview));
             }
-            data.image_operations.catalog.refresh_source(request.scope.clone(), "local-cache", candidates).map_err(image_error)?;
+            data.image_operations
+                .catalog
+                .refresh_source(request.scope.clone(), "local-cache", candidates)
+                .map_err(image_error)?;
         }
         self.list_images(request)
     }
@@ -224,7 +319,11 @@ impl HandyApplication {
             let binding = scope_binding(&data, &request.scope)?;
             self.sole_binding_owner(&data, &instance(&request.scope))?;
             cache_catalog_configuration(&data.image_operations, &request.scope, &binding)?;
-            let artifact = data.image_operations.catalog.candidate_artifact(&request, &versions(&data, &request.scope)).map_err(image_error)?;
+            let artifact = data
+                .image_operations
+                .catalog
+                .candidate_artifact(&request, &versions(&data, &request.scope))
+                .map_err(image_error)?;
             (binding, artifact)
         };
         let engine = self.local_container_engine(&binding).await?;
@@ -238,17 +337,31 @@ impl HandyApplication {
         let scope = request.scope.clone();
         let owners = [owner];
         let versions = versions(&data, &scope);
-        if data.image_operations.catalog.candidate_artifact(&request, &versions).map_err(image_error)? != artifact {
+        if data
+            .image_operations
+            .catalog
+            .candidate_artifact(&request, &versions)
+            .map_err(image_error)?
+            != artifact
+        {
             return Err(image_error(ImageCatalogError::StalePreview));
         }
-        data.image_operations.catalog.preview(request, ImageAuthority {
-            scope: &scope,
-            session_id: &self.changes.session_id,
-            actor_id: &actor.kind,
-            generation_id: entry.generation_id.as_deref().unwrap_or_default(),
-            owner_ids: &owners,
-            versions: &versions,
-        }, &cache.views(), &[]).map_err(image_error)
+        data.image_operations
+            .catalog
+            .preview(
+                request,
+                ImageAuthority {
+                    scope: &scope,
+                    session_id: &self.changes.session_id,
+                    actor_id: &actor.kind,
+                    generation_id: entry.generation_id.as_deref().unwrap_or_default(),
+                    owner_ids: &owners,
+                    versions: &versions,
+                },
+                &cache.views(),
+                &[],
+            )
+            .map_err(image_error)
     }
 
     pub fn admit_image_operation(
@@ -258,42 +371,63 @@ impl HandyApplication {
         restoring: bool,
     ) -> Result<Operation, AppError> {
         request.request_id = Uuid::parse_str(&request.request_id)
-            .map_err(|_| AppError::new("INVALID_REQUEST_ID", "requestId must be a UUID"))?.to_string();
+            .map_err(|_| AppError::new("INVALID_REQUEST_ID", "requestId must be a UUID"))?
+            .to_string();
         let mut data = self.data.lock().unwrap();
         if let Some(operation) = data.operation_by_request(&request.request_id)? {
             if operation.original_intent.as_ref().is_some_and(|stored| {
                 stored.expected_session_id == request.expected_session_id
-                    && stored.image.as_ref().is_some_and(|image| image.preview_id == request.preview_id
-                        && image.intent.restoring == restoring)
+                    && stored.image.as_ref().is_some_and(|image| {
+                        image.preview_id == request.preview_id
+                            && image.intent.restoring == restoring
+                    })
             }) {
                 return Ok(operation);
             }
-            return Err(AppError::new("IDEMPOTENCY_CONFLICT", "This request key already identifies a different operation"));
+            return Err(AppError::new(
+                "IDEMPOTENCY_CONFLICT",
+                "This request key already identifies a different operation",
+            ));
         }
         self.reconcile_definition_commit(&mut data)?;
-        data.flush_receipts().map_err(|message| AppError::new("RECEIPT_WRITE_FAILED", message))?;
+        data.flush_receipts()
+            .map_err(|message| AppError::new("RECEIPT_WRITE_FAILED", message))?;
         if data.closing {
             return Err(AppError::new("SHUTTING_DOWN", "Handy is shutting down"));
         }
         if request.expected_session_id != self.changes.session_id {
             return Err(image_error(ImageCatalogError::SessionChanged));
         }
-        let scope = data.image_operations.catalog.scope_for_preview(&request, &actor.kind).map_err(image_error)?;
+        let scope = data
+            .image_operations
+            .catalog
+            .scope_for_preview(&request, &actor.kind)
+            .map_err(image_error)?;
         scope_binding(&data, &scope)?;
         let (owner, entry) = self.sole_binding_owner(&data, &instance(&scope))?;
         let owners = [owner.clone()];
-        let intent = data.image_operations.catalog.authorize_switch(&request, ImageAuthority {
-            scope: &scope,
-            session_id: &self.changes.session_id,
-            actor_id: &actor.kind,
-            generation_id: entry.generation_id.as_deref().unwrap_or_default(),
-            owner_ids: &owners,
-            versions: &versions(&data, &scope),
-        }).map_err(image_error)?;
+        let intent = data
+            .image_operations
+            .catalog
+            .authorize_switch(
+                &request,
+                ImageAuthority {
+                    scope: &scope,
+                    session_id: &self.changes.session_id,
+                    actor_id: &actor.kind,
+                    generation_id: entry.generation_id.as_deref().unwrap_or_default(),
+                    owner_ids: &owners,
+                    versions: &versions(&data, &scope),
+                },
+            )
+            .map_err(image_error)?;
         if intent.restoring != restoring {
             return Err(image_error(ImageCatalogError::StalePreview));
         }
-        let target = Some(TargetRef { kind: TargetKind::Command, id: scope.service_id.clone() });
+        let target = Some(TargetRef {
+            kind: TargetKind::Command,
+            id: scope.service_id.clone(),
+        });
         let operation = Operation {
             id: Uuid::new_v4().to_string(),
             request_id: request.request_id,
@@ -318,7 +452,10 @@ impl HandyApplication {
                 expected_session_id: request.expected_session_id,
                 lab_id: scope.lab_id,
                 binding: None,
-                image: Some(DurableImageIntent { preview_id: request.preview_id, intent }),
+                image: Some(DurableImageIntent {
+                    preview_id: request.preview_id,
+                    intent,
+                }),
             }),
         };
         self.admit_operation(&mut data, operation, None)
@@ -329,15 +466,23 @@ impl HandyApplication {
         lab_id: &str,
         service_id: &str,
     ) -> Option<Result<(Arc<LocalDockerImages>, PreparedImage, ImageArtifactRef), AppError>> {
-        let scope = ImageCatalogScope { lab_id: lab_id.into(), service_id: service_id.into() };
+        let scope = ImageCatalogScope {
+            lab_id: lab_id.into(),
+            service_id: service_id.into(),
+        };
         let (binding, selected) = {
             let data = self.data.lock().unwrap();
             let binding = data.definitions.local.containers.get(service_id)?.clone();
-            let selected = versions(&data, &scope).current.unwrap_or_else(|| binding.artifact.clone());
+            let selected = versions(&data, &scope)
+                .current
+                .unwrap_or_else(|| binding.artifact.clone());
             (binding, selected)
         };
-        Some(self.prepare_image_artifact(&binding, &selected, false).await
-            .map(|(engine, prepared)| (engine, prepared, selected)))
+        Some(
+            self.prepare_image_artifact(&binding, &selected, false)
+                .await
+                .map(|(engine, prepared)| (engine, prepared, selected)),
+        )
     }
 
     async fn prepare_image_artifact(
@@ -349,15 +494,34 @@ impl HandyApplication {
         let engine = self.local_container_engine(binding).await?;
         let observed = observe_image(&engine, artifact).await?;
         let cache = SelectorCache::new(&observed);
-        let prepared = DockerLifecycle::new(&engine).prepare(artifact.selection(pull), &cache, &[]).await
-            .map_err(|_| AppError::new("IMAGE_UNAVAILABLE", "The selected immutable image could not be verified locally"))?;
+        let prepared = DockerLifecycle::new(&engine)
+            .prepare(artifact.selection(pull), &cache, &[])
+            .await
+            .map_err(|_| {
+                AppError::new(
+                    "IMAGE_UNAVAILABLE",
+                    "The selected immutable image could not be verified locally",
+                )
+            })?;
         Ok((engine, prepared))
     }
 
-    pub(super) fn record_started_image(&self, lab_id: &str, service_id: &str, artifact: ImageArtifactRef) {
+    pub(super) fn record_started_image(
+        &self,
+        lab_id: &str,
+        service_id: &str,
+        artifact: ImageArtifactRef,
+    ) {
         let mut data = self.data.lock().unwrap();
-        let scope = ImageCatalogScope { lab_id: lab_id.into(), service_id: service_id.into() };
-        data.image_operations.versions.entry(scope).or_default().current = Some(artifact);
+        let scope = ImageCatalogScope {
+            lab_id: lab_id.into(),
+            service_id: service_id.into(),
+        };
+        data.image_operations
+            .versions
+            .entry(scope)
+            .or_default()
+            .current = Some(artifact);
     }
 }
 
@@ -366,16 +530,26 @@ async fn observe_image(
     artifact: &ImageArtifactRef,
 ) -> Result<Vec<DockerImage>, AppError> {
     let observed = match artifact {
-        ImageArtifactRef::Published { repository, digest, .. } => {
-            match engine.inspect_reference(&format!("{repository}@{digest}")).await {
+        ImageArtifactRef::Published {
+            repository, digest, ..
+        } => {
+            match engine
+                .inspect_reference(&format!("{repository}@{digest}"))
+                .await
+            {
                 Ok(image) => Some(image),
-                Err(crate::execution_bindings::docker_images::DockerReadError::CommandFailed) => None,
+                Err(crate::execution_bindings::docker_images::DockerReadError::CommandFailed) => {
+                    None
+                }
                 Err(_) => return Err(docker_unavailable()),
             }
         }
-        ImageArtifactRef::Local { image_id, .. } => {
-            Some(engine.inspect(image_id).await.map_err(|_| docker_unavailable())?)
-        }
+        ImageArtifactRef::Local { image_id, .. } => Some(
+            engine
+                .inspect(image_id)
+                .await
+                .map_err(|_| docker_unavailable())?,
+        ),
     };
     Ok(observed.into_iter().collect())
 }
@@ -390,28 +564,48 @@ impl HandyApplication {
     ) -> Result<(), AppError> {
         if let Some(binding) = &binding {
             if !binding.validate() {
-                return Err(AppError::new("INVALID_CONTAINER_BINDING", "Choose valid local Docker settings and an immutable image"));
+                return Err(AppError::new(
+                    "INVALID_CONTAINER_BINDING",
+                    "Choose valid local Docker settings and an immutable image",
+                ));
             }
             self.local_container_engine(binding).await?;
             let mut sources = BTreeMap::<&str, Vec<ImageCandidateRecord>>::new();
             for source in &binding.candidates {
-                sources.entry(&source.source_id).or_default().push(source.clone());
+                sources
+                    .entry(&source.source_id)
+                    .or_default()
+                    .push(source.clone());
             }
             let scratch = ImageCatalogApp::default();
             for (source, records) in sources {
-                if source == "local-cache" || records.iter().any(|row| row.candidate_id == "configured-image") {
+                if source == "local-cache"
+                    || records
+                        .iter()
+                        .any(|row| row.candidate_id == "configured-image")
+                {
                     return Err(image_error(ImageCatalogError::InvalidCandidate));
                 }
-                scratch.refresh_source(ImageCatalogScope {
-                    lab_id: DEFAULT_LAB_ID.into(), service_id: service_id.into(),
-                }, source, records).map_err(image_error)?;
+                scratch
+                    .refresh_source(
+                        ImageCatalogScope {
+                            lab_id: DEFAULT_LAB_ID.into(),
+                            service_id: service_id.into(),
+                        },
+                        source,
+                        records,
+                    )
+                    .map_err(image_error)?;
             }
         }
         let mut data = self.data.lock().unwrap();
         self.reconcile_definition_commit(&mut data)?;
         self.check_definition_revision(&data, expected_config_revision)?;
         if !data.config.commands.contains_key(service_id) {
-            return Err(AppError::new("TARGET_NOT_FOUND", "The service is unavailable"));
+            return Err(AppError::new(
+                "TARGET_NOT_FOUND",
+                "The service is unavailable",
+            ));
         }
         let mut next = data.definitions.clone();
         if let Some(binding) = binding {
@@ -423,81 +617,162 @@ impl HandyApplication {
         next.revision = next.revision.saturating_add(1);
         self.commit_definitions(&mut data, next, None)?;
         data.image_operations.catalog.remove_service(service_id);
-        data.image_operations.versions.retain(|scope, _| scope.service_id != service_id);
+        data.image_operations
+            .versions
+            .retain(|scope, _| scope.service_id != service_id);
         Ok(())
     }
 
-    pub(super) async fn execute_image_operation(&self, operation: &mut Operation, frozen: DurableImageIntent) {
+    pub(super) async fn execute_image_operation(
+        &self,
+        operation: &mut Operation,
+        frozen: DurableImageIntent,
+    ) {
         let intent = frozen.intent;
         let key = instance(&intent.scope);
         let result = self.replace_image(&intent, &key).await;
         let entry = self.runtime.entry_instance(&key);
-        operation.state = if result.is_ok() { "succeeded" } else { "failed" }.into();
+        operation.state = if result.is_ok() {
+            "succeeded"
+        } else {
+            "failed"
+        }
+        .into();
         operation.error = result.err();
         operation.results.push(ServiceResult {
             command_id: intent.scope.service_id.clone(),
             instance_id: Some(entry.instance_id),
             generation_id: entry.generation_id.clone(),
             lab_id: Some(entry.lab_id),
-            outcome: if operation.error.is_none() { "replaced" } else { "failed" }.into(),
+            outcome: if operation.error.is_none() {
+                "replaced"
+            } else {
+                "failed"
+            }
+            .into(),
             status: entry.status,
             message: operation.error.as_ref().map(|error| error.message.clone()),
         });
         let mut data = self.data.lock().unwrap();
         if operation.error.is_none() {
-            let record = data.image_operations.versions.entry(intent.scope.clone()).or_default();
+            let record = data
+                .image_operations
+                .versions
+                .entry(intent.scope.clone())
+                .or_default();
             *record = record.switched(intent.artifact);
         }
         if let Some(activation) = data.activations.get_mut(&intent.expected_owner) {
             if let Some(generation) = entry.generation_id.filter(|_| entry.managed) {
-                activation.acquired_generations.insert(intent.scope.service_id, generation);
+                activation
+                    .acquired_generations
+                    .insert(intent.scope.service_id, generation);
             } else {
-                activation.acquired_generations.remove(&intent.scope.service_id);
-                activation.observed_service_ids.remove(&intent.scope.service_id);
-                activation.service_ids.retain(|id| id != &intent.scope.service_id);
+                activation
+                    .acquired_generations
+                    .remove(&intent.scope.service_id);
+                activation
+                    .observed_service_ids
+                    .remove(&intent.scope.service_id);
+                activation
+                    .service_ids
+                    .retain(|id| id != &intent.scope.service_id);
                 activation.instance_ids.retain(|id| id != &key.encoded());
             }
         }
         if let Some(activation) = data.activations.get(&intent.expected_owner).cloned() {
-            data.dirty_activations.insert(activation.id.clone(), activation);
+            data.dirty_activations
+                .insert(activation.id.clone(), activation);
         }
         self.checkpoint(&mut data, operation);
     }
 
-    async fn replace_image(&self, intent: &ImageSwitchIntent, key: &InstanceKey) -> Result<(), AppError> {
+    async fn replace_image(
+        &self,
+        intent: &ImageSwitchIntent,
+        key: &InstanceKey,
+    ) -> Result<(), AppError> {
         let (binding, previous) = {
             let data = self.data.lock().unwrap();
             let (owner, entry) = self.sole_binding_owner(&data, key)?;
             let current = versions(&data, &intent.scope).current;
-            if owner != intent.expected_owner || entry.generation_id.as_deref() != Some(intent.expected_generation.as_str())
+            if owner != intent.expected_owner
+                || entry.generation_id.as_deref() != Some(intent.expected_generation.as_str())
                 || current != intent.expected_current
             {
                 return Err(image_error(ImageCatalogError::StalePreview));
             }
             let previous = self.runtime.frozen_container(key).ok_or_else(|| {
-                AppError::new("INSTANCE_NOT_RUNNING", "No verified container generation is available")
+                AppError::new(
+                    "INSTANCE_NOT_RUNNING",
+                    "No verified container generation is available",
+                )
             })?;
             (scope_binding(&data, &intent.scope)?, previous)
         };
-        let prior = previous.docker.inspect(previous.prepared.image_id()).await.map_err(|_| {
-            AppError::new("ROLLBACK_IMAGE_UNAVAILABLE", "The previous immutable local image is unavailable")
-        })?;
+        let prior = previous
+            .docker
+            .inspect(previous.prepared.image_id())
+            .await
+            .map_err(|_| {
+                AppError::new(
+                    "ROLLBACK_IMAGE_UNAVAILABLE",
+                    "The previous immutable local image is unavailable",
+                )
+            })?;
         if prior.platform != previous.prepared.platform() {
-            return Err(AppError::new("ROLLBACK_IMAGE_UNAVAILABLE", "The previous local image platform changed"));
+            return Err(AppError::new(
+                "ROLLBACK_IMAGE_UNAVAILABLE",
+                "The previous local image platform changed",
+            ));
         }
-        let (engine, prepared) = self.prepare_image_artifact(&binding, &intent.artifact, intent.pull_requested).await?;
-        if !self.runtime.release_managed_instance(key).await.map_err(|error| AppError::new("STOP_FAILED", error))? {
-            return Err(AppError::new("STOP_FAILED", "The original container was not released"));
+        let (engine, prepared) = self
+            .prepare_image_artifact(&binding, &intent.artifact, intent.pull_requested)
+            .await?;
+        if !self
+            .runtime
+            .release_managed_instance(key)
+            .await
+            .map_err(|error| AppError::new("STOP_FAILED", error))?
+        {
+            return Err(AppError::new(
+                "STOP_FAILED",
+                "The original container was not released",
+            ));
         }
-        if self.runtime.launch_container(key, engine, prepared, previous.environment.clone()).await.is_ok() {
+        if self
+            .runtime
+            .launch_container(key, engine, prepared, previous.environment.clone())
+            .await
+            .is_ok()
+        {
             return Ok(());
         }
         if self.runtime.entry_instance(key).managed {
-            return Err(AppError::new("REPLACEMENT_CLEANUP_PENDING", "Replacement failed and retains its cleanup obligation"));
+            return Err(AppError::new(
+                "REPLACEMENT_CLEANUP_PENDING",
+                "Replacement failed and retains its cleanup obligation",
+            ));
         }
-        if self.runtime.launch_container(key, previous.docker, previous.prepared, previous.environment).await.is_ok() {
-            return Err(AppError::new("REPLACEMENT_RESTORED", "Replacement failed; the previous image was restored"));
+        if self
+            .runtime
+            .launch_container(
+                key,
+                previous.docker,
+                previous.prepared,
+                previous.environment,
+            )
+            .await
+            .is_ok()
+        {
+            return Err(AppError::new(
+                "REPLACEMENT_RESTORED",
+                "Replacement failed; the previous image was restored",
+            ));
         }
-        Err(AppError::new("REPLACEMENT_FAILED", "The replacement failed and the previous image could not be restored"))
+        Err(AppError::new(
+            "REPLACEMENT_FAILED",
+            "The replacement failed and the previous image could not be restored",
+        ))
     }
 }
