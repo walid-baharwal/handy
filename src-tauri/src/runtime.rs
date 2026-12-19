@@ -68,7 +68,14 @@ struct LogBuffer {
 #[derive(Clone)]
 struct ProcessControl {
     stop: mpsc::Sender<()>,
-    terminal: watch::Receiver<bool>,
+    terminal: watch::Receiver<ChildExit>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildExit {
+    Waiting,
+    WaitFailed,
+    Confirmed,
 }
 
 #[derive(Clone)]
@@ -313,6 +320,15 @@ impl RuntimeManager {
             return Ok(StartDisposition::Managed);
         }
         if state.controls.contains_key(id) {
+            if state
+                .entries
+                .get(id)
+                .is_some_and(|entry| entry.status == ProcessStatus::Failed)
+            {
+                return Err(
+                    "STOP_FAILED: retry the existing release before starting this service".into(),
+                );
+            }
             return Ok(StartDisposition::Managed);
         }
         if state
@@ -339,7 +355,7 @@ impl RuntimeManager {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let (stop, stop_receiver) = mpsc::channel(1);
-        let (terminal, terminal_receiver) = tokio::sync::watch::channel(false);
+        let (terminal, terminal_receiver) = tokio::sync::watch::channel(ChildExit::Waiting);
         state.controls.insert(
             id.clone(),
             ProcessControl {
@@ -387,20 +403,56 @@ impl RuntimeManager {
         let runtime = Arc::clone(self);
         let command_id = command.id;
         tokio::spawn(async move {
-            let (was_stopped, result) = wait_or_stop(&mut child, pid, stop_receiver).await;
+            let mut stop_receiver = stop_receiver;
+            let (mut was_stopped, mut result) =
+                wait_or_stop(&mut child, pid, &mut stop_receiver).await;
+            let status = loop {
+                match result {
+                    Ok(status) => break status,
+                    Err(error) => {
+                        {
+                            let mut state = runtime.state.lock().unwrap();
+                            if let Some(cleanup) = state.cleanup.get_mut(&command_id) {
+                                cleanup.failed = true;
+                            }
+                            runtime.set_status(
+                                &mut state,
+                                &command_id,
+                                ProcessStatus::Failed,
+                                None,
+                            );
+                            terminal.send_replace(ChildExit::WaitFailed);
+                        }
+                        runtime.push_log(
+                            &command_id,
+                            LogStream::System,
+                            format!("Could not confirm child exit: {error}"),
+                        );
+                        if stop_receiver.recv().await.is_none() {
+                            return;
+                        }
+                        was_stopped = true;
+                        // Reuse the child handle. Signal the process tree only after polling
+                        // the handle confirms the child has not exited.
+                        result = match child.try_wait() {
+                            Ok(Some(status)) => Ok(status),
+                            Ok(None) => stop_child(&mut child, pid).await,
+                            Err(error) => Err(error),
+                        };
+                    }
+                }
+            };
             let mut state = runtime.state.lock().unwrap();
             let was_stopping = state
                 .entries
                 .get(&command_id)
                 .is_some_and(|entry| entry.status == ProcessStatus::Stopping);
-            let (status, code, message) = match result {
-                Ok(status) if was_stopped || was_stopping => {
-                    (ProcessStatus::Stopped, status.code(), "Stopped".into())
-                }
-                Ok(status) if status.success() => {
-                    (ProcessStatus::Completed, status.code(), "Completed".into())
-                }
-                Ok(status) => (
+            let (process_status, code, message) = if was_stopped || was_stopping {
+                (ProcessStatus::Stopped, status.code(), "Stopped".into())
+            } else if status.success() {
+                (ProcessStatus::Completed, status.code(), "Completed".into())
+            } else {
+                (
                     ProcessStatus::Failed,
                     status.code(),
                     format!(
@@ -409,27 +461,23 @@ impl RuntimeManager {
                             .code()
                             .map_or_else(|| "unknown".into(), |code| code.to_string())
                     ),
-                ),
-                Err(error) => (
-                    ProcessStatus::Failed,
-                    None,
-                    format!("Process error: {error}"),
-                ),
+                )
             };
             state.controls.remove(&command_id);
-            if status == ProcessStatus::Failed {
+            if process_status == ProcessStatus::Failed {
                 if let Some(cleanup) = state.cleanup.get_mut(&command_id) {
                     cleanup.failed = true;
                 }
             }
-            let status =
-                if status == ProcessStatus::Stopped && state.cleanup.contains_key(&command_id) {
-                    ProcessStatus::Stopping
-                } else {
-                    status
-                };
+            let status = if process_status == ProcessStatus::Stopped
+                && state.cleanup.contains_key(&command_id)
+            {
+                ProcessStatus::Stopping
+            } else {
+                process_status
+            };
             runtime.set_status(&mut state, &command_id, status, code);
-            terminal.send_replace(true);
+            terminal.send_replace(ChildExit::Confirmed);
             drop(state);
             runtime.push_log(&command_id, LogStream::System, message);
         });
@@ -524,16 +572,28 @@ impl RuntimeManager {
 
         if let Some(mut control) = control {
             let terminal = timeout(Duration::from_secs(5), async {
+                if *control.terminal.borrow_and_update() == ChildExit::Confirmed {
+                    return Ok(ChildExit::Confirmed);
+                }
                 let _ = control.stop.send(()).await;
-                control
-                    .terminal
-                    .wait_for(|finished| *finished)
-                    .await
-                    .map(|_| ())
+                control.terminal.changed().await?;
+                Ok::<_, watch::error::RecvError>(*control.terminal.borrow())
             })
             .await;
-            if !matches!(terminal, Ok(Ok(()))) {
-                return Err("STOP_TIMEOUT: process did not acknowledge exit".into());
+            let error = match terminal {
+                Ok(Ok(ChildExit::Confirmed)) => None,
+                Ok(_) => Some("STOP_FAILED: could not confirm child exit"),
+                Err(_) => Some("STOP_TIMEOUT: process did not acknowledge exit"),
+            };
+            if let Some(error) = error {
+                let mut state = self.state.lock().unwrap();
+                if let Some(cleanup) = state.cleanup.get_mut(id) {
+                    cleanup.failed = true;
+                }
+                if state.controls.contains_key(id) {
+                    self.set_status(&mut state, id, ProcessStatus::Failed, None);
+                }
+                return Err(error.into());
             }
         }
         if cleanup_result.is_ok() {
@@ -851,19 +911,21 @@ async fn bounded_lines<R: AsyncRead + Unpin>(output: R, mut emit: impl FnMut(Str
 async fn wait_or_stop(
     child: &mut tokio::process::Child,
     pid: u32,
-    mut stop: mpsc::Receiver<()>,
+    stop: &mut mpsc::Receiver<()>,
 ) -> (bool, std::io::Result<ExitStatus>) {
     tokio::select! {
         result = child.wait() => (false, result),
-        _ = stop.recv() => {
-            terminate_tree(pid, false).await;
-            match timeout(Duration::from_secs(3), child.wait()).await {
-                Ok(result) => (true, result),
-                Err(_) => {
-                    terminate_tree(pid, true).await;
-                    (true, child.wait().await)
-                }
-            }
+        _ = stop.recv() => (true, stop_child(child, pid).await),
+    }
+}
+
+async fn stop_child(child: &mut tokio::process::Child, pid: u32) -> std::io::Result<ExitStatus> {
+    terminate_tree(pid, false).await;
+    match timeout(Duration::from_secs(3), child.wait()).await {
+        Ok(result) => result,
+        Err(_) => {
+            terminate_tree(pid, true).await;
+            child.wait().await
         }
     }
 }
@@ -1202,6 +1264,71 @@ mod tests {
         wait_for_status(&runtime, "database", ProcessStatus::Stopped).await;
         wait_for_log(&runtime, "cleanup").await;
         wait_for_log(&runtime, "Configured cleanup completed").await;
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_child_exit_preserves_control_and_retries_without_repeating_cleanup() {
+        let runtime = Arc::new(RuntimeManager::new(
+            Arc::new(Changes::new()),
+            Arc::new(Environment::capture()),
+        ));
+        let project = project();
+        let command = command("database", long_running(), Some(cleanup_output()));
+        let (stop, mut stop_receiver) = mpsc::channel(1);
+        let (terminal, terminal_receiver) = watch::channel(ChildExit::Waiting);
+        {
+            let mut state = runtime.state.lock().unwrap();
+            state.controls.insert(
+                command.id.clone(),
+                ProcessControl {
+                    stop,
+                    terminal: terminal_receiver,
+                },
+            );
+            state.cleanup.insert(
+                command.id.clone(),
+                Cleanup {
+                    cwd: command_directory(&command, &project),
+                    script: command.stop_command.clone(),
+                    status_script: None,
+                    owned: true,
+                    failed: false,
+                },
+            );
+            runtime.set_status(&mut state, &command.id, ProcessStatus::Running, None);
+        }
+        let fake_runtime = runtime.clone();
+        let id = command.id.clone();
+        let watcher = tokio::spawn(async move {
+            stop_receiver.recv().await.unwrap();
+            terminal.send_replace(ChildExit::WaitFailed);
+            stop_receiver.recv().await.unwrap();
+            fake_runtime.state.lock().unwrap().controls.remove(&id);
+            terminal.send_replace(ChildExit::Confirmed);
+        });
+
+        assert_eq!(
+            runtime.stop(&command, &project).await.unwrap_err(),
+            "STOP_FAILED: could not confirm child exit"
+        );
+        let pending = runtime.entry(&command.id);
+        assert_eq!(pending.status, ProcessStatus::Failed);
+        assert!(pending.managed);
+        assert!(pending.cleanup_pending);
+        runtime.stop(&command, &project).await.unwrap();
+        watcher.await.unwrap();
+        let released = runtime.entry(&command.id);
+        assert_eq!(released.status, ProcessStatus::Stopped);
+        assert!(!released.managed);
+        assert!(!released.cleanup_pending);
+        assert_eq!(
+            runtime
+                .log_snapshot()
+                .iter()
+                .filter(|entry| entry.text == "Running configured stop command")
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
