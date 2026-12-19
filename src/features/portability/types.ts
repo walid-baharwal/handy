@@ -26,7 +26,7 @@ export interface ExportPreview {
 export interface PortableMappedDefinition {
   bundleId: string;
   name: string;
-  kind: "project" | "service" | "recipe";
+  kind: "project" | "service" | "recipe" | "binding";
   localId: string;
 }
 
