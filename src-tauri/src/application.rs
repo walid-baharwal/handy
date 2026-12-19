@@ -529,14 +529,9 @@ impl HandyApplication {
             *id = normalize_uuid(id, "INVALID_ACTIVATION_ID", "activationId must be a UUID")?;
         }
         if actor.kind == "mcp"
-            && !crate::security::safe_agent_routes(&json!({
-                "config": data.config,
-                "activations": data.journal.activations,
-                "operations": data.journal.operations,
-                "target": request.target,
-            }))
+            && !crate::security::safe_agent_routes(&json!({"target": request.target}))
         {
-            return Err(AppError::new("UNSAFE_IDENTIFIER", "A saved identifier cannot be exposed to automation. Repair it in Handy before using MCP."));
+            return Err(AppError::new("UNSAFE_IDENTIFIER", "This identifier cannot be exposed to automation. Repair it in Handy before using MCP."));
         }
         let intent = OriginalIntent::from(&request);
         if let Some(existing) = data.journal.operations.get(&request.request_id) {
@@ -546,7 +541,13 @@ impl HandyApplication {
                     "This request key was already used for different or ambiguous arguments",
                 ));
             }
-            return Ok(data.receipt(existing));
+            let receipt = data.receipt(existing);
+            if actor.kind == "mcp"
+                && !crate::security::safe_agent_routes(&serde_json::to_value(&receipt).unwrap())
+            {
+                return Err(AppError::new("UNSAFE_IDENTIFIER", "This operation cannot be exposed to automation. Repair the identifier in Handy."));
+            }
+            return Ok(receipt);
         }
         self.reconcile_receipts(&mut data)
             .map_err(|_| receipt_uncertain(&request.request_id))?;
@@ -654,6 +655,16 @@ impl HandyApplication {
                 }
             }
         };
+        if actor.kind == "mcp" {
+            let selected = activation_id
+                .as_ref()
+                .and_then(|id| journal.activations.get(id));
+            if !crate::security::safe_agent_routes(
+                &json!({"serviceIds": service_ids, "activation": selected}),
+            ) {
+                return Err(AppError::new("UNSAFE_IDENTIFIER", "This operation references an identifier that cannot be exposed to automation. Repair it in Handy."));
+            }
+        }
         // Freeze definitions and environment before admitting the operation. Configuration edits
         // are blocked while any operation is queued or running.
         let config = data.config.clone();

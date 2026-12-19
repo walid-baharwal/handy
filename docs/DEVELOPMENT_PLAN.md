@@ -70,4 +70,4 @@ After the user starts implementation, continue from the first incomplete item th
 
 ## UI continuity
 
-Preserve Handy’s existing visual identity, layout and distinctive design throughout the roadmap. Phase 1 UI changes should improve the legibility of ownership, cleanup, retry and pending states without a redesign.
+Preserve Handy’s existing theme, styling, colors, typography, spacing, icons, controls, layout and visual character throughout the roadmap. Phase 1 UI changes should improve the legibility of ownership, cleanup, retry and pending states without a redesign.
