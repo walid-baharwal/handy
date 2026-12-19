@@ -38,7 +38,7 @@ export function ExportPortable({
   useEffect(() => {
     let disposed = false;
     void invoke<ExportPreview>("preview_portable_export", {
-      target: { kind: kind === "recipe" ? "group" : "project", id },
+      target: { kind, id },
     }).then(
       (result) => {
         if (!disposed) setPreview(result);
@@ -62,7 +62,7 @@ export function ExportPortable({
       if (!path) return;
       await invoke("save_portable_export", {
         path,
-        target: { kind: target.kind === "recipe" ? "group" : "project", id: target.id },
+        target,
         expectedSessionId: preview.sessionId,
         expectedConfigRevision: preview.configRevision,
       });

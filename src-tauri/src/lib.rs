@@ -85,7 +85,7 @@ mod desktop {
     use crate::portable::{
         PortableBindingRequest, PortableBindingView, PortableExportPreview, PortableExportRequest,
         PortableImportApplied, PortableImportPreview, PortableImportRequest, ReuseChoice,
-        MAX_PORTABLE_BYTES,
+        TargetRef as PortableTargetRef, MAX_PORTABLE_BYTES,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -566,7 +566,7 @@ mod desktop {
         state: State<'_, AppState>,
     ) -> Result<(), AppError> {
         let snapshot = state.core.snapshot_lab(&lab_id)?;
-        crate::store::write_private_json(&path, &snapshot)
+        crate::store::write_selected_json(&path, &snapshot)
             .map_err(|_| AppError::new("SNAPSHOT_WRITE_FAILED", "Could not save the lab snapshot"))
     }
 
@@ -649,7 +649,7 @@ mod desktop {
 
     #[tauri::command]
     fn preview_portable_export(
-        target: TargetRef,
+        target: PortableTargetRef,
         state: State<'_, AppState>,
     ) -> Result<PortableExportPreview, AppError> {
         state
@@ -660,7 +660,7 @@ mod desktop {
     #[tauri::command]
     fn save_portable_export(
         path: std::path::PathBuf,
-        target: TargetRef,
+        target: PortableTargetRef,
         expected_session_id: String,
         expected_config_revision: u64,
         state: State<'_, AppState>,
@@ -680,7 +680,7 @@ mod desktop {
                 "Review the export against the current definitions",
             ));
         }
-        crate::store::write_private_json(&path, &preview.projection.bundle).map_err(|_| {
+        crate::store::write_selected_json(&path, &preview.projection.bundle).map_err(|_| {
             AppError::new(
                 "PORTABLE_WRITE_FAILED",
                 "Could not save the portable bundle",

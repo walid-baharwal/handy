@@ -67,7 +67,7 @@ Discover the recipe ID in the source profile. Export returns the bundle in `data
 ```sh
 handy recipes export --recipe RECIPE_ID --json > export-review.json
 jq -e '.ok | select(. == true)' export-review.json >/dev/null &&
-  jq '.data.bundle' export-review.json > recipe.json
+  jq -cj '.data.bundle' export-review.json > recipe.json
 ```
 
 In the recipient desktop, enable **Local automation** and **Allow definition edits** before previewing and applying through the CLI or MCP. Use the recipient preview's `data.previewId`, top-level `sessionId` and `data.configRevision`.
