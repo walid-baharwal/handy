@@ -36,7 +36,8 @@ const HELP: &str = "Handy local automation\n\
   bindings              List, inspect or preview worktree bindings\n\
   restart               Restart one instance with its selected binding\n\
   switch                Apply a previewed binding switch\n\
-  images                List, refresh, preview, switch or restore images\n\
+  images                List, discover, refresh, preview, switch or restore images\n\
+  endpoints             List, inspect or observe approved endpoints\n\
   mcp                   Forward MCP over standard input and output\n\
 \nHandy must be open with local automation enabled. Help and version work offline.\n\
 Use --json for a single JSON result. Run handy COMMAND --help for options.\n\
@@ -71,6 +72,11 @@ enum Command {
     ImagePreview,
     ImageSwitch,
     ImageRestore,
+    ImageDiscover,
+    ImageBuildPreview,
+    EndpointList,
+    EndpointInspect,
+    EndpointObserve,
 }
 
 impl Command {
@@ -134,8 +140,21 @@ impl Command {
                 Some("preview") => Ok(Self::ImagePreview),
                 Some("switch") => Ok(Self::ImageSwitch),
                 Some("restore") => Ok(Self::ImageRestore),
+                Some("discover") => Ok(Self::ImageDiscover),
+                Some("build") => {
+                    subcommand(arguments, "preview")?;
+                    Ok(Self::ImageBuildPreview)
+                }
                 _ => Err(Failure::arguments(
-                    "Usage: handy images list|refresh|preview|switch|restore",
+                    "Usage: handy images list|discover|refresh|preview|switch|restore|build preview",
+                )),
+            },
+            "endpoints" => match arguments.next().as_deref().and_then(|arg| arg.to_str()) {
+                Some("list") => Ok(Self::EndpointList),
+                Some("inspect") => Ok(Self::EndpointInspect),
+                Some("observe") => Ok(Self::EndpointObserve),
+                _ => Err(Failure::arguments(
+                    "Usage: handy endpoints list|inspect|observe",
                 )),
             },
             "restart" => Ok(Self::Restart),
@@ -186,6 +205,11 @@ impl Command {
                 "--lab" | "--service" | "--session" | "--candidate" | "--restore" | "--allow-pull"
             ),
             Self::ImageSwitch | Self::ImageRestore => option == "--preview",
+            Self::ImageDiscover => matches!(
+                option,
+                "--lab" | "--service" | "--source" | "--commit" | "--pr" | "--tag" | "--after-tag"
+            ),
+            Self::EndpointInspect | Self::EndpointObserve => option == "--endpoint",
             Self::Services => matches!(
                 option,
                 "--project"
@@ -206,7 +230,7 @@ impl Command {
                 "--service" | "--stream" | "--since" | "--contains" | "--max-bytes"
             ),
             Self::DefinitionInspect => matches!(option, "--service" | "--recipe"),
-            Self::DefinitionValidate | Self::DefinitionPreview => {
+            Self::DefinitionValidate | Self::DefinitionPreview | Self::ImageBuildPreview => {
                 matches!(option, "--file" | "--stdin")
             }
             Self::DefinitionApply => matches!(
@@ -243,6 +267,11 @@ impl Command {
             Self::ImagePreview => "handy_image_preview",
             Self::ImageSwitch => "handy_image_switch",
             Self::ImageRestore => "handy_image_restore",
+            Self::ImageDiscover => "handy_image_discover",
+            Self::ImageBuildPreview => "handy_image_build_preview",
+            Self::EndpointList => "handy_endpoint_list",
+            Self::EndpointInspect => "handy_endpoint_inspect",
+            Self::EndpointObserve => "handy_endpoint_observe",
         }
     }
 
@@ -259,37 +288,37 @@ impl Command {
     }
 }
 
-enum DefinitionInput {
+enum JsonInput {
     File(PathBuf),
     Stdin,
 }
 
-impl DefinitionInput {
+impl JsonInput {
     fn read(self) -> Result<Map<String, Value>, Failure> {
-        let reader: Box<dyn Read> =
-            match self {
-                Self::File(path) => {
-                    if !path.is_file() {
-                        return Err(Failure::arguments(
-                            "The definition input path must be a regular file",
-                        ));
-                    }
-                    Box::new(std::fs::File::open(path).map_err(|_| {
-                        Failure::arguments("Could not open the definition JSON file")
-                    })?)
+        let reader: Box<dyn Read> = match self {
+            Self::File(path) => {
+                if !path.is_file() {
+                    return Err(Failure::arguments(
+                        "The JSON input path must be a regular file",
+                    ));
                 }
-                Self::Stdin => Box::new(io::stdin().lock()),
-            };
+                Box::new(
+                    std::fs::File::open(path)
+                        .map_err(|_| Failure::arguments("Could not open the JSON file"))?,
+                )
+            }
+            Self::Stdin => Box::new(io::stdin().lock()),
+        };
         let mut bytes = Vec::new();
         reader
             .take(MAX_DEFINITION_BYTES + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| Failure::arguments("Could not read the definition JSON input"))?;
+            .map_err(|_| Failure::arguments("Could not read the JSON input"))?;
         if bytes.len() as u64 > MAX_DEFINITION_BYTES {
-            return Err(Failure::arguments("Definition JSON input exceeds 256 KiB"));
+            return Err(Failure::arguments("JSON input exceeds 256 KiB"));
         }
         serde_json::from_slice(&bytes)
-            .map_err(|_| Failure::arguments("Provide one UTF-8 JSON definition object"))
+            .map_err(|_| Failure::arguments("Provide one UTF-8 JSON object"))
     }
 }
 
@@ -297,7 +326,7 @@ struct Options {
     command: Command,
     arguments: Map<String, Value>,
     connection: Option<PathBuf>,
-    definition_input: Option<DefinitionInput>,
+    definition_input: Option<JsonInput>,
     wait: Option<Duration>,
     verbose: bool,
 }
@@ -368,6 +397,8 @@ fn binding_or_image_args(
         Command::BindingPreview => &["--instance"],
         Command::ImageList | Command::ImageRefresh => &["--service"],
         Command::ImagePreview => &["--service"],
+        Command::ImageDiscover => &["--service", "--source"],
+        Command::EndpointInspect | Command::EndpointObserve => &["--endpoint"],
         _ => &[],
     };
     for flag in required_flags {
@@ -383,6 +414,9 @@ fn binding_or_image_args(
         ("--commit", "commit"),
         ("--cursor", "cursor"),
         ("--session", "expectedSessionId"),
+        ("--endpoint", "endpointId"),
+        ("--tag", "tag"),
+        ("--after-tag", "afterTag"),
     ] {
         if let Some(value) = flags.get(flag) {
             request.insert(key.into(), json!(value));
@@ -390,7 +424,7 @@ fn binding_or_image_args(
     }
     if matches!(
         command,
-        Command::ImageList | Command::ImageRefresh | Command::ImagePreview
+        Command::ImageList | Command::ImageRefresh | Command::ImagePreview | Command::ImageDiscover
     ) {
         request
             .entry("labId".to_owned())
@@ -401,12 +435,12 @@ fn binding_or_image_args(
             "limit".into(),
             json!(integer(flags, "--limit", 50, 1, 200)?),
         );
-        if flags.contains_key("--pr") {
-            request.insert(
-                "pullRequest".into(),
-                json!(integer(flags, "--pr", 0, 1, u64::MAX)?),
-            );
-        }
+    }
+    if flags.contains_key("--pr") {
+        request.insert(
+            "pullRequest".into(),
+            json!(integer(flags, "--pr", 0, 1, u64::MAX)?),
+        );
     }
     if command == Command::ImagePreview {
         let restore = flags.contains_key("--restore");
@@ -515,12 +549,12 @@ fn parse(
         request.insert("id".into(), json!(id));
     } else if matches!(
         command,
-        Command::DefinitionValidate | Command::DefinitionPreview
+        Command::DefinitionValidate | Command::DefinitionPreview | Command::ImageBuildPreview
     ) {
         definition_input = match (file, flags.contains_key("--stdin")) {
-            (Some(path), false) if path == PathBuf::from("-") => Some(DefinitionInput::Stdin),
-            (Some(path), false) => Some(DefinitionInput::File(path)),
-            (None, true) => Some(DefinitionInput::Stdin),
+            (Some(path), false) if path == PathBuf::from("-") => Some(JsonInput::Stdin),
+            (Some(path), false) => Some(JsonInput::File(path)),
+            (None, true) => Some(JsonInput::Stdin),
             _ => return Err(Failure::arguments("Provide either --file PATH or --stdin")),
         };
     } else if command == Command::DefinitionApply {
@@ -595,6 +629,10 @@ fn parse(
             | Command::ImageList
             | Command::ImageRefresh
             | Command::ImagePreview
+            | Command::ImageDiscover
+            | Command::EndpointList
+            | Command::EndpointInspect
+            | Command::EndpointObserve
     ) {
         binding_or_image_args(command, &flags, &mut request)?;
     } else {
@@ -715,7 +753,8 @@ fn command_help(name: &str) -> Option<&'static str> {
         "bindings" => "Usage: handy bindings list [--lab ID] [--service ID] [--json]\n       handy bindings inspect --binding ID [--lab ID] [--json]\n       handy bindings preview --instance ID [--binding ID] [--json]",
         "restart" => "Usage: handy restart --instance ID [--preview ID] [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]",
         "switch" => "Usage: handy switch --instance ID --binding ID --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]",
-        "images" => "Usage: handy images list|refresh --service ID [--lab ID] [--source ID] [--pr N] [--commit SHA] [--limit N] [--cursor CURSOR] [--json]\n       handy images preview --service ID [--lab ID] (--candidate ID | --restore) [--session ID] [--allow-pull] [--json]\n       handy images switch|restore --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]\nRun images refresh explicitly to update the catalog. Image pulls require a preview with --allow-pull.",
+        "images" => "Usage: handy images list|refresh --service ID [--lab ID] [--source ID] [--pr N] [--commit SHA] [--limit N] [--cursor CURSOR] [--json]\n       handy images preview --service ID [--lab ID] (--candidate ID | --restore) [--session ID] [--allow-pull] [--json]\n       handy images switch|restore --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]\nUse images discover --service ID --source ID [--lab ID] [--commit SHA] [--pr N] [--tag TAG] [--after-tag TAG] to query an approved publication source. Use images build preview (--file JSON | --stdin) to preview an exact local build for approval in the desktop. Run images refresh explicitly to update the local catalog. Image pulls require a preview with --allow-pull.",
+        "endpoints" => "Usage: handy endpoints list [--json]\n       handy endpoints inspect|observe --endpoint ID [--json]\nObservation sends a bounded HEAD request to a desktop-approved endpoint.",
         "mcp" => "Usage: handy mcp [--connection PATH]\nConnect an MCP client over standard input and output.",
         _ => return None,
     })
@@ -866,6 +905,10 @@ impl Failure {
             | "BINDING_INVALID"
             | "INVALID_TARGET"
             | "INVALID_IMAGE_CANDIDATE"
+            | "INVALID_ENDPOINT"
+            | "INVALID_REGISTRY_SOURCE"
+            | "BUILD_RECIPE_UNSUPPORTED"
+            | "BUILD_ARCHIVE_INVALID"
             | "PREVIEW_REQUIRED"
             | "INVALID_REQUEST_ID"
             | "INVALID_FILTER"
@@ -884,7 +927,12 @@ impl Failure {
             | "DEFINITION_EDITS_DISABLED"
             | "EXECUTION_UNAPPROVED"
             | "DOCKER_UNAVAILABLE"
-            | "PULL_APPROVAL_REQUIRED" => 3,
+            | "ENDPOINT_UNAVAILABLE"
+            | "ENDPOINT_REDIRECT"
+            | "REGISTRY_UNAVAILABLE"
+            | "REGISTRY_ACCESS_DENIED"
+            | "PULL_APPROVAL_REQUIRED"
+            | "BUILD_APPROVAL_REQUIRED" => 3,
             "STALE_SESSION"
             | "SESSION_CHANGED"
             | "STALE_REVISION"
@@ -908,6 +956,13 @@ impl Failure {
             | "IMAGE_UNAVAILABLE"
             | "IMAGE_PREVIEW_CHANGED"
             | "CONTAINER_BINDING_REQUIRED"
+            | "ENDPOINT_NOT_FOUND"
+            | "ENDPOINT_CHANGED"
+            | "BUILD_SOURCE_UNVERIFIED"
+            | "IMAGE_PROVENANCE_INVALID"
+            | "IMAGE_PLATFORM_UNAVAILABLE"
+            | "IMAGE_REVISION_AMBIGUOUS"
+            | "IMAGE_DISCOVERY_LIMIT"
             | "SERVICE_IN_USE"
             | "RECIPE_IN_USE"
             | "OPERATION_IN_PROGRESS" => 4,

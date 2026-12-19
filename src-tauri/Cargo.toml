@@ -12,7 +12,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 default = ["desktop"]
-core = ["dep:libc", "dep:serde_json", "dep:tokio", "dep:uuid", "dep:fs2", "dep:dirs", "dep:regex", "dep:interprocess", "dep:rmcp", "dep:rusqlite", "dep:chrono"]
+core = ["dep:libc", "dep:serde_json", "dep:tokio", "dep:uuid", "dep:fs2", "dep:dirs", "dep:regex", "dep:interprocess", "dep:rmcp", "dep:rusqlite", "dep:chrono", "dep:url", "dep:sha2"]
 desktop = ["core", "dep:fix-path-env", "dep:tauri", "dep:tauri-plugin-dialog"]
 
 [build-dependencies]
@@ -35,6 +35,9 @@ rmcp = { version = "3.8.0", default-features = false, features = ["server", "cli
 
 chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 rusqlite = { version = "0.38.0", features = ["bundled"], optional = true }
+
+url = { version = "2", optional = true }
+sha2 = { version = "0.10", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 widestring = "1"

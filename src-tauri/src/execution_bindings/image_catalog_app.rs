@@ -248,7 +248,7 @@ pub struct ImageCandidate {
 }
 
 impl ImageCandidateRecord {
-    fn project(&self) -> ImageCandidate {
+    pub(crate) fn project(&self) -> ImageCandidate {
         ImageCandidate {
             candidate_id: self.candidate_id.clone(),
             source_id: self.source_id.clone(),
@@ -465,6 +465,49 @@ impl ImageCatalogApp {
             return Err(ImageCatalogError::DuplicateCandidate);
         }
         catalog.retain(|_, record| record.source_id != source_id);
+        catalog.append(&mut rows);
+        Ok(())
+    }
+
+    /// Insert one verified discovery page and preserve previously browsed tags.
+    pub fn merge_source(
+        &self,
+        scope: ImageCatalogScope,
+        source_id: &str,
+        submitted: &[ImageCandidateRecord],
+    ) -> Result<(), ImageCatalogError> {
+        validate_scope(&scope)?;
+        if !routing_id(source_id) || submitted.len() > MAX_CANDIDATES {
+            return Err(ImageCatalogError::InvalidCandidate);
+        }
+        let mut rows = BTreeMap::new();
+        for record in submitted {
+            if record.source_id != source_id || !record.valid() {
+                return Err(ImageCatalogError::InvalidCandidate);
+            }
+            if rows
+                .insert(record.candidate_id.clone(), record.clone())
+                .is_some()
+            {
+                return Err(ImageCatalogError::DuplicateCandidate);
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        if !state.catalogs.contains_key(&scope) && state.catalogs.len() >= MAX_SCOPES {
+            return Err(ImageCatalogError::TooManyCandidates);
+        }
+        let catalog = state.catalogs.entry(scope).or_default();
+        if rows.keys().any(|id| {
+            catalog
+                .get(id)
+                .is_some_and(|record| record.source_id != source_id)
+        }) {
+            return Err(ImageCatalogError::DuplicateCandidate);
+        }
+        let additions = rows.keys().filter(|id| !catalog.contains_key(*id)).count();
+        if catalog.len() + additions > MAX_CANDIDATES {
+            return Err(ImageCatalogError::TooManyCandidates);
+        }
         catalog.append(&mut rows);
         Ok(())
     }

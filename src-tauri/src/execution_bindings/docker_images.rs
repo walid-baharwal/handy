@@ -2,11 +2,11 @@ use super::image_source::{valid_platform, valid_repository, valid_sha256, LocalI
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 const COMMAND_DEADLINE: Duration = Duration::from_secs(5);
@@ -245,6 +245,77 @@ impl LocalDockerImages {
                 true,
             )
             .await
+    }
+
+    /// Private typed-build transport. The caller preflights the archive and
+    /// Dockerfile before using this bounded local-engine command.
+    pub(crate) async fn build_reviewed_archive(
+        &self,
+        arguments: Vec<OsString>,
+        archive: Vec<u8>,
+        private_config: &Path,
+    ) -> Result<(), DockerReadError> {
+        if !private_config.is_absolute() || !private_config.is_dir() {
+            return Err(DockerReadError::InvalidConfiguration);
+        }
+        let mut command = Command::new(&self.cli.executable);
+        command
+            .current_dir(
+                self.cli
+                    .executable
+                    .parent()
+                    .expect("absolute executable path"),
+            )
+            .env_clear()
+            .env("DOCKER_BUILDKIT", "0")
+            // Never inherit the user's Docker proxy defaults or credentials for this build.
+            .arg("--config")
+            .arg(private_config)
+            .args(["--host", &self.endpoint])
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", root);
+        }
+        tokio::time::timeout(Duration::from_secs(300), async {
+            let mut child = command.spawn().map_err(|_| DockerReadError::LaunchFailed)?;
+            let mut stdin = child.stdin.take().ok_or(DockerReadError::LaunchFailed)?;
+            let stdout = child.stdout.take().ok_or(DockerReadError::LaunchFailed)?;
+            let stderr = child.stderr.take().ok_or(DockerReadError::LaunchFailed)?;
+            let upload = async {
+                stdin
+                    .write_all(&archive)
+                    .await
+                    .map_err(|_| DockerReadError::CommandFailed)?;
+                stdin
+                    .shutdown()
+                    .await
+                    .map_err(|_| DockerReadError::CommandFailed)
+            };
+            let (_, stdout, stderr) = tokio::try_join!(
+                upload,
+                read_cli_output(Some(stdout)),
+                read_cli_output(Some(stderr)),
+            )?;
+            if stdout.len() + stderr.len() > OUTPUT_LIMIT {
+                return Err(DockerReadError::OutputLimit);
+            }
+            let status = child
+                .wait()
+                .await
+                .map_err(|_| DockerReadError::CommandFailed)?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(DockerReadError::CommandFailed)
+            }
+        })
+        .await
+        .map_err(|_| DockerReadError::Timeout)?
     }
 
     pub(crate) async fn inspect_reference(

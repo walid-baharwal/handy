@@ -3,6 +3,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { Modal } from "../../components/ui";
 import { DEFAULT_LAB_ID, formatError } from "../../lib/runtime";
 import type { HandyCommand, Operation, RuntimeEntry } from "../../types";
+import { LocalBuild } from "../execution/build";
+import { ContainerSetup } from "../execution/container";
+import { RegistrySettings } from "../execution/registries";
 import type {
   ImageArtifact,
   ImageCandidate,
@@ -50,11 +53,13 @@ export function VersionPicker({
   command,
   runtime,
   sessionId,
+  configRevision,
   onClose,
 }: {
   command: HandyCommand;
   runtime?: RuntimeEntry;
   sessionId: string;
+  configRevision: number;
   onClose: () => void;
 }) {
   const labId = runtime?.labId ?? DEFAULT_LAB_ID;
@@ -68,6 +73,7 @@ export function VersionPicker({
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [review, setReview] = useState<SwitchReview>();
+  const [setup, setSetup] = useState<"container" | "registries" | "build">();
   const canSwitch =
     runtime?.managed && runtime.status === "running" && Boolean(runtime.generationId);
   const stale =
@@ -229,6 +235,42 @@ export function VersionPicker({
     });
   }
 
+  function backToVersions() {
+    setSetup(undefined);
+    void load(appliedFilter);
+  }
+
+  if (setup === "container") {
+    return (
+      <ContainerSetup
+        serviceId={serviceId}
+        serviceName={command.name}
+        configRevision={configRevision}
+        onClose={backToVersions}
+      />
+    );
+  }
+  if (setup === "registries") {
+    return (
+      <RegistrySettings
+        scope={scope}
+        serviceName={command.name}
+        configRevision={configRevision}
+        onClose={backToVersions}
+      />
+    );
+  }
+  if (setup === "build") {
+    return (
+      <LocalBuild
+        scope={scope}
+        serviceName={command.name}
+        sessionId={sessionId}
+        onClose={backToVersions}
+      />
+    );
+  }
+
   return (
     <Modal
       title="Service versions"
@@ -330,6 +372,17 @@ export function VersionPicker({
               onClick={() => void load(appliedFilter, undefined, true)}
             >
               Refresh registries
+            </button>
+          </div>
+          <div className="manage-actions">
+            <button type="button" disabled={busy} onClick={() => setSetup("container")}>
+              Container source
+            </button>
+            <button type="button" disabled={busy} onClick={() => setSetup("registries")}>
+              Configure registries
+            </button>
+            <button type="button" disabled={busy} onClick={() => setSetup("build")}>
+              Build local image
             </button>
           </div>
           <div className="operation-row">

@@ -42,9 +42,9 @@ Include new tests in the commands CI actually runs. Currently `test:frontend` na
 ## Merge and resume
 
 - [ ] Check the real remote, working tree and branch. Fetch current `origin/main` once implementation begins. Compare the base tree and feature delta. Integrate new upstream code only when needed. Preserve existing checkpoints and unrelated edits. Never replace the branch with stale local `main`.
-- [ ] Commit tested changes in coherent units. Verify the diff contains the intended files and sanitized evidence. Have a fresh Sol Medium reviewer check the final candidate against its linked cases, compatibility, access and cleanup rules. Resolve material findings and retest affected paths.
-- [ ] Push the feature branch and open or update its PR against `main`. State the user-visible behavior, validation evidence, migrations and rollback limits. Link the relevant phase. Check the remote head SHA matches the reviewed commit. Resolve review blockers and require passing Ubuntu, Windows, Intel macOS and Apple Silicon jobs on the current revision. Do not count an old run or silently skip a failed platform.
-- [ ] Merge with a merge commit after the checks pass. Reconfirm the head before merging. Verify the intended commits are ancestors of remote `main` and monitor the post-merge workflow. If it fails, investigate and repair through a focused PR before continuing dependent work.
+- [ ] Commit changes in coherent units and verify the diff contains intended files and sanitized evidence. Run checks in PR CI rather than duplicating local builds or tests. Resolve material findings through focused follow-up work.
+- [ ] Push the feature branch and open or update its PR against `main`. State the behavior, known validation, migrations and rollback limits. Link the relevant phase and check the remote head SHA. PR CI covers Ubuntu, Windows, Intel macOS and Apple Silicon; report pending or failed checks accurately.
+- [ ] Merge with a merge commit as soon as GitHub permits, without waiting for optional PR CI and without bypassing required protections. Reconfirm the exact head before merging. Track main CI independently; investigate failures and repair them through a focused PR without blocking the next increment.
 - [ ] Update the roadmap handoff at each checkpoint. Record branch and tested SHA, cases passed/failed/unrun, evidence paths, PR, merge SHA, CI link, blocker and next unchecked item. Leave private values out. If interrupted after a push or merge, check GitHub before repeating anything.
 
 ## Recovery rules

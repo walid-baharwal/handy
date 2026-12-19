@@ -1,6 +1,8 @@
 #[cfg(feature = "core")]
 pub mod application;
 #[cfg(feature = "core")]
+pub mod approved_endpoints;
+#[cfg(feature = "core")]
 pub mod bindings;
 #[cfg(feature = "core")]
 pub mod cli;
@@ -35,7 +37,12 @@ mod store;
 #[cfg(feature = "desktop")]
 mod desktop {
     use crate::application::{
-        Action, Actor, AppError, HandyApplication, LogPage, LogRequest, Operation, OperationRequest,
+        Action, Actor, AppError, ContainerBinding, HandyApplication, LogPage, LogRequest,
+        Operation, OperationRequest,
+    };
+    use crate::approved_endpoints::{
+        EndpointObservation, EndpointView, RemoveApprovedEndpointRequest,
+        SaveApprovedEndpointRequest,
     };
     use crate::bindings::{
         BindingChangeRequest, BindingOperationRequest, BindingSwitchPreview, BindingView,
@@ -44,9 +51,16 @@ mod desktop {
         DefinitionApplied, DefinitionApplyRequest, DefinitionPreview, DefinitionTrustReview,
         DesktopServiceChange,
     };
+    use crate::execution_bindings::build_requests::{
+        ImageBuildApplyRequest, ImageBuildApprovalRequest, ImageBuildPreviewRequest,
+    };
     use crate::execution_bindings::image_catalog_app::{
-        ImageCandidatePage, ImageCatalogRequest, ImagePreviewRequest, ImageSwitchRequest,
-        ImageVersionPreview,
+        ImageCandidatePage, ImageCatalogRequest, ImageCatalogScope, ImagePreviewRequest,
+        ImageSwitchRequest, ImageVersionPreview,
+    };
+    use crate::execution_bindings::local_build::BuildReview;
+    use crate::execution_bindings::registry_discovery::{
+        ImageDiscoverRequest, ImageDiscoveryPage, RegistrySource, RegistrySourceSave,
     };
     use crate::ipc::{ConnectionStatus, LocalEndpoint};
     use crate::model::{Config, Group, HandyCommand, Project, TargetRef};
@@ -181,6 +195,105 @@ mod desktop {
         state
             .core
             .admit_image_operation(request, Actor::desktop(), restoring)
+    }
+
+    #[tauri::command]
+    fn get_desktop_container_binding(
+        service_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<serde_json::Value, AppError> {
+        let (binding, config_revision) = state.core.desktop_container_binding(&service_id)?;
+        Ok(serde_json::json!({ "binding": binding, "configRevision": config_revision }))
+    }
+
+    #[tauri::command]
+    async fn save_desktop_container_binding(
+        service_id: String,
+        binding: Option<ContainerBinding>,
+        expected_config_revision: u64,
+        state: State<'_, AppState>,
+    ) -> Result<(), AppError> {
+        state
+            .core
+            .save_container_binding(&service_id, binding, expected_config_revision)
+            .await
+    }
+
+    #[tauri::command]
+    fn list_approved_endpoints(state: State<'_, AppState>) -> Vec<EndpointView> {
+        state.core.list_approved_endpoints()
+    }
+
+    #[tauri::command]
+    fn save_approved_endpoint(
+        request: SaveApprovedEndpointRequest,
+        state: State<'_, AppState>,
+    ) -> Result<EndpointView, AppError> {
+        state.core.save_approved_endpoint(request)
+    }
+
+    #[tauri::command]
+    fn remove_approved_endpoint(
+        request: RemoveApprovedEndpointRequest,
+        state: State<'_, AppState>,
+    ) -> Result<(), AppError> {
+        state.core.remove_approved_endpoint(request)
+    }
+
+    #[tauri::command]
+    async fn observe_approved_endpoint(
+        id: String,
+        state: State<'_, AppState>,
+    ) -> Result<EndpointObservation, AppError> {
+        state.core.observe_approved_endpoint(&id).await
+    }
+
+    #[tauri::command]
+    fn list_image_registry_sources(
+        scope: ImageCatalogScope,
+        state: State<'_, AppState>,
+    ) -> Result<Vec<RegistrySource>, AppError> {
+        state.core.list_image_registry_sources(scope)
+    }
+
+    #[tauri::command]
+    fn save_image_registry_source(
+        request: RegistrySourceSave,
+        state: State<'_, AppState>,
+    ) -> Result<(), AppError> {
+        state.core.save_image_registry_source(request)
+    }
+
+    #[tauri::command]
+    async fn discover_image_candidates(
+        request: ImageDiscoverRequest,
+        state: State<'_, AppState>,
+    ) -> Result<ImageDiscoveryPage, AppError> {
+        state.core.discover_images(request).await
+    }
+
+    #[tauri::command]
+    async fn preview_local_image_build(
+        request: ImageBuildPreviewRequest,
+        state: State<'_, AppState>,
+    ) -> Result<BuildReview, AppError> {
+        state.core.preview_image_build(request).await
+    }
+
+    #[tauri::command]
+    fn approve_local_image_build(
+        request: ImageBuildApprovalRequest,
+        state: State<'_, AppState>,
+    ) -> Result<(), AppError> {
+        state.core.approve_image_build(request)
+    }
+
+    #[tauri::command]
+    fn apply_local_image_build(
+        request: ImageBuildApplyRequest,
+        state: State<'_, AppState>,
+    ) -> Result<Operation, AppError> {
+        state.core.admit_image_build(request, Actor::desktop())
     }
 
     #[tauri::command]
@@ -442,6 +555,18 @@ mod desktop {
                 refresh_image_candidates,
                 preview_image_version,
                 apply_image_version,
+                get_desktop_container_binding,
+                save_desktop_container_binding,
+                list_approved_endpoints,
+                save_approved_endpoint,
+                remove_approved_endpoint,
+                observe_approved_endpoint,
+                list_image_registry_sources,
+                save_image_registry_source,
+                discover_image_candidates,
+                preview_local_image_build,
+                approve_local_image_build,
+                apply_local_image_build,
                 preview_desktop_project,
                 preview_desktop_recipe,
                 apply_definition,

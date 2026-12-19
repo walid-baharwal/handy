@@ -160,6 +160,11 @@ pub(crate) struct PortableDefinitions {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct LocalDefinitions {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) registry_sources:
+        BTreeMap<String, Vec<crate::execution_bindings::registry_discovery::RegistrySource>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) approved_endpoints: BTreeMap<String, crate::approved_endpoints::ApprovedEndpoint>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) containers: BTreeMap<String, crate::application::ContainerBinding>,
     #[serde(default)]
     pub(crate) bindings: crate::bindings::LocalBindings,
@@ -318,6 +323,9 @@ impl DefinitionDocument {
         self.local
             .containers
             .retain(|id, _| config.commands.contains_key(id));
+        self.local
+            .registry_sources
+            .retain(|id, _| config.commands.contains_key(id));
         for command in config.commands.into_values() {
             let service = self
                 .definitions
@@ -472,6 +480,28 @@ impl DefinitionDocument {
             .any(|(id, binding)| !self.definitions.services.contains_key(id) || !binding.validate())
         {
             return Err("A local container binding has invalid image or service settings".into());
+        }
+        if self.local.approved_endpoints.len() > crate::approved_endpoints::MAX_ENDPOINTS
+            || self
+                .local
+                .approved_endpoints
+                .iter()
+                .any(|(id, endpoint)| Uuid::parse_str(id).is_err() || endpoint.validate().is_err())
+        {
+            return Err("A local endpoint approval is invalid".into());
+        }
+        if self.local.registry_sources.iter().any(|(id, sources)| {
+            !self.local.containers.contains_key(id)
+                || sources.len() > 8
+                || sources.iter().any(|source| source.validate().is_err())
+                || sources
+                    .iter()
+                    .map(|source| &source.id)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    != sources.len()
+        }) {
+            return Err("Registry sources require a valid configured container service".into());
         }
         for (id, project) in &self.definitions.projects {
             if id != &project.id || !self.definitions.binding_slots.contains(id) {

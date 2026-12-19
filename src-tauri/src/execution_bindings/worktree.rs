@@ -101,6 +101,24 @@ impl WorktreeReader {
         Ok(Self { git })
     }
 
+    pub(crate) async fn verify_exact_commit(
+        &self,
+        root: PathBuf,
+        revision: &str,
+    ) -> Result<(), WorktreeError> {
+        let canonical = canonical_directory(&root)?;
+        if canonical != root {
+            return Err(WorktreeError::PathNotApproved);
+        }
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            self.inspect(canonical, Checkout::ExactCleanCommit(revision)),
+        )
+        .await
+        .map_err(|_| WorktreeError::GitTimeout)??;
+        Ok(())
+    }
+
     async fn inspect(
         &self,
         root: PathBuf,

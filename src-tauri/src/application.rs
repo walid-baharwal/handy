@@ -1,3 +1,5 @@
+#[path = "endpoint_bridge.rs"]
+mod endpoint_bridge;
 #[path = "image_catalog_bridge.rs"]
 mod image_catalog_bridge;
 use crate::bindings::{
@@ -20,7 +22,7 @@ use crate::runtime::{
 };
 use crate::security::Environment;
 pub use image_catalog_bridge::ContainerBinding;
-use image_catalog_bridge::{DurableImageIntent, ImageOperations};
+use image_catalog_bridge::{DurableBuildIntent, DurableImageIntent, ImageOperations};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -90,6 +92,7 @@ pub struct OperationRequest {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {
+    Build,
     Start,
     Stop,
     Restart,
@@ -110,6 +113,8 @@ struct OriginalIntent {
     binding: Option<BindingOperationRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image: Option<DurableImageIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build: Option<DurableBuildIntent>,
 }
 
 impl OriginalIntent {
@@ -123,6 +128,7 @@ impl OriginalIntent {
             lab_id: lab_id.into(),
             binding: None,
             image: None,
+            build: None,
         }
     }
 }
@@ -166,6 +172,8 @@ pub struct Operation {
     pub durable_state: Option<String>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub durable_result_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_artifact: Option<crate::execution_bindings::local_build::BuildArtifact>,
 }
 
 impl Operation {
@@ -388,6 +396,7 @@ pub struct LogPage {
 pub struct HandyApplication {
     data: Mutex<Data>,
     store: DefinitionStore,
+    profile_directory: PathBuf,
     pub runtime: Arc<RuntimeManager>,
     pub changes: Arc<Changes>,
     gate: AsyncMutex<()>,
@@ -444,6 +453,7 @@ impl HandyApplication {
                 fixture_labs: BTreeSet::new(),
             }),
             store,
+            profile_directory: directory,
             runtime,
             changes,
             gate: AsyncMutex::new(()),
@@ -1093,7 +1103,7 @@ impl HandyApplication {
                     (ids, None)
                 }
             }
-            Action::Switch | Action::Restart => {
+            Action::Build | Action::Switch | Action::Restart => {
                 return Err(binding_error(
                     "INVALID_ARGUMENTS",
                     "Use the scoped instance replacement request",
@@ -1128,6 +1138,7 @@ impl HandyApplication {
             original_intent: Some(intent),
             durable_state: None,
             durable_result_count: None,
+            build_artifact: None,
         };
         self.admit_operation(&mut data, operation, new_activation)
     }
@@ -1215,6 +1226,10 @@ impl HandyApplication {
             self.checkpoint(&mut data, &operation);
             data.config.clone()
         };
+        if operation.action == Action::Build {
+            self.execute_build_operation(&mut operation).await;
+            return;
+        }
         if let Some(image) = operation
             .original_intent
             .as_ref()
@@ -2076,6 +2091,7 @@ impl HandyApplication {
             error: None,
             durable_state: None,
             durable_result_count: None,
+            build_artifact: None,
             original_intent: Some(OriginalIntent {
                 version: 1,
                 action,
@@ -2085,6 +2101,7 @@ impl HandyApplication {
                 lab_id: key.lab_id().into(),
                 binding: Some(request.clone()),
                 image: None,
+                build: None,
             }),
         };
         let receipt = self.admit_operation(&mut data, operation, None)?;

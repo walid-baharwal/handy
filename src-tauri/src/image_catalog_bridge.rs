@@ -6,6 +6,12 @@ use crate::execution_bindings::image_catalog_app::{
     ImageCatalogError, ImageCatalogRequest, ImageCatalogScope, ImageEvidence, ImagePreviewRequest,
     ImageSwitchIntent, ImageSwitchRequest, ImageVersionPreview, ImageVersionRecord,
 };
+use crate::execution_bindings::image_source::{BuildInputs, ExactLocalBuild};
+use crate::execution_bindings::registry_discovery::{
+    self, ImageDiscoverRequest, ImageDiscoveryPage, RegistryError, RegistrySource,
+    RegistrySourceSave,
+};
+use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -43,6 +49,10 @@ pub(super) struct ImageOperations {
     catalog: ImageCatalogApp,
     engines: std::collections::HashMap<ContainerBindingKey, Arc<LocalDockerImages>>,
     versions: BTreeMap<ImageCatalogScope, ImageVersionRecord>,
+    trusted_builds: BTreeMap<ImageCatalogScope, Vec<ImageArtifactRef>>,
+    build_previews: BTreeMap<String, PendingBuild>,
+    approved_builds: BTreeMap<String, ApprovedBuildOperation>,
+    queued_builds: BTreeMap<String, ApprovedBuildOperation>,
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -346,6 +356,13 @@ impl HandyApplication {
         {
             return Err(image_error(ImageCatalogError::StalePreview));
         }
+        let build_records = data
+            .image_operations
+            .trusted_builds
+            .get(&scope)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let builds = matching_builds(build_records, &artifact);
         data.image_operations
             .catalog
             .preview(
@@ -359,7 +376,7 @@ impl HandyApplication {
                     versions: &versions,
                 },
                 &cache.views(),
-                &[],
+                &builds,
             )
             .map_err(image_error)
     }
@@ -444,6 +461,7 @@ impl HandyApplication {
             error: None,
             durable_state: None,
             durable_result_count: None,
+            build_artifact: None,
             original_intent: Some(OriginalIntent {
                 version: 1,
                 action: Action::Switch,
@@ -452,6 +470,7 @@ impl HandyApplication {
                 expected_session_id: request.expected_session_id,
                 lab_id: scope.lab_id,
                 binding: None,
+                build: None,
                 image: Some(DurableImageIntent {
                     preview_id: request.preview_id,
                     intent,
@@ -479,7 +498,7 @@ impl HandyApplication {
             (binding, selected)
         };
         Some(
-            self.prepare_image_artifact(&binding, &selected, false)
+            self.prepare_image_artifact(&scope, &binding, &selected, false)
                 .await
                 .map(|(engine, prepared)| (engine, prepared, selected)),
         )
@@ -487,6 +506,7 @@ impl HandyApplication {
 
     async fn prepare_image_artifact(
         &self,
+        scope: &ImageCatalogScope,
         binding: &ContainerBinding,
         artifact: &ImageArtifactRef,
         pull: bool,
@@ -494,8 +514,18 @@ impl HandyApplication {
         let engine = self.local_container_engine(binding).await?;
         let observed = observe_image(&engine, artifact).await?;
         let cache = SelectorCache::new(&observed);
+        let records = self
+            .data
+            .lock()
+            .unwrap()
+            .image_operations
+            .trusted_builds
+            .get(scope)
+            .cloned()
+            .unwrap_or_default();
+        let builds = matching_builds(&records, artifact);
         let prepared = DockerLifecycle::new(&engine)
-            .prepare(artifact.selection(pull), &cache, &[])
+            .prepare(artifact.selection(pull), &cache, &builds)
             .await
             .map_err(|_| {
                 AppError::new(
@@ -555,6 +585,23 @@ async fn observe_image(
 }
 
 impl HandyApplication {
+    pub fn desktop_container_binding(
+        &self,
+        service_id: &str,
+    ) -> Result<(Option<ContainerBinding>, u64), AppError> {
+        let data = self.data.lock().unwrap();
+        if !data.config.commands.contains_key(service_id) {
+            return Err(AppError::new(
+                "TARGET_NOT_FOUND",
+                "The service is unavailable",
+            ));
+        }
+        Ok((
+            data.definitions.local.containers.get(service_id).cloned(),
+            data.config_revision,
+        ))
+    }
+
     /// Machine-local desktop setting. Do not expose this through automation.
     pub async fn save_container_binding(
         &self,
@@ -612,6 +659,7 @@ impl HandyApplication {
             next.local.containers.insert(service_id.into(), binding);
         } else {
             next.local.containers.remove(service_id);
+            next.local.registry_sources.remove(service_id);
         }
         self.require_edit_safe(&data, &next)?;
         next.revision = next.revision.saturating_add(1);
@@ -727,7 +775,12 @@ impl HandyApplication {
             ));
         }
         let (engine, prepared) = self
-            .prepare_image_artifact(&binding, &intent.artifact, intent.pull_requested)
+            .prepare_image_artifact(
+                &intent.scope,
+                &binding,
+                &intent.artifact,
+                intent.pull_requested,
+            )
             .await?;
         if !self
             .runtime
@@ -774,5 +827,534 @@ impl HandyApplication {
             "REPLACEMENT_FAILED",
             "The replacement failed and the previous image could not be restored",
         ))
+    }
+}
+
+fn matching_builds<'a>(
+    records: &'a [ImageArtifactRef],
+    artifact: &ImageArtifactRef,
+) -> Vec<ExactLocalBuild<'a>> {
+    records
+        .iter()
+        .filter(|record| *record == artifact)
+        .filter_map(|record| match record {
+            ImageArtifactRef::Local {
+                image_id,
+                platform,
+                exact_build: Some(input),
+            } => Some(ExactLocalBuild {
+                image_id,
+                inputs: BuildInputs {
+                    revision: &input.revision,
+                    recipe_digest: &input.recipe_digest,
+                    platform,
+                },
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn registry_error(error: RegistryError) -> AppError {
+    use RegistryError::*;
+    let (code, message) = match error {
+        InvalidSource => ("INVALID_REGISTRY_SOURCE", "Choose a valid HTTPS registry repository and local HTTPS executable"),
+        InvalidFilter => ("INVALID_FILTER", "Use an exact commit, pull request, or registry tag"),
+        Transport | Timeout | BadStatus => ("REGISTRY_UNAVAILABLE", "The approved registry did not return a usable response"),
+        Unauthorized => ("REGISTRY_ACCESS_DENIED", "The registry requires unsupported authentication or returned an unapproved token origin"),
+        InvalidResponse | DigestMismatch => ("IMAGE_PROVENANCE_INVALID", "The requested registry manifest could not be verified"),
+        PlatformUnavailable | AmbiguousPlatform => ("IMAGE_PLATFORM_UNAVAILABLE", "The registry did not provide exactly one matching platform"),
+        AmbiguousRevision => ("IMAGE_REVISION_AMBIGUOUS", "The exact revision has conflicting evidence or more than one immutable image"),
+        IncompleteRevisionScan => ("IMAGE_DISCOVERY_LIMIT", "Narrow exact revision discovery to an explicit tag and retry"),
+    };
+    AppError::new(code, message)
+}
+
+impl HandyApplication {
+    /// Machine-local registry details are shown only in desktop settings.
+    pub fn list_image_registry_sources(
+        &self,
+        scope: ImageCatalogScope,
+    ) -> Result<Vec<RegistrySource>, AppError> {
+        let data = self.data.lock().unwrap();
+        scope_binding(&data, &scope)?;
+        Ok(data
+            .definitions
+            .local
+            .registry_sources
+            .get(&scope.service_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub fn save_image_registry_source(&self, request: RegistrySourceSave) -> Result<(), AppError> {
+        let mut data = self.data.lock().unwrap();
+        self.reconcile_definition_commit(&mut data)?;
+        self.check_definition_revision(&data, request.expected_config_revision)?;
+        let binding = scope_binding(&data, &request.scope)?;
+        request.source.validate().map_err(registry_error)?;
+        if ["configured", "local-cache", "local-build"].contains(&request.source.id.as_str())
+            || binding
+                .candidates
+                .iter()
+                .any(|candidate| candidate.source_id == request.source.id)
+        {
+            return Err(registry_error(RegistryError::InvalidSource));
+        }
+        let mut next = data.definitions.clone();
+        let sources = next
+            .local
+            .registry_sources
+            .entry(request.scope.service_id.clone())
+            .or_default();
+        if let Some(existing) = sources
+            .iter_mut()
+            .find(|source| source.id == request.source.id)
+        {
+            *existing = request.source;
+        } else {
+            if sources.len() >= 8 {
+                return Err(registry_error(RegistryError::InvalidSource));
+            }
+            sources.push(request.source);
+        }
+        self.require_edit_safe(&data, &next)?;
+        next.revision = next.revision.saturating_add(1);
+        self.commit_definitions(&mut data, next, None)?;
+        data.image_operations
+            .catalog
+            .remove_service(&request.scope.service_id);
+        Ok(())
+    }
+
+    pub async fn discover_images(
+        &self,
+        request: ImageDiscoverRequest,
+    ) -> Result<ImageDiscoveryPage, AppError> {
+        let source = {
+            let data = self.data.lock().unwrap();
+            scope_binding(&data, &request.scope)?;
+            data.definitions
+                .local
+                .registry_sources
+                .get(&request.scope.service_id)
+                .and_then(|sources| sources.iter().find(|source| source.id == request.source_id))
+                .cloned()
+                .ok_or_else(|| {
+                    AppError::new(
+                        "TARGET_NOT_FOUND",
+                        "The approved registry source is unavailable",
+                    )
+                })?
+        };
+        let discovered = registry_discovery::discover(&source, &request)
+            .await
+            .map_err(registry_error)?;
+        let data = self.data.lock().unwrap();
+        scope_binding(&data, &request.scope)?;
+        if !data
+            .definitions
+            .local
+            .registry_sources
+            .get(&request.scope.service_id)
+            .is_some_and(|sources| sources.contains(&source))
+        {
+            return Err(image_error(ImageCatalogError::StalePreview));
+        }
+        data.image_operations
+            .catalog
+            .merge_source(request.scope.clone(), &source.id, &discovered.records)
+            .map_err(image_error)?;
+        let revisions = versions(&data, &request.scope);
+        Ok(ImageDiscoveryPage {
+            page: ImageCandidatePage {
+                candidates: discovered
+                    .records
+                    .iter()
+                    .map(ImageCandidateRecord::project)
+                    .collect(),
+                next_cursor: None,
+                current: revisions.current.as_ref().map(ImageArtifactRef::project),
+                previous: revisions.previous.as_ref().map(ImageArtifactRef::project),
+            },
+            next_tag: discovered.next_tag,
+        })
+    }
+
+    /// Call only from the verified local builder after inspecting the produced
+    /// immutable image. An external candidate record cannot grant this proof.
+    pub(crate) fn record_trusted_image_build(
+        &self,
+        scope: ImageCatalogScope,
+        image_id: String,
+        revision: String,
+        recipe_digest: String,
+        platform: String,
+    ) -> Result<crate::execution_bindings::image_catalog_app::ImageCandidate, AppError> {
+        use crate::execution_bindings::image_catalog_app::ExactBuildInputs;
+        let artifact = ImageArtifactRef::Local {
+            image_id: image_id.clone(),
+            platform,
+            exact_build: Some(ExactBuildInputs {
+                revision: revision.clone(),
+                recipe_digest: recipe_digest.clone(),
+            }),
+        };
+        let candidate = ImageCandidateRecord {
+            candidate_id: format!(
+                "build-{:x}",
+                Sha256::digest(format!("{image_id}:{revision}:{recipe_digest}").as_bytes())
+            ),
+            source_id: "local-build".into(),
+            pull_request: None,
+            commit: Some(revision),
+            tag: None,
+            recorded_at: timestamp_millis(),
+            evidence: ImageEvidence::ExactLocalBuild,
+            artifact: Some(artifact.clone()),
+        };
+        let mut data = self.data.lock().unwrap();
+        scope_binding(&data, &scope)?;
+        let current = data.image_operations.trusted_builds.get(&scope);
+        if current.is_some_and(|records| records.len() >= 200 && !records.contains(&artifact)) {
+            return Err(image_error(ImageCatalogError::TooManyCandidates));
+        }
+        data.image_operations
+            .catalog
+            .merge_source(
+                scope.clone(),
+                "local-build",
+                std::slice::from_ref(&candidate),
+            )
+            .map_err(image_error)?;
+        let builds = data
+            .image_operations
+            .trusted_builds
+            .entry(scope)
+            .or_default();
+        if !builds.contains(&artifact) {
+            builds.push(artifact);
+        }
+        Ok(candidate.project())
+    }
+}
+
+use crate::execution_bindings::build_requests::{
+    ImageBuildApplyRequest, ImageBuildApprovalRequest, ImageBuildPreviewRequest,
+};
+use crate::execution_bindings::local_build::{
+    self, ApprovedBuild, ApprovedBuildSource, BuildPreview, BuildReview, LocalBuildError,
+};
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DurableBuildIntent {
+    request: ImageBuildApplyRequest,
+    scope: ImageCatalogScope,
+}
+
+struct PendingBuild {
+    preview: BuildPreview,
+    inputs: BuildOperationInputs,
+}
+
+struct ApprovedBuildOperation {
+    approval: ApprovedBuild,
+    inputs: BuildOperationInputs,
+}
+
+struct BuildOperationInputs {
+    scope: ImageCatalogScope,
+    binding_id: String,
+    recipe_digest: String,
+    config_revision: u64,
+    expires: Instant,
+}
+
+fn build_error(error: LocalBuildError) -> AppError {
+    use LocalBuildError::*;
+    let (code, message) = match error {
+        InvalidRecipe | UnsupportedDockerfile | UnsupportedCredentials => (
+            "BUILD_RECIPE_UNSUPPORTED",
+            "Use a bounded, credential-free offline build with an approved scratch-only Dockerfile",
+        ),
+        UnapprovedSource | Worktree(_) | ArchiveUnavailable | SourceChanged => (
+            "BUILD_SOURCE_UNVERIFIED",
+            "Select an approved clean worktree at the exact commit",
+        ),
+        ApprovalExpired | ApprovalChanged => (
+            "BUILD_APPROVAL_REQUIRED",
+            "Approve a fresh preview in the desktop settings",
+        ),
+        ArchiveTooLarge | InvalidArchive => (
+            "BUILD_ARCHIVE_INVALID",
+            "The approved commit cannot be packaged within the build limits",
+        ),
+        PrivateStorageUnavailable | BuildOutcomeUnconfirmed(_) | ImageUnverified => (
+            "BUILD_FAILED",
+            "The local engine did not return a verified immutable build image",
+        ),
+    };
+    AppError::new(code, message)
+}
+
+impl HandyApplication {
+    fn approved_build_source(
+        &self,
+        data: &Data,
+        scope: &ImageCatalogScope,
+        binding_id: &str,
+    ) -> Result<(ContainerBinding, ApprovedBuildSource), AppError> {
+        let container = scope_binding(data, scope)?;
+        let service = &data.definitions.definitions.services[&scope.service_id];
+        let source = data
+            .definitions
+            .local
+            .bindings
+            .worktrees
+            .get(binding_id)
+            .filter(|binding| binding.slot == service.root_slot)
+            .ok_or_else(|| build_error(LocalBuildError::UnapprovedSource))?;
+        let approved = data
+            .definitions
+            .local
+            .approved_roots
+            .get(&service.root_slot)
+            .ok_or_else(|| build_error(LocalBuildError::UnapprovedSource))?;
+        let root = source
+            .root
+            .canonicalize()
+            .map_err(|_| build_error(LocalBuildError::UnapprovedSource))?;
+        if !root.starts_with(approved) {
+            return Err(build_error(LocalBuildError::UnapprovedSource));
+        }
+        let local =
+            ApprovedBuildSource::new(root, source.git.clone(), self.profile_directory.clone())
+                .map_err(build_error)?;
+        Ok((container, local))
+    }
+
+    pub async fn preview_image_build(
+        &self,
+        request: ImageBuildPreviewRequest,
+    ) -> Result<BuildReview, AppError> {
+        if request.expected_session_id != self.changes.session_id {
+            return Err(image_error(ImageCatalogError::SessionChanged));
+        }
+        let (binding, source, config_revision) = {
+            let data = self.data.lock().unwrap();
+            let (binding, source) =
+                self.approved_build_source(&data, &request.scope, &request.binding_id)?;
+            (binding, source, data.config_revision)
+        };
+        let engine = self.local_container_engine(&binding).await?;
+        let preview = local_build::preview(&source, &engine, request.recipe, config_revision)
+            .await
+            .map_err(build_error)?;
+        let result = preview.review().clone();
+        let mut data = self.data.lock().unwrap();
+        self.check_definition_revision(&data, config_revision)?;
+        let now = Instant::now();
+        data.image_operations
+            .build_previews
+            .retain(|_, build| build.inputs.expires > now);
+        data.image_operations
+            .approved_builds
+            .retain(|_, build| build.inputs.expires > now);
+        if data.image_operations.build_previews.len() + data.image_operations.approved_builds.len()
+            >= 32
+        {
+            return Err(image_error(ImageCatalogError::TooManyPreviews));
+        }
+        data.image_operations.build_previews.insert(
+            result.preview_id.clone(),
+            PendingBuild {
+                preview,
+                inputs: BuildOperationInputs {
+                    scope: request.scope,
+                    binding_id: request.binding_id,
+                    recipe_digest: result.recipe_digest.clone(),
+                    config_revision,
+                    expires: now + std::time::Duration::from_secs(600),
+                },
+            },
+        );
+        Ok(result)
+    }
+
+    /// Desktop-only authorization. The automation endpoint can preview and
+    /// apply an authorized input, but it never grants build approval.
+    pub fn approve_image_build(&self, request: ImageBuildApprovalRequest) -> Result<(), AppError> {
+        if request.expected_session_id != self.changes.session_id {
+            return Err(image_error(ImageCatalogError::SessionChanged));
+        }
+        let mut data = self.data.lock().unwrap();
+        let row = data
+            .image_operations
+            .build_previews
+            .remove(&request.preview_id)
+            .ok_or_else(|| build_error(LocalBuildError::ApprovalExpired))?;
+        let approval = row
+            .preview
+            .approve(
+                &request.preview_id,
+                &request.recipe_digest,
+                data.config_revision,
+            )
+            .map_err(build_error)?;
+        data.image_operations.approved_builds.insert(
+            request.preview_id,
+            ApprovedBuildOperation {
+                approval,
+                inputs: row.inputs,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn admit_image_build(
+        &self,
+        mut request: ImageBuildApplyRequest,
+        actor: Actor,
+    ) -> Result<Operation, AppError> {
+        request.request_id = Uuid::parse_str(&request.request_id)
+            .map_err(|_| AppError::new("INVALID_REQUEST_ID", "requestId must be a UUID"))?
+            .to_string();
+        let mut data = self.data.lock().unwrap();
+        if let Some(operation) = data.operation_by_request(&request.request_id)? {
+            if operation
+                .original_intent
+                .as_ref()
+                .and_then(|intent| intent.build.as_ref())
+                .is_some_and(|intent| intent.request == request)
+            {
+                return Ok(operation);
+            }
+            return Err(AppError::new(
+                "IDEMPOTENCY_CONFLICT",
+                "This request key already identifies a different operation",
+            ));
+        }
+        if request.expected_session_id != self.changes.session_id {
+            return Err(image_error(ImageCatalogError::SessionChanged));
+        }
+        self.reconcile_definition_commit(&mut data)?;
+        data.flush_receipts()
+            .map_err(|message| AppError::new("RECEIPT_WRITE_FAILED", message))?;
+        if data.closing
+            || !data.image_operations.queued_builds.is_empty()
+            || data.operations.values().any(|operation| {
+                operation.action == Action::Build && Data::active_operation(operation)
+            })
+        {
+            return Err(AppError::new(
+                "RUNTIME_BUSY",
+                "Another local image build is active",
+            ));
+        }
+        let pending = data
+            .image_operations
+            .approved_builds
+            .get(&request.preview_id)
+            .filter(|build| {
+                build.inputs.expires > Instant::now()
+                    && build.inputs.config_revision == data.config_revision
+                    && build.inputs.recipe_digest == request.recipe_digest
+            })
+            .ok_or_else(|| build_error(LocalBuildError::ApprovalExpired))?;
+        let scope = pending.inputs.scope.clone();
+        let target = Some(TargetRef {
+            kind: TargetKind::Command,
+            id: scope.service_id.clone(),
+        });
+        let operation = Operation {
+            id: Uuid::new_v4().to_string(),
+            request_id: request.request_id.clone(),
+            runtime_session_id: self.changes.session_id.clone(),
+            lab_id: scope.lab_id.clone(),
+            action: Action::Build,
+            target: target.clone(),
+            activation_id: None,
+            actor,
+            state: "queued".into(),
+            created_at: timestamp_millis(),
+            service_ids: vec![scope.service_id.clone()],
+            results: Vec::new(),
+            error: None,
+            durable_state: None,
+            durable_result_count: None,
+            build_artifact: None,
+            original_intent: Some(OriginalIntent {
+                version: 1,
+                action: Action::Build,
+                target,
+                activation_id: None,
+                expected_session_id: request.expected_session_id.clone(),
+                lab_id: scope.lab_id.clone(),
+                binding: None,
+                image: None,
+                build: Some(DurableBuildIntent {
+                    request: request.clone(),
+                    scope,
+                }),
+            }),
+        };
+        let receipt = self.admit_operation(&mut data, operation, None)?;
+        let approved = data
+            .image_operations
+            .approved_builds
+            .remove(&request.preview_id)
+            .unwrap();
+        data.image_operations
+            .queued_builds
+            .insert(request.request_id, approved);
+        Ok(receipt)
+    }
+
+    pub(super) async fn execute_build_operation(&self, operation: &mut Operation) {
+        let authorized = self
+            .data
+            .lock()
+            .unwrap()
+            .image_operations
+            .queued_builds
+            .remove(&operation.request_id)
+            .ok_or_else(|| build_error(LocalBuildError::ApprovalExpired));
+        let result = async {
+            let authorized = authorized?;
+            let (binding, source, revision) = {
+                let data = self.data.lock().unwrap();
+                let (binding, source) = self.approved_build_source(
+                    &data,
+                    &authorized.inputs.scope,
+                    &authorized.inputs.binding_id,
+                )?;
+                (binding, source, data.config_revision)
+            };
+            let engine = self.local_container_engine(&binding).await?;
+            let artifact = local_build::execute(&source, &engine, authorized.approval, revision)
+                .await
+                .map_err(build_error)?;
+            self.record_trusted_image_build(
+                authorized.inputs.scope,
+                artifact.image_id.clone(),
+                artifact.revision.clone(),
+                artifact.recipe_digest.clone(),
+                artifact.platform.clone(),
+            )?;
+            Ok::<_, AppError>(artifact)
+        }
+        .await;
+        match result {
+            Ok(artifact) => {
+                operation.state = "succeeded".into();
+                operation.build_artifact = Some(artifact);
+            }
+            Err(error) => {
+                operation.state = "failed".into();
+                operation.error = Some(error);
+            }
+        }
+        self.checkpoint(&mut self.data.lock().unwrap(), operation);
     }
 }
