@@ -337,8 +337,10 @@ impl HandyMcp {
                 "handy_launch_plan" => {
                     let options: LaunchPlanArgs = typed_input(arguments)?;
                     let lab = options.lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID);
-                    let graph = self.app.preview_launch_plan(&options.target, lab).map_err(
-                        |mut error| {
+                    let graph = self
+                        .app
+                        .preview_launch_plan_details(&options.target, lab)
+                        .map_err(|mut error| {
                             if error.code == "DEPENDENCY_GRAPH_INVALID" {
                                 error.message =
                                     "The proposed start was blocked during dependency preflight"
@@ -347,8 +349,7 @@ impl HandyMcp {
                                 error.message = self.app.runtime.environment.redact(&error.message);
                             }
                             error
-                        },
-                    )?;
+                        })?;
                     let mut result = json!({"sessionId":self.app.changes.session_id,"data":{"labId":lab,"target":options.target,"graph":graph}});
                     self.app.runtime.environment.project_agent(&mut result);
                     result

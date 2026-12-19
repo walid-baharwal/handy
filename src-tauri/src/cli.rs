@@ -1145,6 +1145,7 @@ impl Failure {
             | "INVALID_CURSOR"
             | "LOG_BUDGET_TOO_SMALL"
             | "DEPENDENCY_GRAPH_INVALID"
+            | "DEPENDENCY_CYCLE"
             | "UNSUPPORTED_FILTER" => 2,
             "READINESS_UNDEFINED" => 5,
             "ACCESS_REVOKED"

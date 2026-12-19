@@ -3,7 +3,15 @@ import { invoke } from "@tauri-apps/api/core";
 import { Modal } from "../../components/ui";
 import { formatError } from "../../lib/runtime";
 import type { Config, Group } from "../../types";
-import type { GraphPlan, ReadinessNodeResult } from "./types";
+import type { GraphPlan, PlannedAcquisition, ReadinessNodeResult } from "./types";
+
+const acquisitionLabels: Record<PlannedAcquisition["action"], string> = {
+  launch: "Launch a new generation",
+  checkExisting: "Check the existing instance for reuse",
+  waitForAdmission: "Wait for an earlier admission",
+  observeRemote: "Observe the approved remote endpoint",
+  cleanupRequired: "Release outstanding cleanup before launching",
+};
 
 export function LaunchPlan({
   recipe,
@@ -37,6 +45,7 @@ export function LaunchPlan({
   }, [recipe.id, labId]);
 
   const serviceName = (id: string) => config.commands[id]?.name ?? id;
+  const acquisitions = new Map(plan?.acquisitions?.map((item) => [item.serviceId, item] as const));
   return (
     <Modal title="Recipe launch plan" subtitle={recipe.name} onClose={onClose} wide>
       <form onSubmit={(event) => event.preventDefault()}>
@@ -53,6 +62,7 @@ export function LaunchPlan({
               <ol>
                 {plan.startOrder.map((id) => {
                   const node = plan.nodes[id];
+                  const acquisition = acquisitions.get(id);
                   return (
                     <li key={id} className="operation-row">
                       <strong>{serviceName(id)}</strong>
@@ -60,6 +70,10 @@ export function LaunchPlan({
                         <small>
                           {node.kind} · instance {node.instanceId}
                         </small>
+                      )}
+                      {acquisition && <small>{acquisitionLabels[acquisition.action]}</small>}
+                      {acquisition?.current && (
+                        <small>Current generation {acquisition.current.generationId}</small>
                       )}
                       {plan.edges
                         .filter((edge) => edge.serviceId === id)
