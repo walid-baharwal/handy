@@ -11,6 +11,12 @@ pub use lab_application::{
 mod endpoint_bridge;
 #[path = "image_catalog_bridge.rs"]
 mod image_catalog_bridge;
+#[path = "portable_application_export.rs"]
+mod portable_application_export;
+#[path = "portable_application_import.rs"]
+mod portable_application_import;
+#[path = "portable_bindings_application.rs"]
+mod portable_bindings_application;
 #[path = "readiness_application.rs"]
 mod readiness_application;
 use crate::bindings::{
@@ -302,6 +308,7 @@ struct Data {
     binding_operations: BTreeMap<String, PendingBinding>,
     binding_overrides: std::collections::HashMap<InstanceKey, String>,
     previews: BTreeMap<String, PendingDefinitionPreview>,
+    portable_import_previews: BTreeMap<String, portable_application_import::PendingPortableImport>,
     unconfirmed_definitions: Option<(DefinitionDocument, Option<String>)>,
     receipts: ReceiptStore,
     operations: BTreeMap<String, Operation>,
@@ -391,6 +398,8 @@ pub struct Snapshot {
     pub operations: Vec<Operation>,
     pub startup_warning: Option<String>,
     pub pending_trust_service_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_service_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -482,6 +491,7 @@ impl HandyApplication {
                 binding_operations: BTreeMap::new(),
                 binding_overrides: std::collections::HashMap::new(),
                 previews: BTreeMap::new(),
+                portable_import_previews: BTreeMap::new(),
                 unconfirmed_definitions: None,
                 receipts,
                 operations: BTreeMap::new(),
@@ -735,7 +745,7 @@ impl HandyApplication {
             .iter()
             .filter_map(|(id, record)| match &record.execution {
                 LocalExecution::Process(execution) => Some((id.clone(), execution.clone())),
-                LocalExecution::Legacy { .. } => None,
+                LocalExecution::Legacy { .. } | LocalExecution::Unresolved => None,
             })
             .collect();
         Ok((
@@ -837,8 +847,24 @@ impl HandyApplication {
                 .local
                 .execution
                 .iter()
-                .filter(|(_, record)| !record.approved())
+                .filter(|(_, record)| {
+                    !record.approved() && !matches!(record.execution, LocalExecution::Unresolved)
+                })
                 .map(|(id, _)| id.clone())
+                .collect(),
+            unresolved_service_ids: data
+                .definitions
+                .local
+                .portable_services
+                .keys()
+                .filter(|id| {
+                    !data.definitions.portable_runtime_kind_valid(id)
+                        || !data
+                            .definitions
+                            .missing_bindings(&data.definitions.definitions.services[*id])
+                            .is_empty()
+                })
+                .cloned()
                 .collect(),
         }
     }
@@ -1108,13 +1134,34 @@ impl HandyApplication {
                     ));
                 }
                 for id in &ids {
+                    let service = &data.definitions.definitions.services[id];
+                    let selected_worktree = (target.kind == TargetKind::Group)
+                        .then(|| data.definitions.local.bindings.recipes.get(&target.id))
+                        .flatten()
+                        .and_then(|bindings| bindings.get(&service.root_slot))
+                        .or_else(|| data.definitions.local.bindings.services.get(id))
+                        .map(String::as_str);
+                    let imported = data.definitions.local.portable_services.contains_key(id);
+                    if imported && graph.is_some() {
+                        // Readiness planning checked the exact scope, including isolated lab bindings.
+                        continue;
+                    }
+                    if !data
+                        .definitions
+                        .portable_launch_bindings_ready(id, selected_worktree, None)
+                    {
+                        return Err(AppError::new(
+                            "BINDING_UNRESOLVED",
+                            "Connect this service to the local resources required by its imported definition",
+                        ));
+                    }
                     if graph.as_ref().is_some_and(|graph| {
                         graph.nodes[id].kind == crate::dependency_graph::NodeKind::Remote
                     }) {
                         continue;
                     }
                     let record = &data.definitions.local.execution[id];
-                    if !record.approved() {
+                    if !record.approved() && !data.definitions.portable_launch_approved(id) {
                         return Err(AppError::new(
                             "EXECUTION_UNAPPROVED",
                             "Review pending service execution settings in Handy before starting",
@@ -2561,7 +2608,7 @@ impl HandyApplication {
             }
             config.commands.insert(command.id.clone(), command);
         }
-        config.validate()?;
+        data.definitions.validate_compatibility(&config)?;
         let revision = data.config_revision + 1;
         let mut next = data.definitions.clone();
         next.sync_desktop_config(config, revision);
@@ -2666,6 +2713,12 @@ impl HandyApplication {
             return Err(AppError::new(
                 "CONFIG_CONFLICT",
                 "Execution settings changed; review the new revision",
+            ));
+        }
+        if matches!(record.execution, LocalExecution::Unresolved) {
+            return Err(AppError::new(
+                "BINDING_UNRESOLVED",
+                "Provide local launch settings before approving execution",
             ));
         }
         if !record.approved() {
@@ -2816,6 +2869,13 @@ impl HandyApplication {
             "INVALID_SESSION_ID",
             "expectedSessionId must be a UUID",
         )?;
+        if data
+            .definitions
+            .portable_import_requests
+            .contains_key(&request.request_id)
+        {
+            return Err(portable_application_import::portable_request_conflict());
+        }
         if let Some(record) = data.definitions.applied_requests.get(&request.request_id) {
             return if record.intent == request {
                 Ok(record.result.clone())
@@ -3227,7 +3287,8 @@ fn execution_changed(old: &DefinitionDocument, next: &DefinitionDocument, id: &s
     }
     let old_service = old.definitions.services.get(id);
     let next_service = next.definitions.services.get(id);
-    old.definitions.readiness.get(id) != next.definitions.readiness.get(id)
+    old.portable_settings_changed(next, id)
+        || old.definitions.readiness.get(id) != next.definitions.readiness.get(id)
         || old.local.execution.get(id) != next.local.execution.get(id)
         || old_service
             .zip(next_service)

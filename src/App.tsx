@@ -12,6 +12,9 @@ import { ReadinessSettings } from "./features/readiness/settings";
 import { RunningView } from "./features/running";
 import { LabSettings } from "./features/labs/settings";
 import type { LabRecord } from "./features/labs/types";
+import { ExportPortable, ImportPortable } from "./features/portability";
+import { PortableBindingSettings } from "./features/portability/bindings";
+import type { PortableTarget } from "./features/portability/types";
 import {
   appendBoundedLogs,
   DEFAULT_LAB_ID,
@@ -62,12 +65,16 @@ export default function App() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [projectEditor, setProjectEditor] = useState<Project | "new" | null>(null);
   const [groupEditor, setGroupEditor] = useState<Group | "new" | null>(null);
+  const [exportTarget, setExportTarget] = useState<PortableTarget | null>(null);
+  const [importingPortable, setImportingPortable] = useState(false);
+  const [portableBindingService, setPortableBindingService] = useState<string | null>(null);
   const [trustReview, setTrustReview] = useState<string | null>(null);
   const [bindingServiceId, setBindingServiceId] = useState<string | null>(null);
   const [versionServiceId, setVersionServiceId] = useState<string | null>(null);
   const [readinessServiceId, setReadinessServiceId] = useState<string | null>(null);
   const [plannedRecipe, setPlannedRecipe] = useState<Group | null>(null);
   const [endpointSettings, setEndpointSettings] = useState(false);
+  const [unresolvedServices, setUnresolvedServices] = useState<ReadonlySet<string>>(new Set());
   const [pendingTrust, setPendingTrust] = useState<ReadonlySet<string>>(new Set());
   const [selectedLog, setSelectedLog] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -135,6 +142,7 @@ export default function App() {
         setConfig(snapshot.config);
         setDesktopExecutions(snapshot.desktopExecutions ?? {});
         setPendingTrust(new Set(snapshot.pendingTrustServiceIds));
+        setUnresolvedServices(new Set(snapshot.unresolvedServiceIds));
         setRuntime(snapshot.runtime);
         setActivations(
           snapshot.activations.filter(
@@ -523,9 +531,12 @@ export default function App() {
               setProjectEditor(project);
             }}
             onDelete={removeProject}
+            onExport={(project) => setExportTarget({ kind: "project", id: project.id })}
             onRun={run}
             onStop={stop}
             pendingTrust={pendingTrust}
+            unresolvedServices={unresolvedServices}
+            onPortableBindings={setPortableBindingService}
             onReviewTrust={setTrustReview}
             onBindings={setBindingServiceId}
             onVersions={setVersionServiceId}
@@ -550,6 +561,9 @@ export default function App() {
               setGroupEditor(group);
             }}
             onDelete={removeGroup}
+            unresolvedServices={unresolvedServices}
+            onExport={(group) => setExportTarget({ kind: "recipe", id: group.id })}
+            onImport={() => setImportingPortable(true)}
             onPlan={setPlannedRecipe}
             onRun={run}
             onStop={stop}
@@ -589,6 +603,7 @@ export default function App() {
       {projectEditor && (
         <ProjectEditor
           value={projectEditor === "new" ? undefined : projectEditor}
+          unresolvedServices={unresolvedServices}
           config={config}
           onClose={() => setProjectEditor(null)}
           initialRevision={editorRevision}
@@ -675,6 +690,52 @@ export default function App() {
             setLabs((current) => [...current.filter((item) => item.labId !== lab.labId), lab])
           }
           onClose={() => setLabSettings(false)}
+        />
+      )}
+      {exportTarget && (
+        <ExportPortable
+          target={exportTarget}
+          targetName={
+            (exportTarget.kind === "recipe"
+              ? config.groups[exportTarget.id]?.name
+              : config.projects[exportTarget.id]?.name) ?? exportTarget.id
+          }
+          sessionId={sessionId}
+          configRevision={configRevision}
+          onClose={() => setExportTarget(null)}
+        />
+      )}
+      {importingPortable && (
+        <ImportPortable
+          config={config}
+          sessionId={sessionId}
+          configRevision={configRevision}
+          onClose={() => setImportingPortable(false)}
+          onReviewStacks={() => {
+            setView("projects");
+            setImportingPortable(false);
+          }}
+        />
+      )}
+      {portableBindingService && config.commands[portableBindingService] && (
+        <PortableBindingSettings
+          key={portableBindingService}
+          command={config.commands[portableBindingService]}
+          configRevision={configRevision}
+          sessionId={sessionId}
+          onClose={() => setPortableBindingService(null)}
+          onConfigure={(editor) => {
+            const command = config.commands[portableBindingService];
+            setPortableBindingService(null);
+            if (editor === "project") {
+              setEditorRevision(configRevision);
+              setProjectEditor(config.projects[command.projectId]);
+            }
+            if (editor === "worktree") setBindingServiceId(command.id);
+            if (editor === "container") setVersionServiceId(command.id);
+            if (editor === "endpoint") setEndpointSettings(true);
+            if (editor === "readiness") setReadinessServiceId(command.id);
+          }}
         />
       )}
     </div>

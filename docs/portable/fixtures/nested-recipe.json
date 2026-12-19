@@ -1,0 +1,107 @@
+{
+  "formatVersion": 1,
+  "entry": {
+    "kind": "recipe",
+    "id": "recipe-main"
+  },
+  "projects": [
+    {
+      "id": "project",
+      "name": "Fixture stack",
+      "rootSlot": "root",
+      "members": [
+        "api",
+        "worker"
+      ]
+    }
+  ],
+  "services": [
+    {
+      "id": "api",
+      "projectId": "project",
+      "name": "Fixture API",
+      "cwd": "api",
+      "launch": {
+        "kind": "local",
+        "launchSlot": "api-launch"
+      },
+      "oneShot": false,
+      "dependencies": [],
+      "probe": {
+        "kind": "http",
+        "slot": "api-health"
+      },
+      "bindings": [
+        "api-tree"
+      ]
+    },
+    {
+      "id": "worker",
+      "projectId": "project",
+      "name": "Fixture worker",
+      "cwd": "worker",
+      "launch": {
+        "kind": "local",
+        "launchSlot": "worker-launch"
+      },
+      "oneShot": false,
+      "dependencies": [
+        {
+          "serviceId": "api",
+          "condition": "ready"
+        }
+      ],
+      "probe": null,
+      "bindings": []
+    }
+  ],
+  "recipes": [
+    {
+      "id": "recipe-main",
+      "name": "Fixture lab",
+      "targets": [
+        {
+          "kind": "recipe",
+          "id": "recipe-worker"
+        }
+      ]
+    },
+    {
+      "id": "recipe-worker",
+      "name": "Worker recipe",
+      "targets": [
+        {
+          "kind": "service",
+          "id": "worker"
+        }
+      ]
+    }
+  ],
+  "slots": [
+    {
+      "id": "root",
+      "name": "Project folder",
+      "kind": "projectRoot"
+    },
+    {
+      "id": "api-launch",
+      "name": "API launch",
+      "kind": "localLaunch"
+    },
+    {
+      "id": "api-health",
+      "name": "API health observation",
+      "kind": "approvedEndpoint"
+    },
+    {
+      "id": "api-tree",
+      "name": "API worktree",
+      "kind": "worktree"
+    },
+    {
+      "id": "worker-launch",
+      "name": "Worker launch",
+      "kind": "localLaunch"
+    }
+  ]
+}

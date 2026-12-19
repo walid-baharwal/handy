@@ -24,7 +24,7 @@ const HELP: &str = "Handy local automation\n\
   labs                  List, create, inspect, snapshot or restore labs\n\
   status                Report session, health and service counts\n\
   projects list         List project IDs and names\n\
-  recipes list          List recipe IDs and names\n\
+  recipes               List, export or import portable recipes\n\
   services list         Filter services by project, recipe, ID, status or health\n\
   activations list      Inspect current claims and their initiators\n\
   start                 Acquire a project, recipe or service\n\
@@ -58,6 +58,9 @@ enum Command {
     Status,
     Projects,
     Recipes,
+    RecipeExport,
+    RecipeImportPreview,
+    RecipeImportApply,
     Services,
     Activations,
     Start,
@@ -118,10 +121,16 @@ impl Command {
                 subcommand(arguments, "list")?;
                 Ok(Self::Projects)
             }
-            "recipes" => {
-                subcommand(arguments, "list")?;
-                Ok(Self::Recipes)
-            }
+            "recipes" => match arguments.next().as_deref().and_then(|argument| argument.to_str()) {
+                Some("list") => Ok(Self::Recipes),
+                Some("export") => Ok(Self::RecipeExport),
+                Some("import") => match arguments.next().as_deref().and_then(|argument| argument.to_str()) {
+                    Some("preview") => Ok(Self::RecipeImportPreview),
+                    Some("apply") => Ok(Self::RecipeImportApply),
+                    _ => Err(Failure::arguments("Usage: handy recipes import preview|apply")),
+                },
+                _ => Err(Failure::arguments("Usage: handy recipes list|export|import")),
+            },
             "services" => {
                 subcommand(arguments, "list")?;
                 Ok(Self::Services)
@@ -247,6 +256,12 @@ impl Command {
             Self::LabInspect | Self::LabSnapshot => option == "--lab",
             Self::LabRestorePreview => matches!(option, "--file" | "--stdin"),
             Self::LabRestoreApply => matches!(option, "--lab" | "--preview" | "--session"),
+            Self::RecipeExport => matches!(option, "--recipe" | "--project"),
+            Self::RecipeImportPreview => matches!(option, "--input" | "--stdin" | "--reuse"),
+            Self::RecipeImportApply => matches!(
+                option,
+                "--preview" | "--session" | "--config-revision" | "--request-id"
+            ),
             Self::BindingList => matches!(option, "--lab" | "--service"),
             Self::BindingInspect => matches!(option, "--lab" | "--binding"),
             Self::BindingPreview => matches!(option, "--instance" | "--binding"),
@@ -320,6 +335,9 @@ impl Command {
             Self::Status => "handy_health",
             Self::Projects => "handy_list_projects",
             Self::Recipes => "handy_list_recipes",
+            Self::RecipeExport => "handy_recipe_export",
+            Self::RecipeImportPreview => "handy_recipe_import_preview",
+            Self::RecipeImportApply => "handy_recipe_import_apply",
             Self::Services => "handy_list_services",
             Self::Activations => "handy_list_activations",
             Self::Start => "handy_start",
@@ -370,7 +388,7 @@ enum JsonInput {
 }
 
 impl JsonInput {
-    fn read(self) -> Result<Map<String, Value>, Failure> {
+    fn read_bytes(self) -> Result<Vec<u8>, Failure> {
         let reader: Box<dyn Read> = match self {
             Self::File(path) => {
                 if !path.is_file() {
@@ -393,7 +411,11 @@ impl JsonInput {
         if bytes.len() as u64 > MAX_DEFINITION_BYTES {
             return Err(Failure::arguments("JSON input exceeds 256 KiB"));
         }
-        serde_json::from_slice(&bytes)
+        Ok(bytes)
+    }
+
+    fn read(self) -> Result<Map<String, Value>, Failure> {
+        serde_json::from_slice(&self.read_bytes()?)
             .map_err(|_| Failure::arguments("Provide one UTF-8 JSON object"))
     }
 }
@@ -560,15 +582,15 @@ fn parse(
                 "Unsupported option for {name}. Run handy {name} --help."
             )));
         }
-        if flag == "--file" {
+        if matches!(flag, "--file" | "--input") {
             if file.is_some() {
-                return Err(Failure::arguments("--file may only appear once"));
+                return Err(Failure::arguments(format!("{flag} may only appear once")));
             }
             let path = inline
                 .map(OsString::from)
                 .or_else(|| arguments.next())
                 .filter(|path| !path.is_empty())
-                .ok_or_else(|| Failure::arguments("--file requires a path"))?;
+                .ok_or_else(|| Failure::arguments(format!("{flag} requires a path")))?;
             file = Some(PathBuf::from(path));
             continue;
         }
@@ -666,7 +688,31 @@ fn parse(
     }
 
     let mut definition_input = None;
-    if command == Command::DefinitionInspect {
+    if command == Command::RecipeExport {
+        let (kind, id) = match (flags.get("--recipe"), flags.get("--project")) {
+            (Some(id), None) => ("recipe", id),
+            (None, Some(id)) => ("project", id),
+            _ => {
+                return Err(Failure::arguments(
+                    "Provide exactly one of --recipe or --project",
+                ))
+            }
+        };
+        request.insert("target".into(), json!({"kind":kind,"id":id}));
+    } else if command == Command::RecipeImportPreview {
+        definition_input = match (file, flags.contains_key("--stdin")) {
+            (Some(path), false) if path == PathBuf::from("-") => Some(JsonInput::Stdin),
+            (Some(path), false) => Some(JsonInput::File(path)),
+            (None, true) => Some(JsonInput::Stdin),
+            _ => return Err(Failure::arguments("Provide either --input PATH or --stdin")),
+        };
+        if let Some(reuse) = flags.get("--reuse") {
+            let choices: Vec<Value> = serde_json::from_str(reuse).map_err(|_| {
+                Failure::arguments("--reuse requires a JSON array of bundleId and localId objects")
+            })?;
+            request.insert("reuse".into(), json!(choices));
+        }
+    } else if command == Command::DefinitionInspect {
         let (kind, id) = match (flags.get("--service"), flags.get("--recipe")) {
             (Some(id), None) => ("service", id),
             (None, Some(id)) => ("recipe", id),
@@ -691,7 +737,10 @@ fn parse(
             (None, true) => Some(JsonInput::Stdin),
             _ => return Err(Failure::arguments("Provide either --file PATH or --stdin")),
         };
-    } else if command == Command::DefinitionApply {
+    } else if matches!(
+        command,
+        Command::DefinitionApply | Command::RecipeImportApply
+    ) {
         for (flag, key) in [
             ("--preview", "previewId"),
             ("--session", "expectedSessionId"),
@@ -893,7 +942,7 @@ fn command_help(name: &str) -> Option<&'static str> {
     Some(match name {
         "status" => "Usage: handy status [--json]\nReport session, revisions, service counts and active acquisitions.",
         "projects" => "Usage: handy projects list [--limit N] [--cursor CURSOR] [--json]",
-        "recipes" => "Usage: handy recipes list [--limit N] [--cursor CURSOR] [--json]",
+        "recipes" => "Usage: handy recipes list [--limit N] [--cursor CURSOR] [--json]\n       handy recipes export (--recipe ID | --project ID) [--json]\n       handy recipes import preview (--input PATH | --stdin) [--reuse JSON] [--json]\n       handy recipes import apply --preview ID --session ID --config-revision N --request-id UUID [--json]\nExport returns the portable bundle and omissions. Preview shows required local bindings; apply leaves execution pending local review.",
         "services" => "Usage: handy services list [--project ID] [--recipe ID] [--service ID] [--status STATUS] [--health HEALTH] [--managed [true|false]] [--fields FIELD,...] [--limit N] [--cursor CURSOR] [--json]",
         "activations" => "Usage: handy activations list [--limit N] [--cursor CURSOR] [--json]",
         "start" => "Usage: handy start (--project ID | --recipe ID | --service ID) [--lab ID] [--dry-run] [--session ID] [--request-id UUID] [--wait | --wait-for ready] [--timeout DURATION] [--verbose] [--json]\nDry runs preview the graph without acquiring it. JSON starts require --session and --request-id.",
@@ -1060,6 +1109,16 @@ impl Failure {
             | "INVALID_TARGET"
             | "INVALID_IMAGE_CANDIDATE"
             | "INVALID_ENDPOINT"
+            | "INVALID_PORTABLE_JSON"
+            | "UNSUPPORTED_PORTABLE_VERSION"
+            | "PORTABLE_LIMIT_EXCEEDED"
+            | "INVALID_BUNDLE_ID"
+            | "DUPLICATE_BUNDLE_ID"
+            | "INVALID_BUNDLE_REFERENCE"
+            | "DUPLICATE_BUNDLE_REFERENCE"
+            | "PORTABLE_GRAPH_CYCLE"
+            | "UNSAFE_PORTABLE_FIELD"
+            | "UNRELATED_PORTABLE_RECORD"
             | "INVALID_REGISTRY_SOURCE"
             | "BUILD_RECIPE_UNSUPPORTED"
             | "BUILD_ARCHIVE_INVALID"
@@ -1112,6 +1171,8 @@ impl Failure {
             | "INSTANCE_SHARED"
             | "IMAGE_UNAVAILABLE"
             | "IMAGE_PREVIEW_CHANGED"
+            | "PORTABLE_REUSE_CONFLICT"
+            | "PORTABLE_IMPORT_CONFLICT"
             | "CONTAINER_BINDING_REQUIRED"
             | "ENDPOINT_NOT_FOUND"
             | "ENDPOINT_CHANGED"
@@ -1312,7 +1373,15 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
         verbose,
     } = options;
     if let Some(input) = definition_input {
-        arguments = input.read()?;
+        if command == Command::RecipeImportPreview {
+            let json = String::from_utf8(input.read_bytes()?)
+                .map_err(|_| Failure::arguments("Provide UTF-8 portable recipe JSON"))?;
+            serde_json::from_str::<Map<String, Value>>(&json)
+                .map_err(|_| Failure::arguments("Provide one portable recipe JSON object"))?;
+            arguments.insert("bundleJson".into(), Value::String(json));
+        } else {
+            arguments = input.read()?;
+        }
     }
     let deadline = wait_duration.map(|duration| Instant::now() + duration);
     let connection = match connection {
@@ -1358,7 +1427,10 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
         }
     }
 
-    if command == Command::DefinitionApply {
+    if matches!(
+        command,
+        Command::DefinitionApply | Command::RecipeImportApply
+    ) {
         recovery.session = arguments["expectedSessionId"].as_str().map(str::to_owned);
         recovery.data =
             json!({"requestId": arguments["requestId"], "previewId": arguments["previewId"]});
@@ -1366,7 +1438,11 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
     let result = match call(&client, command.tool(), arguments, deadline).await {
         Ok(result) => result,
         Err(error)
-            if (command.writes() || command == Command::DefinitionApply)
+            if (command.writes()
+                || matches!(
+                    command,
+                    Command::DefinitionApply | Command::RecipeImportApply
+                ))
                 && (matches!(error.exit, 3 | 6)
                     || matches!(
                         error.code.as_str(),
@@ -1381,7 +1457,10 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
     };
     if !(command.writes() || command == Command::Get) {
         let reply = Reply::read(result).map_err(|error| {
-            if command == Command::DefinitionApply {
+            if matches!(
+                command,
+                Command::DefinitionApply | Command::RecipeImportApply
+            ) {
                 error.with_reply(recovery)
             } else {
                 error

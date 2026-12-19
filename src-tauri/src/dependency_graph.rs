@@ -206,6 +206,17 @@ pub fn plan_graph(
     inventory: &BTreeMap<String, GraphNode>,
     occupied: &[AllocatedPort],
 ) -> Result<ExecutionGraph, GraphIssue> {
+    plan_graph_with_pending_probes(requested, inventory, occupied, &BTreeSet::new())
+}
+
+/// A desktop settings preview can validate graph shape while the recipient
+/// selects imported probe bindings. Launch planning always validates every probe.
+pub(crate) fn plan_graph_with_pending_probes(
+    requested: impl IntoIterator<Item = String>,
+    inventory: &BTreeMap<String, GraphNode>,
+    occupied: &[AllocatedPort],
+    pending_probes: &BTreeSet<String>,
+) -> Result<ExecutionGraph, GraphIssue> {
     let mut pending: BTreeSet<_> = requested.into_iter().collect();
     if pending.is_empty() {
         return Err(GraphIssue::EmptyTarget);
@@ -255,7 +266,12 @@ pub fn plan_graph(
                         service_id: edge.service_id.clone(),
                         dependent: Some(id.clone()),
                     })?;
-            validate_edge(&id, edge, prerequisite)?;
+            validate_edge(
+                &id,
+                edge,
+                prerequisite,
+                pending_probes.contains(&edge.service_id),
+            )?;
             pending.insert(edge.service_id.clone());
             edges.push(PlannedEdge {
                 service_id: id.clone(),
@@ -324,6 +340,7 @@ fn validate_edge(
     service_id: &str,
     edge: &DependencyEdge,
     prerequisite: &GraphNode,
+    pending_probe: bool,
 ) -> Result<(), GraphIssue> {
     let dependent = || (service_id.to_owned(), prerequisite.service_id.clone());
     if prerequisite.kind == NodeKind::Remote && edge.condition != DependencyCondition::Ready {
@@ -333,7 +350,10 @@ fn validate_edge(
             prerequisite,
         });
     }
-    if edge.condition == DependencyCondition::Ready && prerequisite.policy.probe.is_none() {
+    if edge.condition == DependencyCondition::Ready
+        && prerequisite.policy.probe.is_none()
+        && !pending_probe
+    {
         let (service_id, prerequisite) = dependent();
         return Err(GraphIssue::UndefinedReadiness {
             service_id,

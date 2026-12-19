@@ -59,3 +59,25 @@ handy endpoints observe --endpoint ENDPOINT_ID --json
 Endpoint observation sends a bounded HEAD request to the approved scheme, host, port and path. The result contains the status code and timing. Redirects, credentials and response bodies stay outside the observation.
 
 Use `handy images build preview --file BUILD_INPUT.json --json` to review an exact local build. The input identifies the lab, service, approved worktree binding and current session, plus the exact commit and bounded offline recipe. The output includes the recipe and archive digests, platform and resource limits. Review the exact inputs and approve the build separately in the desktop.
+
+## Transfer a portable recipe
+
+Discover the recipe ID in the source profile. Export returns the bundle in `data.bundle` along with omissions and required bindings. Use `--project PROJECT_ID` to transfer a project's selected graph. To save the bundle with `jq` after reviewing the export result:
+
+```sh
+handy recipes export --recipe RECIPE_ID --json > export-review.json
+jq -e '.ok | select(. == true)' export-review.json >/dev/null &&
+  jq '.data.bundle' export-review.json > recipe.json
+```
+
+In the recipient desktop, enable **Local automation** and **Allow definition edits** before previewing and applying through the CLI or MCP. Use the recipient preview's `data.previewId`, top-level `sessionId` and `data.configRevision`.
+
+```sh
+handy recipes import preview --input recipe.json --json
+handy recipes import apply --preview PREVIEW_ID --session SESSION_ID \
+  --config-revision REVISION --request-id REQUEST_UUID --json
+```
+
+Use `--stdin` to pipe a bundle. The desktop also accepts a selected JSON file. A preview assigns fresh IDs by default. Supply `--reuse '[{"bundleId":"service-1","localId":"EXISTING_SERVICE_ID"}]'` to request explicit compatible reuse and include matching project, slot and dependency IDs as needed. The preview lists what remains to configure. After an uncertain apply, retry with the same preview, session, revision and request UUID to recover its stored mapping. A confirmed revision or mapping conflict requires a fresh preview.
+
+In MCP, use `handy_recipe_export` with `target: {kind, id}`, `handy_recipe_import_preview` with `bundleJson` containing the raw JSON text and optional `reuse`, and `handy_recipe_import_apply` with `previewId`, `expectedSessionId`, `expectedConfigRevision` and `requestId`. The server accepts a bounded JSON document from the client. Complete local binding assignments and execution trust in the recipient desktop, then start the recipe explicitly. See the [portable schema and binding guide](portable/README.md).
