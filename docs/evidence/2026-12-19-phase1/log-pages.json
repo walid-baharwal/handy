@@ -1,0 +1,158 @@
+[
+  {
+    "cursor": {
+      "sequence": 2,
+      "sessionId": "93302029-01ec-41ae-af96-6af7d020f18c"
+    },
+    "earliestSequence": 1,
+    "entries": [
+      {
+        "commandId": "a193e76d-e0e3-4235-a887-9640ad9c149e",
+        "sequence": 1,
+        "stream": "system",
+        "text": "Started in $FIXTURE_ROOT/lab",
+        "timestamp": 1797704425927
+      },
+      {
+        "commandId": "d321120f-cb71-43dd-bc18-cfe43ca51eb2",
+        "sequence": 2,
+        "stream": "system",
+        "text": "Started in $FIXTURE_ROOT/lab",
+        "timestamp": 1797704425988
+      }
+    ],
+    "gap": false,
+    "hasMore": true,
+    "reset": false
+  },
+  {
+    "cursor": {
+      "sequence": 4,
+      "sessionId": "93302029-01ec-41ae-af96-6af7d020f18c"
+    },
+    "earliestSequence": 1,
+    "entries": [
+      {
+        "commandId": "a193e76d-e0e3-4235-a887-9640ad9c149e",
+        "sequence": 3,
+        "stream": "stdout",
+        "text": "0 ready",
+        "timestamp": 1797704425989
+      },
+      {
+        "commandId": "a193e76d-e0e3-4235-a887-9640ad9c149e",
+        "sequence": 4,
+        "stream": "stdout",
+        "text": "[redacted]",
+        "timestamp": 1797704425989
+      }
+    ],
+    "gap": false,
+    "hasMore": true,
+    "reset": false
+  },
+  {
+    "cursor": {
+      "sequence": 6,
+      "sessionId": "93302029-01ec-41ae-af96-6af7d020f18c"
+    },
+    "earliestSequence": 1,
+    "entries": [
+      {
+        "commandId": "d321120f-cb71-43dd-bc18-cfe43ca51eb2",
+        "sequence": 5,
+        "stream": "stdout",
+        "text": "1 ready",
+        "timestamp": 1797704426043
+      },
+      {
+        "commandId": "d321120f-cb71-43dd-bc18-cfe43ca51eb2",
+        "sequence": 6,
+        "stream": "stdout",
+        "text": "[redacted]",
+        "timestamp": 1797704426043
+      }
+    ],
+    "gap": false,
+    "hasMore": true,
+    "reset": false
+  },
+  {
+    "cursor": {
+      "sequence": 8,
+      "sessionId": "93302029-01ec-41ae-af96-6af7d020f18c"
+    },
+    "earliestSequence": 1,
+    "entries": [
+      {
+        "commandId": "45d0f3ec-0008-4fa6-a338-0d9f9ff85947",
+        "sequence": 7,
+        "stream": "system",
+        "text": "Started in $FIXTURE_ROOT/lab",
+        "timestamp": 1797704426080
+      },
+      {
+        "commandId": "45d0f3ec-0008-4fa6-a338-0d9f9ff85947",
+        "sequence": 8,
+        "stream": "stdout",
+        "text": "2 ready",
+        "timestamp": 1797704426141
+      }
+    ],
+    "gap": false,
+    "hasMore": true,
+    "reset": false
+  },
+  {
+    "cursor": {
+      "sequence": 10,
+      "sessionId": "93302029-01ec-41ae-af96-6af7d020f18c"
+    },
+    "earliestSequence": 1,
+    "entries": [
+      {
+        "commandId": "45d0f3ec-0008-4fa6-a338-0d9f9ff85947",
+        "sequence": 9,
+        "stream": "stdout",
+        "text": "[redacted]",
+        "timestamp": 1797704426141
+      },
+      {
+        "commandId": "a193e76d-e0e3-4235-a887-9640ad9c149e",
+        "sequence": 10,
+        "stream": "system",
+        "text": "Stopped",
+        "timestamp": 1797704426979
+      }
+    ],
+    "gap": false,
+    "hasMore": true,
+    "reset": false
+  },
+  {
+    "cursor": {
+      "sequence": 12,
+      "sessionId": "93302029-01ec-41ae-af96-6af7d020f18c"
+    },
+    "earliestSequence": 1,
+    "entries": [
+      {
+        "commandId": "45d0f3ec-0008-4fa6-a338-0d9f9ff85947",
+        "sequence": 11,
+        "stream": "system",
+        "text": "Stopped",
+        "timestamp": 1797704427521
+      },
+      {
+        "commandId": "d321120f-cb71-43dd-bc18-cfe43ca51eb2",
+        "sequence": 12,
+        "stream": "system",
+        "text": "Stopped",
+        "timestamp": 1797704427522
+      }
+    ],
+    "gap": false,
+    "hasMore": false,
+    "reset": false
+  }
+]

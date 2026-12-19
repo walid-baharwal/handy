@@ -76,11 +76,11 @@ impl Fixture {
 
 #[cfg(unix)]
 fn long_running(id: &str) -> String {
-    format!("printf started >> {id}.starts; printf '{id} ready\\n'; sleep 30")
+    format!("printf started >> {id}.starts; printf '{id} ready\\n'; sleep 300")
 }
 #[cfg(windows)]
 fn long_running(id: &str) -> String {
-    format!("Add-Content -Path '{id}.starts' -Value 'started'; Write-Output '{id} ready'; Start-Sleep -Seconds 30")
+    format!("Add-Content -Path '{id}.starts' -Value 'started'; Write-Output '{id} ready'; Start-Sleep -Seconds 300")
 }
 
 fn command_target(id: &str) -> TargetRef {

@@ -60,11 +60,11 @@ After the user starts implementation, continue from the first incomplete item th
 
 | Field | Value |
 | --- | --- |
-| Last verified feature commit | `8f3f9fd` |
-| Active work | Phase 1 runtime repairs are in progress on PR #7. Integration, independent review, candidate checks and packaged smoke remain pending. |
-| Next proof | Reproduce the launch-marker race and identifier corruption, then add the remaining phase 1 regression cases. |
-| PR / CI / merge | None for the MCP branch at baseline |
-| Environment | See [local prerequisites](plan/verification.md#local-prerequisites). |
+| Last verified feature commit | `92fdb5b` (packaged Linux smoke); later changes adjust test fixtures and evidence only. |
+| Active work | Phase 1 runtime repairs and independent review are complete; final cross-platform CI and merge verification remain pending. |
+| Next proof | Verify current-head CI on all four runners, merge PR #7 and inspect the post-merge workflow. |
+| PR / CI / merge | [PR #7](https://github.com/walid-baharwal/handy/pull/7); current-head CI and merge pending. |
+| Environment | [19 December packaged Linux evidence](evidence/2026-12-19-phase1/README.md); see also [local prerequisites](plan/verification.md#local-prerequisites). |
 
 **Finish line.** All seven checklists pass, the product changes reach `main`, and the final handoff links the PRs, merge commits, CI and packaged evidence. Signing, auto-update distribution, release publication, connecting a real agent account and changes to cloud infrastructure are separate work.
 
