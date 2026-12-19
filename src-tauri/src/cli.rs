@@ -824,7 +824,7 @@ fn parse(
             | Command::EndpointObserve
     ) {
         binding_or_image_args(command, &flags, &mut request)?;
-    } else {
+    } else if !matches!(command, Command::LaunchPlan | Command::ActivationReadiness) {
         match command {
             Command::Status
             | Command::Projects
