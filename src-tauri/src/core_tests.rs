@@ -1488,11 +1488,8 @@ async fn later_queued_start_does_not_retain_an_earlier_stop_or_change_its_retry(
     );
     finished(&fixture.app, &second).await;
     timeout(Duration::from_secs(10), async {
-        while std::fs::read_to_string(fixture.directory.join("db.starts"))
-            .unwrap()
-            .matches("started")
-            .count()
-            < 2
+        while !std::fs::read_to_string(fixture.directory.join("db.starts"))
+            .is_ok_and(|text| text.matches("started").count() >= 2)
         {
             sleep(Duration::from_millis(10)).await;
         }
