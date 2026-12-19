@@ -20,7 +20,8 @@ args = args[2:]
 mode = (root / "mode").read_text()
 old = "sha256:" + "1" * 64
 new = "sha256:" + "2" * 64
-pin = "registry.example.test/handy/service@sha256:" + "3" * 64
+repository = "ghcr.io/handy-fixtures/database" if mode.startswith("portable_") else "registry.example.test/handy/service"
+pin = repository + "@sha256:" + "3" * 64
 state_path = root / "state"
 containers = json.loads(state_path.read_text()) if state_path.exists() else {}
 if args == ["info", "--format", "{{.ID}}"]:
@@ -37,6 +38,8 @@ elif args[:3] == ["compose", "--project-name", "handy-fixture"]:
 elif args[:3] == ["image", "inspect", "--"]:
     reference = args[3]
     assert reference in (old, new, pin)
+    if reference == pin and mode == "portable_missing":
+        sys.exit(1)
     image_id = new if reference == pin else reference
     print(json.dumps([{"Id": image_id, "Os": "linux", "Architecture": "amd64",
                        "RepoDigests": [pin] if image_id == new and mode != "wrong_manifest" else []}]))
@@ -52,8 +55,13 @@ elif args[:2] == ["container", "run"]:
     labels = dict(args[index].split("=", 1) for index in range(8, marker, 2))
     generation = labels["io.handy.generation"]
     assert args[6] == "handy-" + generation
-    assert generation[0] in ("a", "b", "c", "d")
-    container_id = generation[0] * 64
+    if mode.startswith("portable_"):
+        identity = generation.replace("-", "")
+        assert len(identity) == 32 and all(char in "0123456789abcdef" for char in identity)
+        container_id = identity * 2
+    else:
+        assert generation[0] in ("a", "b", "c", "d")
+        container_id = generation[0] * 64
     running = not ((mode == "exits" and generation[0] == "b")
                    or mode in ("one_shot_success", "one_shot_failure"))
     containers[container_id] = {
