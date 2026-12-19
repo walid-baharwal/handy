@@ -1,5 +1,7 @@
 # Handy MCP Architecture Proposal
 
+> **Historical proposal.** For the current seven phases, CLI design and implementation checkpoints, start with the [Handy development plan](DEVELOPMENT_PLAN.md). The baseline findings and three-stage sequence below describe the original review.
+
 Keep the tray-running desktop application as Handy's sole runtime owner. Extend the existing implementation so agents and the desktop UI share configuration, service management, ownership, status and logs. A separate daemon is unnecessary for this design.
 
 The existing implementation provides these foundations:
