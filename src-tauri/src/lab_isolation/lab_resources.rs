@@ -15,6 +15,8 @@ pub enum ResourceKind {
     FixtureDirectory,
     TemporaryDirectory,
     DockerVolume,
+    DockerContainer,
+    ComposeService,
     ComposeProject,
     TestPrefix,
 }
@@ -30,6 +32,8 @@ pub enum ResourceLifetime {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExactResource {
     pub backend_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker: Option<crate::execution_bindings::docker_lifecycle::DurableDockerIdentity>,
     pub namespace: String,
     pub lab_id: String,
     pub name: String,
@@ -233,6 +237,14 @@ pub fn preview_cleanup(
         includes_durable_data: false,
     };
     for resource in manifest.resources.values() {
+        if matches!(
+            resource.kind,
+            ResourceKind::DockerVolume | ResourceKind::ComposeProject | ResourceKind::TestPrefix
+        ) && resource.state != ResourceState::Removed
+        {
+            review.retained_resource_ids.push(resource.id.clone());
+            continue;
+        }
         let identity = match &resource.state {
             ResourceState::Owned { identity }
             | ResourceState::Retained {
@@ -362,6 +374,28 @@ fn exact_matches(lab_id: &str, resource: &ResourceRecord, identity: &ExactResour
         && identity.name == resource.intended_name
         && identity.kind == resource.kind
         && valid_part(&identity.backend_id)
+        && match resource.kind {
+            ResourceKind::DockerContainer | ResourceKind::ComposeService => {
+                identity.docker.as_ref().is_some_and(|docker| {
+                    let instance_scope = format!("{}:{lab_id}", lab_id.len());
+                    docker.instance_id.starts_with(&instance_scope)
+                        && docker.instance_id.len() > instance_scope.len()
+                        && docker.generation_id == resource.created_by
+                        && valid_part(&docker.daemon_id)
+                        && crate::execution_bindings::image_source::valid_sha256(&docker.image_id)
+                        && match (&docker.compose_project, &docker.compose_service) {
+                            (Some(project), Some(service)) => {
+                                resource.kind == ResourceKind::ComposeService
+                                    && valid_part(project)
+                                    && valid_part(service)
+                            }
+                            (None, None) => resource.kind == ResourceKind::DockerContainer,
+                            _ => false,
+                        }
+                })
+            }
+            _ => identity.docker.is_none(),
+        }
 }
 
 fn resource_name(lab: &str, id: &str) -> String {

@@ -216,7 +216,7 @@ fn cache_catalog_configuration(
 }
 
 impl HandyApplication {
-    async fn local_container_engine(
+    pub(super) async fn local_container_engine(
         &self,
         binding: &ContainerBinding,
     ) -> Result<Arc<LocalDockerImages>, AppError> {

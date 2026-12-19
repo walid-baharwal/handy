@@ -941,6 +941,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn durable_cleanup_revalidates_exact_id_labels_and_daemon() {
+        let (fixture, docker) = Fixture::new("ok").await;
+        let lifecycle = DockerLifecycle::new(&docker);
+        let claim = launch_first(&lifecycle, &docker).await;
+        let retained = claim.durable_identity(docker.daemon_id().await.unwrap());
+        let id = claim.runtime_id().to_owned();
+        let restarted =
+            LocalDockerImages::open(fixture.0.join("docker-fake"), fixture.0.clone(), "fixture")
+                .await
+                .unwrap();
+        let cleanup = DockerLifecycle::new(&restarted);
+        assert_eq!(
+            cleanup.observe_durable(&id, &retained).await,
+            DurableDockerObservation::ExactRunning
+        );
+
+        std::fs::write(fixture.0.join("mode"), "changed_engine").unwrap();
+        assert!(cleanup.cleanup_durable(&id, &retained).await.is_err());
+        std::fs::write(fixture.0.join("mode"), "changed_identity").unwrap();
+        assert!(cleanup.cleanup_durable(&id, &retained).await.is_err());
+        assert!(!fixture.calls().iter().any(|call| call
+            .get(1)
+            .is_some_and(|action| matches!(action.as_str(), "stop" | "rm"))));
+
+        std::fs::write(fixture.0.join("mode"), "ok").unwrap();
+        cleanup.cleanup_durable(&id, &retained).await.unwrap();
+        assert_eq!(
+            cleanup.observe_durable(&id, &retained).await,
+            DurableDockerObservation::Missing
+        );
+        cleanup.cleanup_durable(&id, &retained).await.unwrap();
+        assert_eq!(
+            fixture
+                .calls()
+                .iter()
+                .filter(|call| call.get(1).is_some_and(|action| action == "rm"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn unconfirmed_run_blocks_automatic_rollback() {
         let (fixture, docker) = Fixture::new("unconfirmed").await;
         let lifecycle = DockerLifecycle::new(&docker);
@@ -967,5 +1009,167 @@ mod tests {
             .iter()
             .flatten()
             .any(|arg| arg == &format!("handy-{ROLLBACK}")));
+    }
+}
+
+/// Durable facts recorded only after the launched container was verified.
+#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DurableDockerIdentity {
+    pub daemon_id: String,
+    pub instance_id: String,
+    pub generation_id: String,
+    pub image_id: String,
+    pub compose_project: Option<String>,
+    pub compose_service: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DurableDockerObservation {
+    ExactRunning,
+    ExactStopped,
+    Missing,
+    Changed,
+    Unavailable,
+}
+
+impl PreparedImage {
+    pub(crate) fn is_compose(&self) -> bool {
+        self.compose.is_some()
+    }
+}
+
+impl ContainerClaim {
+    pub(crate) fn durable_identity(&self, daemon_id: String) -> DurableDockerIdentity {
+        DurableDockerIdentity {
+            daemon_id,
+            instance_id: self.instance.clone(),
+            generation_id: self.generation.clone(),
+            image_id: self.image.id.clone(),
+            compose_project: self
+                .image
+                .compose
+                .as_ref()
+                .map(|compose| compose.project.clone()),
+            compose_service: self
+                .image
+                .compose
+                .as_ref()
+                .map(|compose| compose.service.clone()),
+        }
+    }
+}
+
+impl LocalDockerImages {
+    pub(crate) async fn daemon_id(&self) -> Result<String, DockerReadError> {
+        let output = self.run(&["info", "--format", "{{.ID}}"]).await?;
+        let value = std::str::from_utf8(&output)
+            .map_err(|_| DockerReadError::InvalidResponse)?
+            .trim();
+        if value.is_empty()
+            || value.len() > 128
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b":._-".contains(&byte))
+        {
+            return Err(DockerReadError::InvalidResponse);
+        }
+        Ok(value.into())
+    }
+}
+
+impl DockerLifecycle<'_> {
+    pub(crate) async fn observe_durable(
+        &self,
+        id: &str,
+        expected: &DurableDockerIdentity,
+    ) -> DurableDockerObservation {
+        use DurableDockerObservation::*;
+        if !valid_container_id(id)
+            || !valid_launch_key(&expected.instance_id, &expected.generation_id)
+        {
+            return Changed;
+        }
+        if !matches!(self.docker.daemon_id().await, Ok(id) if id == expected.daemon_id) {
+            return Unavailable;
+        }
+        let output = match self.docker.run(&["container", "inspect", "--", id]).await {
+            Ok(output) => output,
+            Err(_) => {
+                let selector = format!("id={id}");
+                return match self
+                    .docker
+                    .run(&[
+                        "container",
+                        "ls",
+                        "--all",
+                        "--no-trunc",
+                        "--filter",
+                        &selector,
+                        "--format",
+                        "{{.ID}}",
+                    ])
+                    .await
+                {
+                    Ok(output) if output.iter().all(u8::is_ascii_whitespace) => Missing,
+                    _ => Unavailable,
+                };
+            }
+        };
+        let Ok(containers) = serde_json::from_slice::<Vec<ContainerInfo>>(&output) else {
+            return Unavailable;
+        };
+        let [container] = containers.as_slice() else {
+            return Changed;
+        };
+        if container.id != id
+            || container.image != expected.image_id
+            || container.config.labels.get(INSTANCE_LABEL) != Some(&expected.instance_id)
+            || container.config.labels.get(GENERATION_LABEL) != Some(&expected.generation_id)
+            || container.config.labels.get(COMPOSE_PROJECT_LABEL)
+                != expected.compose_project.as_ref()
+            || container.config.labels.get(COMPOSE_SERVICE_LABEL)
+                != expected.compose_service.as_ref()
+        {
+            return Changed;
+        }
+        if container.state.running {
+            ExactRunning
+        } else {
+            ExactStopped
+        }
+    }
+
+    /// Explicit cleanup for a reviewed durable identity. No name-based stop,
+    /// Compose down, volume removal or recovery of runtime authority.
+    pub(crate) async fn cleanup_durable(
+        &self,
+        id: &str,
+        expected: &DurableDockerIdentity,
+    ) -> Result<(), ()> {
+        use DurableDockerObservation::*;
+        match self.observe_durable(id, expected).await {
+            Missing => return Ok(()),
+            ExactRunning => {
+                self.docker
+                    .run(&["container", "stop", "--time", "3", "--", id])
+                    .await
+                    .map_err(|_| ())?;
+                if self.observe_durable(id, expected).await != ExactStopped {
+                    return Err(());
+                }
+            }
+            ExactStopped => {}
+            Changed | Unavailable => return Err(()),
+        }
+        self.docker
+            .run(&["container", "rm", "--", id])
+            .await
+            .map_err(|_| ())?;
+        if self.observe_durable(id, expected).await == Missing {
+            Ok(())
+        } else {
+            Err(())
+        }
     }
 }

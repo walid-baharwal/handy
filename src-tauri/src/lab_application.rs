@@ -1,4 +1,5 @@
 use super::*;
+use crate::lab_isolation::docker_cleanup::LabCleanupBackend;
 use crate::lab_isolation::lab_records::{LabCreateRequest, LabError, LabRecord};
 use crate::lab_isolation::lab_resources::{
     apply_cleanup, preview_cleanup, CleanupOutcome, CleanupReview, LabManifest,
@@ -134,7 +135,7 @@ impl HandyApplication {
             return Err(lab_error(LabError::SessionChanged));
         }
         let _guard = self.gate.lock().await;
-        let (records, preview) = {
+        let (records, preview, bindings) = {
             let mut data = self.data.lock().unwrap();
             data.require_known_lab(&request.lab_id)?;
             if data.lab_in_use(&request.lab_id) || data.closing {
@@ -145,13 +146,39 @@ impl HandyApplication {
                 .remove(&request.preview_id)
                 .filter(|candidate| candidate.review().lab_id == request.lab_id)
                 .ok_or_else(|| lab_error(LabError::ManifestConflict))?;
+            let bindings: BTreeMap<_, _> = preview
+                .review()
+                .targets
+                .iter()
+                .filter_map(|target| target.identity.docker.as_ref())
+                .filter_map(|identity| {
+                    let key = parse_instance_id(&identity.instance_id).ok()?;
+                    if key.lab_id() != request.lab_id {
+                        return None;
+                    }
+                    let binding = data
+                        .definitions
+                        .local
+                        .containers
+                        .get(key.command_id())?
+                        .clone();
+                    Some((identity.instance_id.clone(), binding))
+                })
+                .collect();
             data.lab_cleanup_active.insert(request.lab_id.clone());
-            (data.lab_records.clone(), preview)
+            (data.lab_records.clone(), preview, bindings)
         };
         let cleanup_guard = CleanupAdmission {
             app: Arc::clone(self),
             lab_id: request.lab_id.clone(),
         };
+        let mut engines = BTreeMap::new();
+        for (instance, binding) in bindings {
+            if let Ok(engine) = self.local_container_engine(&binding).await {
+                engines.insert(instance, engine);
+            }
+        }
+        let handle = tokio::runtime::Handle::current();
         let profile = self.profile_directory.clone();
         let preview_id = request.preview_id;
         let confirmed = request.durable_data_confirmed;
@@ -163,7 +190,7 @@ impl HandyApplication {
                 &preview_id,
                 false,
                 confirmed,
-                &mut PrivateDirectoryBackend::new(&profile),
+                &mut LabCleanupBackend::new(&profile, engines, handle),
             )
         })
         .await;
@@ -1022,6 +1049,7 @@ impl HandyApplication {
         settings: LaunchSettings,
         revision: u64,
         declaration: &LabProcessBinding,
+        dependencies: &[crate::dependency_graph::DependencyEdge],
         request_id: &str,
     ) -> Result<StartDisposition, String> {
         use crate::lab_isolation::lab_resources::{
@@ -1030,7 +1058,8 @@ impl HandyApplication {
         };
         use crate::lab_isolation::private_directories::create_private_directory;
         let previous = self.runtime.entry_instance(key);
-        let (values, mut leases) = {
+        let dependency_values = self.dependency_port_environment(key, declaration, dependencies)?;
+        let (mut values, mut leases) = {
             let mut data = self.data.lock().unwrap();
             data.isolated_allocations.retain(|instance, stored| {
                 let entry = self.runtime.entry_instance(instance);
@@ -1106,6 +1135,12 @@ impl HandyApplication {
                 (values, leases)
             }
         };
+        for (variable, value) in dependency_values {
+            if values.get(&variable).is_some_and(|old| old != &value) {
+                return Err("LAB_RESOURCE_CONFLICT: a dependency endpoint changed while this service was in use".into());
+            }
+            values.insert(variable, value);
+        }
         let settings = settings.with_lab_resources(&values)?;
         for lease in &mut leases {
             lease.handoff();
@@ -1128,5 +1163,95 @@ impl HandyApplication {
             }
         }
         result
+    }
+}
+
+impl HandyApplication {
+    fn dependency_port_environment(
+        &self,
+        key: &InstanceKey,
+        declaration: &LabProcessBinding,
+        dependencies: &[crate::dependency_graph::DependencyEdge],
+    ) -> Result<BTreeMap<OsString, OsString>, String> {
+        use crate::lab_isolation::dependency_ports::{
+            bind_dependency_ports, ExpectedProvider, ProviderPorts,
+        };
+        if declaration.dependency_ports.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let data = self.data.lock().unwrap();
+        let mut providers = BTreeMap::new();
+        for dependency in dependencies {
+            let provider = InstanceKey::new(key.lab_id(), &dependency.service_id);
+            if let Some(stored) = data.isolated_allocations.get(&provider) {
+                let entry = self.runtime.entry_instance(&provider);
+                if entry.managed
+                    && entry.status == ProcessStatus::Running
+                    && entry.generation_id.as_deref() == Some(stored.generation.as_str())
+                {
+                    providers.insert(
+                        dependency.service_id.clone(),
+                        (
+                            provider.encoded(),
+                            stored.generation.clone(),
+                            stored
+                                ._leases
+                                .iter()
+                                .map(|lease| lease.allocation().clone())
+                                .collect::<Vec<_>>(),
+                        ),
+                    );
+                }
+            }
+        }
+        let expected = providers
+            .iter()
+            .map(|(service, (instance_id, generation_id, _))| {
+                (
+                    service.clone(),
+                    ExpectedProvider {
+                        instance_id,
+                        generation_id,
+                    },
+                )
+            })
+            .collect();
+        bind_dependency_ports(
+            key.lab_id(),
+            &declaration.dependency_ports,
+            &expected,
+            |service| {
+                providers
+                    .get(service)
+                    .map(|(instance_id, generation_id, allocations)| ProviderPorts {
+                        instance_id,
+                        generation_id,
+                        allocations,
+                    })
+            },
+        )
+        .map_err(|error| format!("LAB_DEPENDENCY_PORT_UNAVAILABLE: {error:?}"))
+    }
+
+    pub(super) fn scoped_tcp_probe(
+        &self,
+        key: &InstanceKey,
+        generation: &str,
+        host: std::net::IpAddr,
+        port: u16,
+    ) -> Option<(std::net::IpAddr, u16)> {
+        let data = self.data.lock().unwrap();
+        let Some(stored) = data.isolated_allocations.get(key) else {
+            return Some((host, port));
+        };
+        if stored.generation != generation {
+            return None;
+        }
+        let allocations: Vec<_> = stored
+            ._leases
+            .iter()
+            .map(|lease| lease.allocation().clone())
+            .collect();
+        crate::lab_isolation::dependency_ports::tcp_probe_endpoint(&allocations, port)
     }
 }

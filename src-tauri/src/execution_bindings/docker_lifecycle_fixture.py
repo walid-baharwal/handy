@@ -23,7 +23,14 @@ new = "sha256:" + "2" * 64
 pin = "registry.example.test/handy/service@sha256:" + "3" * 64
 state_path = root / "state"
 containers = json.loads(state_path.read_text()) if state_path.exists() else {}
-if args[:3] == ["compose", "--project-name", "handy-fixture"]:
+if args == ["info", "--format", "{{.ID}}"]:
+    print("fixture-daemon-other" if mode == "changed_engine" else "fixture-daemon")
+elif args[:3] == ["container", "ls", "--all"]:
+    assert args[3:5] == ["--no-trunc", "--filter"] and args[6:] == ["--format", "{{.ID}}"]
+    container_id = args[5].removeprefix("id=")
+    if container_id in containers:
+        print(container_id)
+elif args[:3] == ["compose", "--project-name", "handy-fixture"]:
     assert args[7:] == ["config", "--no-interpolate", "--no-env-resolution", "--format", "json"]
     print(json.dumps({"services": {"api": {"image": old, "network_mode": "none"},
                                     "neighbor": {"image": new, "network_mode": "none"}}}))

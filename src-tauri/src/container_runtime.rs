@@ -6,6 +6,11 @@ use crate::execution_bindings::docker_lifecycle::{
     ContainerClaim, DockerLifecycle, DockerObservation, LaunchFailure, PendingContainerClaim,
     PreparedImage,
 };
+use crate::lab_isolation::lab_records::{LabError, LabRecords, DEFAULT_LAB};
+use crate::lab_isolation::lab_resources::{
+    begin_creation, finish_creation, ExactResource, ResourceKind, ResourceLifetime, ResourceRecord,
+    ResourceState,
+};
 use crate::security::Environment;
 use serde::Serialize;
 use std::sync::{Arc, Mutex, Weak};
@@ -43,6 +48,7 @@ pub(super) struct ContainerRuntime {
     settings: ContainerLaunchSettings,
     authority: Authority,
     verified: bool,
+    manifest_resource: Option<String>,
     tails: Arc<Mutex<ContainerTails>>,
 }
 
@@ -174,6 +180,22 @@ impl RuntimeManager {
             };
         }
 
+        let manifest = match self
+            .begin_docker_resource(key, &docker, &prepared, generation)
+            .await
+        {
+            Ok(record) => record,
+            Err(error) => {
+                self.set_status(
+                    &mut self.state.lock().unwrap(),
+                    key,
+                    None,
+                    ProcessStatus::Failed,
+                    None,
+                );
+                return Err(error);
+            }
+        };
         let launch = if one_shot {
             lifecycle
                 .launch_one_shot(&key.encoded(), &generation.to_string(), prepared.clone())
@@ -184,6 +206,42 @@ impl RuntimeManager {
                 .await
                 .map(|claim| (claim, DockerObservation::Running))
         };
+        let manifest_resource = manifest.as_ref().map(|(_, pending)| pending.id.clone());
+        let mut durable = true;
+        if let Some((daemon_id, pending)) = manifest {
+            let Some(records) = self.lab_records.get() else {
+                unreachable!("manifest resources require the profile lab store");
+            };
+            let identity = match &launch {
+                Ok((claim, _)) if docker.daemon_id().await.as_deref() == Ok(daemon_id.as_str()) => {
+                    Some(ExactResource {
+                        backend_id: claim.runtime_id().into(),
+                        docker: Some(claim.durable_identity(daemon_id)),
+                        namespace: format!("handy-{}", key.lab_id()),
+                        lab_id: key.lab_id().into(),
+                        name: pending.intended_name.clone(),
+                        kind: pending.kind,
+                    })
+                }
+                _ => None,
+            };
+            durable = if matches!(&launch, Err(LaunchFailure::Safe(_))) {
+                mark_docker_resource_removed(records, key.lab_id(), &pending.id).is_ok()
+            } else {
+                let confirmed = identity.is_some();
+                retry_manifest(records, key.lab_id(), |revision| {
+                    finish_creation(
+                        records,
+                        key.lab_id(),
+                        revision,
+                        &pending.id,
+                        identity.clone(),
+                    )
+                })
+                .is_ok()
+                    && confirmed
+            };
+        }
         let settings = ContainerLaunchSettings {
             docker,
             prepared,
@@ -200,6 +258,7 @@ impl RuntimeManager {
                         settings,
                         authority: Authority::Verified(Arc::new(claim)),
                         verified: true,
+                        manifest_resource: manifest_resource.clone(),
                         tails: Arc::new(Mutex::new(ContainerTails::default())),
                     },
                 );
@@ -218,7 +277,11 @@ impl RuntimeManager {
                     key.clone(),
                     generation,
                 ));
-                Ok(StartDisposition::Managed)
+                if durable {
+                    Ok(StartDisposition::Managed)
+                } else {
+                    Err("DOCKER_RESOURCE_UNCONFIRMED: the live container claim could not be checkpointed durably".into())
+                }
             }
             Err(LaunchFailure::Safe(_)) => {
                 self.set_status(&mut state, key, None, ProcessStatus::Failed, None);
@@ -235,6 +298,7 @@ impl RuntimeManager {
                         settings,
                         authority,
                         verified: false,
+                        manifest_resource,
                         tails: Arc::new(Mutex::new(ContainerTails::default())),
                     },
                 );
@@ -248,6 +312,51 @@ impl RuntimeManager {
                 Err("DOCKER_CLEANUP_PENDING: the launch outcome could not be confirmed".into())
             }
         }
+    }
+
+    async fn begin_docker_resource(
+        &self,
+        key: &InstanceKey,
+        docker: &LocalDockerImages,
+        prepared: &PreparedImage,
+        generation: Uuid,
+    ) -> Result<Option<(String, ResourceRecord)>, String> {
+        let Some(records) = self
+            .lab_records
+            .get()
+            .filter(|_| key.lab_id() != DEFAULT_LAB)
+        else {
+            return Ok(None);
+        };
+        match records.inspect(key.lab_id()) {
+            Ok(_) => {}
+            // Earlier core fixtures create in-memory lab aliases only.
+            #[cfg(test)]
+            Err(LabError::UnknownLab | LabError::InvalidId) => return Ok(None),
+            Err(error) => return Err(format!("LAB_RESOURCE_CONFLICT: {error:?}")),
+        }
+        let daemon_id = docker.daemon_id().await.map_err(|_| {
+            "DOCKER_IDENTITY_UNVERIFIED: the local Docker daemon has no verified identity"
+                .to_string()
+        })?;
+        let kind = if prepared.is_compose() {
+            ResourceKind::ComposeService
+        } else {
+            ResourceKind::DockerContainer
+        };
+        let resource = retry_manifest(records, key.lab_id(), |revision| {
+            begin_creation(
+                records,
+                key.lab_id(),
+                revision,
+                kind,
+                ResourceLifetime::Disposable,
+                &generation.to_string(),
+                None,
+            )
+        })
+        .map_err(|error| format!("LAB_RESOURCE_CONFLICT: {error:?}"))?;
+        Ok(Some((daemon_id, resource)))
     }
 
     pub(super) async fn release_container(&self, key: &InstanceKey) -> Result<bool, String> {
@@ -305,6 +414,18 @@ impl RuntimeManager {
                     .into(),
             );
         }
+        if let (Some(records), Some(resource)) =
+            (self.lab_records.get(), &container.manifest_resource)
+        {
+            if mark_docker_resource_removed(records, key.lab_id(), resource).is_err() {
+                self.push_log(
+                    key,
+                    Some(container.generation),
+                    LogStream::System,
+                    "Container stopped, but its lab resource checkpoint was unconfirmed".into(),
+                );
+            }
+        }
         state.containers.remove(key);
         self.set_status(
             &mut state,
@@ -349,6 +470,35 @@ impl RuntimeManager {
             err,
         );
     }
+}
+
+fn retry_manifest<T>(
+    records: &LabRecords,
+    lab_id: &str,
+    mut edit: impl FnMut(u64) -> Result<T, LabError>,
+) -> Result<T, LabError> {
+    for _ in 0..4 {
+        let revision = records.manifest(lab_id)?.revision;
+        match edit(revision) {
+            Err(LabError::ManifestConflict) => continue,
+            result => return result,
+        }
+    }
+    Err(LabError::ManifestConflict)
+}
+
+fn mark_docker_resource_removed(
+    records: &LabRecords,
+    lab_id: &str,
+    id: &str,
+) -> Result<(), LabError> {
+    retry_manifest(records, lab_id, |revision| {
+        records.mutate_manifest(lab_id, revision, |rows| {
+            let row = rows.get_mut(id).ok_or(LabError::ManifestConflict)?;
+            row.state = ResourceState::Removed;
+            Ok(())
+        })
+    })
 }
 
 async fn watch_container(runtime: Weak<RuntimeManager>, key: InstanceKey, generation: Uuid) {
