@@ -68,8 +68,21 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           packages=(src-tauri/target/release/bundle/rpm/*.rpm)
-          [[ ${#packages[@]} -eq 1 ]]
+          if [[ ${#packages[@]} -ne 1 ]]; then
+            echo "Expected one Handy RPM, found ${#packages[@]}" >&2
+            exit 1
+          fi
           scratch=$(mktemp -d "${RUNNER_TEMP}/handy-ci-smoke.XXXXXX")
           mkdir -p "$scratch/package" "$scratch/home" "$scratch/evidence"
-          rpm2cpio "${packages[0]}" | (cd "$scratch/package" && cpio -idmu --quiet)
-          HOME="$scratch/home" TMPDIR="$scratch" dbus-run-session -- /usr/bin/python3 scripts/smoke-packaged-linux.py "$scratch/package/usr/bin/handy" --evidence "$scratch/evidence"
+          echo "Reading the RPM payload"
+          rpm2cpio "${packages[0]}" > "$scratch/package.cpio"
+          echo "Extracting the RPM payload"
+          (cd "$scratch/package" && cpio -idmu < "$scratch/package.cpio")
+          binary="$scratch/package/usr/bin/handy"
+          if [[ ! -x "$binary" ]]; then
+            echo "The RPM did not contain an executable usr/bin/handy" >&2
+            exit 1
+          fi
+          echo "Starting the native packaged smoke scenario"
+          dbus-run-session -- env HOME="$scratch/home" TMPDIR="$scratch" \
+            /usr/bin/python3 -u scripts/smoke-packaged-linux.py "$binary" --evidence "$scratch/evidence"
