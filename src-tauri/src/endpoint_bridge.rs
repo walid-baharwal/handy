@@ -96,32 +96,130 @@ impl HandyApplication {
         &self,
         id: &str,
     ) -> Result<EndpointObservation, AppError> {
-        let endpoint = self
-            .data
-            .lock()
-            .unwrap()
-            .definitions
-            .local
-            .approved_endpoints
-            .get(id)
-            .cloned()
-            .ok_or_else(missing_endpoint)?;
+        self.observe_endpoint(id, None).await
+    }
+
+    pub(super) async fn observe_local_readiness_endpoint(
+        &self,
+        id: &str,
+        key: &crate::instance::InstanceKey,
+        generation: &str,
+    ) -> Result<EndpointObservation, AppError> {
+        self.observe_endpoint(id, Some((key, generation))).await
+    }
+
+    async fn observe_endpoint(
+        &self,
+        id: &str,
+        scope: Option<(&crate::instance::InstanceKey, &str)>,
+    ) -> Result<EndpointObservation, AppError> {
+        let (endpoint, scoped_socket) = {
+            let data = self.data.lock().unwrap();
+            let endpoint = data
+                .definitions
+                .local
+                .approved_endpoints
+                .get(id)
+                .ok_or_else(missing_endpoint)?;
+            if scope.is_some_and(|(key, generation)| {
+                !data.allows_local_http_endpoint(key, generation, &endpoint.view(id, true))
+            }) {
+                return Err(AppError::new(
+                    "ENDPOINT_SCOPE_MISMATCH",
+                    "The approved endpoint does not match this lab generation's TCP allocation",
+                ));
+            }
+            let scoped_socket = scope
+                .filter(|(key, _)| data.is_isolated_lab(key.lab_id()))
+                .map(|(key, generation)| {
+                    let view = endpoint.view(id, true);
+                    view.host
+                        .parse::<std::net::IpAddr>()
+                        .map(|address| (key, generation, (address, view.port).into()))
+                        .map_err(|_| {
+                            AppError::new(
+                                "ENDPOINT_SCOPE_MISMATCH",
+                                "The approved endpoint does not have an exact IP address",
+                            )
+                        })
+                })
+                .transpose()?;
+            (endpoint.clone(), scoped_socket)
+        };
+        let listener = match scoped_socket {
+            Some((key, generation, socket)) => Some(
+                self.owned_tcp_proof(key, generation, socket)
+                    .await
+                    .ok_or_else(|| {
+                        AppError::new(
+                            "ENDPOINT_LISTENER_UNVERIFIED",
+                            "The lab generation does not own the approved endpoint listener",
+                        )
+                    })?,
+            ),
+            None => None,
+        };
         let observation = endpoint.observe(id).await;
-        if self
-            .data
-            .lock()
-            .unwrap()
-            .definitions
-            .local
-            .approved_endpoints
-            .get(id)
-            != Some(&endpoint)
+        if let Some((key, generation, socket)) = scoped_socket {
+            if self.owned_tcp_proof(key, generation, socket).await != listener {
+                return Err(AppError::new(
+                    "ENDPOINT_CHANGED",
+                    "The lab generation's endpoint listener changed during observation",
+                ));
+            }
+        }
+        let data = self.data.lock().unwrap();
+        if data.definitions.local.approved_endpoints.get(id) != Some(&endpoint)
+            || scope.is_some_and(|(key, generation)| {
+                !data.allows_local_http_endpoint(key, generation, &endpoint.view(id, true))
+            })
         {
             return Err(AppError::new(
                 "ENDPOINT_CHANGED",
-                "The endpoint approval changed during observation",
+                "The endpoint approval or lab allocation changed during observation",
             ));
         }
         observation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::approved_endpoints::{EndpointApproval, EndpointScheme};
+    use crate::instance::InstanceKey;
+    use crate::lab_isolation::lab_records::LabCreateRequest;
+
+    #[tokio::test]
+    async fn an_approved_http_endpoint_without_the_lab_generation_allocation_is_rejected() {
+        let directory = std::env::temp_dir().join(format!("h-{}", Uuid::new_v4().simple()));
+        let app = HandyApplication::open(directory.clone()).unwrap();
+        let lab = app
+            .create_lab(LabCreateRequest {
+                name: "Readiness test".into(),
+                expected_session_id: app.changes.session_id.clone(),
+                request_id: Uuid::new_v4().to_string(),
+            })
+            .unwrap();
+        let endpoint = app
+            .save_approved_endpoint(SaveApprovedEndpointRequest {
+                endpoint: EndpointApproval {
+                    id: None,
+                    name: "Other lab".into(),
+                    scheme: EndpointScheme::Http,
+                    host: "127.0.0.1".into(),
+                    port: 54321,
+                    path: "/health".into(),
+                },
+                expected_config_revision: app.snapshot().config_revision,
+            })
+            .unwrap();
+        let key = InstanceKey::new(&lab.lab_id, "fixture");
+        let error = app
+            .observe_local_readiness_endpoint(&endpoint.id, &key, "another-generation")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "ENDPOINT_SCOPE_MISMATCH");
+        crate::core_tests::close_profile(app, &directory).await;
     }
 }

@@ -326,11 +326,31 @@ struct Data {
     initial_warning: Option<String>,
     storage_warning: Option<String>,
     closing: bool,
+    shutdown_cancelled_operations: HashSet<String>,
     #[cfg(test)]
     fixture_labs: BTreeSet<String>,
 }
 
 impl Data {
+    pub(super) fn selected_standard_worktree<'a>(
+        &'a self,
+        definitions: &'a DefinitionDocument,
+        target: Option<&TargetRef>,
+        key: &InstanceKey,
+    ) -> Option<&'a str> {
+        let service = &definitions.definitions.services[key.command_id()];
+        self.binding_overrides
+            .get(key)
+            .or_else(|| {
+                target
+                    .filter(|target| target.kind == TargetKind::Group)
+                    .and_then(|target| definitions.local.bindings.recipes.get(&target.id))
+                    .and_then(|bindings| bindings.get(&service.root_slot))
+            })
+            .or_else(|| definitions.local.bindings.services.get(key.command_id()))
+            .map(String::as_str)
+    }
+
     fn operation_by_request(&self, key: &str) -> Result<Option<Operation>, AppError> {
         if let Some(operation) = self.operations.get(key) {
             return Ok(Some(self.project_progress(operation)));
@@ -514,6 +534,7 @@ impl HandyApplication {
                 initial_warning: loaded.warning,
                 storage_warning: None,
                 closing: false,
+                shutdown_cancelled_operations: HashSet::new(),
                 #[cfg(test)]
                 fixture_labs: BTreeSet::new(),
             }),
@@ -1148,12 +1169,9 @@ impl HandyApplication {
                 }
                 for id in &ids {
                     let service = &data.definitions.definitions.services[id];
-                    let selected_worktree = (target.kind == TargetKind::Group)
-                        .then(|| data.definitions.local.bindings.recipes.get(&target.id))
-                        .flatten()
-                        .and_then(|bindings| bindings.get(&service.root_slot))
-                        .or_else(|| data.definitions.local.bindings.services.get(id))
-                        .map(String::as_str);
+                    let key = InstanceKey::new(lab_id, id);
+                    let selected_worktree =
+                        data.selected_standard_worktree(&data.definitions, Some(target), &key);
                     let imported = data.definitions.local.portable_services.contains_key(id);
                     if imported && graph.is_some() {
                         // Readiness planning checked the exact scope, including isolated lab bindings.
@@ -1410,7 +1428,11 @@ impl HandyApplication {
         let _guard = self.gate.lock().await;
         let config = {
             let mut data = self.data.lock().unwrap();
-            if data.closing {
+            if data
+                .shutdown_cancelled_operations
+                .remove(&operation.request_id)
+                || data.closing
+            {
                 operation.state = "interrupted".into();
                 operation.error = Some(AppError::new(
                     "SHUTTING_DOWN",
@@ -1463,11 +1485,6 @@ impl HandyApplication {
         if operation.action == Action::Start {
             let (revision, selected) = {
                 let data = self.data.lock().unwrap();
-                let defaults = operation
-                    .target
-                    .as_ref()
-                    .filter(|target| target.kind == TargetKind::Group)
-                    .and_then(|target| data.definitions.local.bindings.recipes.get(&target.id));
                 let selected = operation
                     .service_ids
                     .iter()
@@ -1476,12 +1493,12 @@ impl HandyApplication {
                             return None;
                         }
                         let key = InstanceKey::new(&operation.lab_id, id);
-                        let slot = &data.definitions.definitions.services[id].root_slot;
-                        data.binding_overrides
-                            .get(&key)
-                            .or_else(|| defaults.and_then(|bindings| bindings.get(slot)))
-                            .or_else(|| data.definitions.local.bindings.services.get(id))
-                            .map(|binding| (id.clone(), binding.clone()))
+                        data.selected_standard_worktree(
+                            &data.definitions,
+                            operation.target.as_ref(),
+                            &key,
+                        )
+                        .map(|binding| (id.clone(), binding.to_owned()))
                     })
                     .collect::<Vec<_>>();
                 (data.config_revision, selected)
@@ -1799,10 +1816,17 @@ impl HandyApplication {
         self.runtime.refresh_statuses(&config, revision).await;
     }
 
-    pub async fn shutdown(&self) {
+    pub async fn shutdown(&self) -> bool {
         let lifecycle_locks = {
             let mut data = self.data.lock().unwrap();
             data.closing = true;
+            let queued = data
+                .operations
+                .values()
+                .filter(|operation| operation.state == "queued")
+                .map(|operation| operation.request_id.clone())
+                .collect::<Vec<_>>();
+            data.shutdown_cancelled_operations.extend(queued);
             self.changes.notify();
             for sender in data.readiness_cancellations.values() {
                 sender.send_replace(true);
@@ -1817,8 +1841,85 @@ impl HandyApplication {
         for lock in lifecycle_locks {
             lifecycle_guards.push(lock.lock_owned().await);
         }
-        let config = self.data.lock().unwrap().config.clone();
-        self.runtime.shutdown(config).await;
+        let prerequisites = {
+            let data = self.data.lock().unwrap();
+            let mut prerequisites = crate::runtime::ShutdownDependencies::new();
+            for activation in data
+                .activations
+                .values()
+                .filter(|activation| activation.owns())
+            {
+                let Some(graph) = &activation.readiness_graph else {
+                    continue;
+                };
+                let owned = |id: &str| {
+                    let key = InstanceKey::new(&activation.lab_id, id);
+                    let entry = self.runtime.entry_instance(&key);
+                    (entry.managed
+                        && activation.acquired_generations.get(id) == entry.generation_id.as_ref())
+                    .then_some(key)
+                };
+                for edge in &graph.edges {
+                    if let (Some(service), Some(prerequisite)) =
+                        (owned(&edge.service_id), owned(&edge.prerequisite))
+                    {
+                        prerequisites
+                            .entry(service)
+                            .or_default()
+                            .insert(prerequisite);
+                    }
+                }
+            }
+            prerequisites
+        };
+        let successful = self.runtime.shutdown_with_dependencies(prerequisites).await;
+        if !successful {
+            self.reopen_after_incomplete_shutdown();
+        }
+        successful
+    }
+
+    fn reopen_after_incomplete_shutdown(&self) {
+        let mut data = self.data.lock().unwrap();
+        let mut updated = Vec::new();
+        for activation in data
+            .activations
+            .values_mut()
+            .filter(|activation| activation.owns())
+        {
+            activation.acquired_generations.retain(|id, generation| {
+                let entry = self
+                    .runtime
+                    .entry_instance(&InstanceKey::new(&activation.lab_id, id));
+                entry.managed && entry.generation_id.as_deref() == Some(generation.as_str())
+            });
+            activation.service_ids.retain(|id| {
+                activation.acquired_generations.contains_key(id)
+                    || activation.observed_service_ids.contains(id)
+            });
+            activation.instance_ids = activation
+                .service_ids
+                .iter()
+                .map(|id| InstanceKey::new(&activation.lab_id, id).encoded())
+                .collect();
+            activation.retry_cleanup = !activation.acquired_generations.is_empty();
+            activation.state = if activation.service_ids.is_empty() {
+                "stopped"
+            } else {
+                "partial"
+            }
+            .into();
+            updated.push(activation.clone());
+        }
+        for activation in updated {
+            data.dirty_activations
+                .insert(activation.id.clone(), activation);
+        }
+        if data.flush_receipts().is_err() {
+            data.storage_warning = Some("Shutdown cleanup progress could not be saved".into());
+        }
+        data.closing = false;
+        self.changes.notify();
     }
 
     pub fn clear_logs(&self) -> u64 {
@@ -2393,7 +2494,12 @@ impl HandyApplication {
                 evidence,
             )
             .await?;
-        Ok(LaunchSettings::for_worktree(frozen, evidence, environment))
+        Ok(LaunchSettings::for_worktree(
+            frozen,
+            evidence,
+            binding.root.clone(),
+            environment,
+        ))
     }
 
     async fn execute_binding_operation(
@@ -2527,6 +2633,10 @@ impl HandyApplication {
                 ));
             }
         }
+        let _root_claim = self
+            .runtime
+            .pin_worktree_replacement(&plan.key, &previous, &next)
+            .map_err(|message| AppError::new("LAB_RESOURCE_CONFLICT", message))?;
         if !self
             .runtime
             .release_managed_instance(&plan.key)

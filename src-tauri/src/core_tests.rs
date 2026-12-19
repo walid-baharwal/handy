@@ -2889,3 +2889,53 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     assert_eq!(observed(&neighbor), original_neighbor);
     fixture.close().await;
 }
+
+#[tokio::test]
+async fn failed_shutdown_cleanup_preserves_running_prerequisites_for_retry() {
+    use crate::dependency_graph::{DependencyCondition, DependencyEdge, ReadinessPolicy};
+
+    let fixture = Fixture::new();
+    edit_command(&fixture, "api", |command| {
+        #[cfg(unix)]
+        {
+            command.stop_command = Some("test -f allow-shutdown".into());
+        }
+        #[cfg(windows)]
+        {
+            command.stop_command =
+                Some("if (Test-Path -LiteralPath 'allow-shutdown') { exit 0 }; exit 1".into());
+        }
+    });
+    apply_readiness_policy(
+        &fixture,
+        "api",
+        ReadinessPolicy {
+            dependencies: vec![DependencyEdge {
+                service_id: "db".into(),
+                condition: DependencyCondition::Started,
+            }],
+            ..ReadinessPolicy::default()
+        },
+    );
+    let operation = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, command_target("api")),
+            Actor::desktop(),
+        )
+        .unwrap();
+    assert_eq!(finished(&fixture.app, &operation).await.state, "succeeded");
+    assert!(!fixture.app.shutdown().await);
+    assert_eq!(
+        fixture.app.runtime.entry("db").status,
+        ProcessStatus::Running
+    );
+    assert!(fixture.app.runtime.entry("api").cleanup_pending);
+    std::fs::write(fixture.directory.join("allow-shutdown"), "").unwrap();
+    assert!(fixture.app.shutdown().await);
+    assert_eq!(
+        fixture.app.runtime.entry("db").status,
+        ProcessStatus::Stopped
+    );
+    fixture.close().await;
+}

@@ -1,3 +1,6 @@
+#[path = "tcp_owner.rs"]
+mod tcp_owner;
+
 #[path = "container_runtime.rs"]
 mod container_runtime;
 use crate::bindings::WorktreeEvidence;
@@ -20,6 +23,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{timeout, Duration};
 use uuid::Uuid;
+
+pub(crate) type ShutdownDependencies = HashMap<InstanceKey, HashSet<InstanceKey>>;
 
 const LOG_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 const LINE_LIMIT_BYTES: usize = 64 * 1024;
@@ -91,6 +96,7 @@ struct LogBuffer {
 struct ProcessControl {
     stop: mpsc::Sender<()>,
     terminal: watch::Receiver<ChildExit>,
+    identity: tcp_owner::ProcessIdentity,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,6 +108,7 @@ enum ChildExit {
 
 struct LaunchRecord {
     generation: Uuid,
+    isolated_root: bool,
     settings: Arc<LaunchSettings>,
 }
 
@@ -114,6 +121,7 @@ enum Invocation {
 #[derive(Clone)]
 pub(crate) struct LaunchSettings {
     cwd: PathBuf,
+    workspace_root: PathBuf,
     command: Invocation,
     stop_script: Option<Invocation>,
     status_script: Option<Invocation>,
@@ -126,6 +134,7 @@ impl LaunchSettings {
     fn resolve(command: &HandyCommand, project: &Project, environment: &Arc<Environment>) -> Self {
         Self {
             cwd: command_directory(command, project),
+            workspace_root: normalized_root(PathBuf::from(&project.base_dir)),
             command: Invocation::Shell(command.command.clone()),
             stop_script: configured(command.stop_command.as_deref())
                 .map(|script| Invocation::Shell(script.into())),
@@ -157,6 +166,7 @@ impl LaunchSettings {
             }) => {
                 let mut legacy = Self::resolve(command, project, environment);
                 legacy.cwd = RuntimeDefinition::working_directory(&root, &approved_root, &cwd)?;
+                legacy.workspace_root = normalized_root(root);
                 Ok(legacy)
             }
             Some(RuntimeDefinition::Process {
@@ -166,6 +176,7 @@ impl LaunchSettings {
                 execution,
             }) => Ok(Self {
                 cwd: RuntimeDefinition::working_directory(&root, &approved_root, &cwd)?,
+                workspace_root: normalized_root(root),
                 command: Invocation::Program(execution.start),
                 stop_script: execution.cleanup.map(Invocation::Program),
                 status_script: execution.status.map(Invocation::Program),
@@ -193,6 +204,7 @@ impl LaunchSettings {
     pub(crate) fn for_worktree(
         launch: FrozenLaunch,
         worktree: WorktreeEvidence,
+        workspace_root: PathBuf,
         environment: Arc<Environment>,
     ) -> Self {
         let program = |program: crate::execution_bindings::worktree::Program| {
@@ -207,6 +219,7 @@ impl LaunchSettings {
         };
         Self {
             cwd: launch.cwd,
+            workspace_root,
             command: program(launch.start),
             stop_script: launch.cleanup.map(program),
             status_script: launch.status.map(program),
@@ -248,6 +261,7 @@ impl LaunchSettings {
 
     pub(crate) fn matches(&self, other: &Self) -> bool {
         self.cwd == other.cwd
+            && self.workspace_root == other.workspace_root
             && self.command == other.command
             && self.stop_script == other.stop_script
             && self.status_script == other.status_script
@@ -268,6 +282,7 @@ struct Cleanup {
 struct RuntimeState {
     entries: HashMap<InstanceKey, RuntimeEntry>,
     controls: HashMap<InstanceKey, ProcessControl>,
+    worktree_reservations: HashMap<Uuid, (InstanceKey, Vec<PathBuf>, bool)>,
     launches: HashMap<InstanceKey, Arc<LaunchRecord>>,
     containers: HashMap<InstanceKey, ContainerRuntime>,
     cleanup: HashMap<InstanceKey, Cleanup>,
@@ -321,6 +336,51 @@ pub struct RuntimeManager {
     logs: Mutex<LogBuffer>,
 }
 
+pub(crate) struct WorktreeReplacementClaim<'a> {
+    runtime: &'a RuntimeManager,
+    id: Uuid,
+}
+
+impl Drop for WorktreeReplacementClaim<'_> {
+    fn drop(&mut self) {
+        self.runtime
+            .state
+            .lock()
+            .unwrap()
+            .worktree_reservations
+            .remove(&self.id);
+    }
+}
+
+impl RuntimeState {
+    fn workspace_conflicts(
+        &self,
+        key: &InstanceKey,
+        root: &std::path::Path,
+        isolated: bool,
+    ) -> bool {
+        let overlaps = |other: &InstanceKey, existing: &std::path::Path, other_isolated: bool| {
+            (isolated || other_isolated)
+                && other.lab_id() != key.lab_id()
+                && (existing.starts_with(root) || root.starts_with(existing))
+        };
+        self.launches.iter().any(|(other, launch)| {
+            overlaps(other, &launch.settings.workspace_root, launch.isolated_root)
+        }) || self
+            .worktree_reservations
+            .values()
+            .any(|(other, roots, other_isolated)| {
+                roots
+                    .iter()
+                    .any(|existing| overlaps(other, existing, *other_isolated))
+            })
+    }
+}
+
+fn normalized_root(root: PathBuf) -> PathBuf {
+    root.canonicalize().unwrap_or(root)
+}
+
 impl RuntimeManager {
     pub fn new(changes: Arc<Changes>, environment: Arc<Environment>) -> Self {
         Self {
@@ -330,6 +390,7 @@ impl RuntimeManager {
             state: Mutex::new(RuntimeState {
                 entries: HashMap::new(),
                 controls: HashMap::new(),
+                worktree_reservations: HashMap::new(),
                 launches: HashMap::new(),
                 containers: HashMap::new(),
                 cleanup: HashMap::new(),
@@ -408,8 +469,17 @@ impl RuntimeManager {
         self.logs.lock().unwrap().next_sequence
     }
 
+    #[cfg(test)]
     pub async fn shutdown(self: &Arc<Self>, _config: Config) {
-        let managed: Vec<_> = self
+        self.shutdown_with_dependencies(ShutdownDependencies::new())
+            .await;
+    }
+
+    pub(crate) async fn shutdown_with_dependencies(
+        self: &Arc<Self>,
+        prerequisites: ShutdownDependencies,
+    ) -> bool {
+        let mut remaining: HashSet<_> = self
             .state
             .lock()
             .unwrap()
@@ -418,12 +488,71 @@ impl RuntimeManager {
             .filter(|(_, entry)| entry.managed)
             .map(|(key, _)| key.clone())
             .collect();
-        let mut stops = JoinSet::new();
-        for key in managed {
-            let runtime = Arc::clone(self);
-            stops.spawn(async move { runtime.release_key(&key, None).await });
+        let mut protected = HashSet::new();
+        let mut successful = true;
+        while !remaining.is_empty() {
+            let needed: HashSet<_> = remaining
+                .iter()
+                .filter_map(|key| prerequisites.get(key))
+                .flatten()
+                .cloned()
+                .collect();
+            let batch: Vec<_> = remaining.difference(&needed).cloned().collect();
+            if batch.is_empty() {
+                for key in remaining {
+                    self.shutdown_warning(&key, "Shutdown retained a service because dependency order could not be established");
+                }
+                return false;
+            }
+            let mut stops = JoinSet::new();
+            for key in batch {
+                remaining.remove(&key);
+                if protected.contains(&key) {
+                    successful = false;
+                    self.shutdown_warning(
+                        &key,
+                        "Shutdown retained a prerequisite of a service with unfinished cleanup",
+                    );
+                    protected.extend(prerequisites.get(&key).into_iter().flatten().cloned());
+                    continue;
+                }
+                let runtime = Arc::clone(self);
+                stops.spawn(async move {
+                    let result = runtime.release_key(&key, None).await;
+                    (key, result)
+                });
+            }
+            let mut lost_worker = false;
+            while let Some(result) = stops.join_next().await {
+                match result {
+                    Ok((key, Err(error))) => {
+                        successful = false;
+                        self.shutdown_warning(&key, &error);
+                        protected.extend(prerequisites.get(&key).into_iter().flatten().cloned());
+                    }
+                    Ok((_, Ok(_))) => {}
+                    Err(_) => lost_worker = true,
+                }
+            }
+            if lost_worker {
+                for key in remaining {
+                    self.shutdown_warning(
+                        &key,
+                        "Shutdown retained a prerequisite after a cleanup worker was interrupted",
+                    );
+                }
+                return false;
+            }
         }
-        while stops.join_next().await.is_some() {}
+        successful
+    }
+
+    fn shutdown_warning(&self, key: &InstanceKey, detail: &str) {
+        let generation = self
+            .entry_instance(key)
+            .generation_id
+            .and_then(|id| Uuid::parse_str(&id).ok());
+        self.push_log(key, generation, LogStream::System, detail.to_owned());
     }
 
     // Configuration edits invalidate any observation in flight before publishing their revision.
@@ -738,6 +867,65 @@ impl RuntimeManager {
             .map(|launch| (*launch.settings).clone())
     }
 
+    fn is_isolated_workspace(&self, key: &InstanceKey) -> bool {
+        key.lab_id() != crate::instance::DEFAULT_LAB_ID
+            && crate::lab_isolation::lab_records::valid_lab_id(key.lab_id())
+    }
+
+    pub(crate) fn pin_worktree_replacement(
+        &self,
+        key: &InstanceKey,
+        previous: &LaunchSettings,
+        replacement: &LaunchSettings,
+    ) -> Result<WorktreeReplacementClaim<'_>, String> {
+        let isolated = self.is_isolated_workspace(key);
+        let mut state = self.state.lock().unwrap();
+        let roots = vec![
+            previous.workspace_root.clone(),
+            replacement.workspace_root.clone(),
+        ];
+        if roots
+            .iter()
+            .any(|root| state.workspace_conflicts(key, root, isolated))
+        {
+            return Err(
+                "LAB_RESOURCE_CONFLICT: another lab already uses this worktree root".into(),
+            );
+        }
+        let id = Uuid::new_v4();
+        state
+            .worktree_reservations
+            .insert(id, (key.clone(), roots, isolated));
+        Ok(WorktreeReplacementClaim { runtime: self, id })
+    }
+
+    pub(crate) fn tcp_listener_proof(
+        &self,
+        key: &InstanceKey,
+        generation: &str,
+        endpoint: std::net::SocketAddr,
+    ) -> Option<Vec<u64>> {
+        let generation = Uuid::parse_str(generation).ok()?;
+        let process = {
+            let state = self.state.lock().unwrap();
+            if !state
+                .launches
+                .get(key)
+                .is_some_and(|launch| launch.generation == generation)
+            {
+                return None;
+            }
+            state.controls.get(key)?.identity.clone()
+        };
+        let proof = process.listener_proof(endpoint)?;
+        let state = self.state.lock().unwrap();
+        state
+            .launches
+            .get(key)
+            .is_some_and(|launch| launch.generation == generation)
+            .then_some(proof)
+    }
+
     pub(crate) async fn start_with_settings(
         self: &Arc<Self>,
         key: &InstanceKey,
@@ -801,6 +989,14 @@ impl RuntimeManager {
             return Err("EXTERNAL_INSTANCE: cannot start over an observed service".into());
         }
 
+        // The state lock also protects process publication below. Distinct
+        // per-instance lifecycle locks cannot race a cross-lab root claim.
+        let isolated_root = self.is_isolated_workspace(key);
+        if state.workspace_conflicts(key, &settings.workspace_root, isolated_root) {
+            return Err(
+                "LAB_RESOURCE_CONFLICT: another lab already uses this worktree root".into(),
+            );
+        }
         let settings = Arc::new(settings);
         state.invalidate_probes(key);
         state.status_warnings.remove(key);
@@ -828,6 +1024,7 @@ impl RuntimeManager {
         let generation = Uuid::new_v4();
         let launch = Arc::new(LaunchRecord {
             generation,
+            isolated_root,
             settings,
         });
         let stdout = child.stdout.take();
@@ -839,6 +1036,7 @@ impl RuntimeManager {
             ProcessControl {
                 stop,
                 terminal: terminal_receiver,
+                identity: tcp_owner::ProcessIdentity::capture(pid),
             },
         );
         if launch.settings.stop_script.is_some() || launch.settings.one_shot {
@@ -1966,6 +2164,7 @@ mod tests {
         let command = command("database", long_running(), Some(cleanup_output()));
         let key = InstanceKey::default_for(&command.id);
         let launch = Arc::new(LaunchRecord {
+            isolated_root: false,
             generation: Uuid::new_v4(),
             settings: Arc::new(LaunchSettings::resolve(
                 &command,
@@ -1982,6 +2181,7 @@ mod tests {
                 ProcessControl {
                     stop,
                     terminal: terminal_receiver,
+                    identity: tcp_owner::ProcessIdentity::capture(0),
                 },
             );
             state.cleanup.insert(
@@ -2292,5 +2492,47 @@ mod tests {
 
         wait_for_status(&runtime, "api", ProcessStatus::Stopped).await;
         wait_for_status(&runtime, "worker", ProcessStatus::Stopped).await;
+    }
+}
+
+#[cfg(test)]
+mod workspace_claim_tests {
+    use super::*;
+
+    #[test]
+    fn replacement_reserves_exact_workspace_across_labs_until_drop() {
+        let runtime = RuntimeManager::new(
+            Arc::new(Changes::new()),
+            Arc::new(Environment::from_values(std::collections::BTreeMap::new())),
+        );
+        let project = Project {
+            id: "fixture".into(),
+            name: "Fixture".into(),
+            base_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+            command_ids: Vec::new(),
+        };
+        let command = HandyCommand {
+            id: "api".into(),
+            project_id: project.id.clone(),
+            name: "API".into(),
+            command: "fixture".into(),
+            cwd: ".".into(),
+            stop_command: None,
+            status_command: None,
+        };
+        let settings = LaunchSettings::resolve(&command, &project, &runtime.environment);
+        let first = InstanceKey::new("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "api");
+        let next = InstanceKey::new("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "api");
+        let claim = runtime
+            .pin_worktree_replacement(&first, &settings, &settings)
+            .unwrap();
+        assert!(matches!(
+            runtime.pin_worktree_replacement(&next, &settings, &settings),
+            Err(error) if error.starts_with("LAB_RESOURCE_CONFLICT")
+        ));
+        drop(claim);
+        assert!(runtime
+            .pin_worktree_replacement(&next, &settings, &settings)
+            .is_ok());
     }
 }
