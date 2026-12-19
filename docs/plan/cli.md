@@ -24,6 +24,9 @@ An agent host can run a script that calls Handy, checks exit codes and returns j
 | `handy services list` | Support `--project`, `--recipe`, `--service`, `--status`, `--health`, `--managed` and `--fields`. Default to ID, name, status, health and ownership summary. |
 | `handy activations list` | Return active and unresolved acquisitions, their targets, initiators and held instance IDs. |
 | `handy start --recipe ID` | Accept exactly one of `--project`, `--recipe` or `--service`. Return a receipt containing operation and activation IDs. A recipe is the batch unit. |
+| `handy start --recipe ID --dry-run --json` | Preview the transitive dependency graph, launch order and release order without creating an activation or receipt. |
+| `handy start --recipe ID --wait-for ready --timeout 60s --json` | Acquire the recipe and observe the required services and one-shot jobs. JSON starts still require `--session` and `--request-id`. |
+| `handy wait --activation ID --for ready --timeout 60s --json` | Observe readiness for a previously accepted activation without changing its claims. |
 | `handy stop --activation ID` | Release one acquisition. Return per-instance stopped, retained, failed or already released outcomes when complete. |
 | `handy operation get ID`, `handy operation wait ID` | Accept operation ID or original request UUID. Get returns the recorded state. Wait stops at a terminal state or deadline. |
 | `handy operations list` | List recent operations, with optional state, target and initiator filters and a history cursor. |
@@ -59,6 +62,7 @@ With `--json`, write one UTF-8 JSON object to stdout, including on failure. Use 
 | 6 | Wait deadline expired. The accepted operation may still be running. |
 | 1 | Other failure, including an invalid response or storage error |
 
+- Readiness waits return `READINESS_UNDEFINED` when a required long-lived service has no readiness probe. A client deadline ends observation. The accepted operation and its claims remain available through the original receipt.
 - All machine lifecycle writes require `--request-id UUID` and `--session ID`. The caller saves both with the arguments before submitting. Interactive use can generate them and display the recovery key. Capture one fresh session from `status`. Allow the same arguments on a new connection to that desktop.
 - On an uncertain response, look up the original request. Retry exactly with the saved session and key. A new runtime may return an existing receipt. Never turn a stale or unknown request into a fresh start without reconciling current state. A fresh attempt after a terminal failure uses a new UUID.
 - Bound connection and initialization to 10 seconds total and individual tool calls to 30 seconds. `--wait` on start/stop uses the same bounded operation wait as `operation wait`. Default to 30 seconds using a monotonic clock, with a positive `--timeout` duration. Clip all in-flight requests, setup and backoff to the remaining deadline. Poll by ID inside the CLI. Return the last known IDs on timeout or disconnect. Exiting a wait does not cancel the action. Phase 2 acknowledges launch. [Phase 5](05-readiness.md) adds the explicit readiness condition.

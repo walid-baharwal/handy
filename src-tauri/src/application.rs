@@ -233,6 +233,8 @@ pub struct Activation {
     acquired_generations: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     readiness_graph: Option<ExecutionGraph>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_operation_id: Option<String>,
 }
 
 impl Activation {
@@ -291,6 +293,8 @@ struct Data {
     readiness_locks: std::collections::HashMap<InstanceKey, std::sync::Weak<AsyncMutex<()>>>,
     readiness_cancellations: BTreeMap<String, tokio::sync::watch::Sender<bool>>,
     readiness_probe_slots: Arc<tokio::sync::Semaphore>,
+    readiness_monitors:
+        std::collections::HashMap<(InstanceKey, String), readiness_application::ProbeWatch>,
     config: Config,
     config_revision: u64,
     definitions: DefinitionDocument,
@@ -470,6 +474,7 @@ impl HandyApplication {
                 readiness_locks: std::collections::HashMap::new(),
                 readiness_cancellations: BTreeMap::new(),
                 readiness_probe_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+                readiness_monitors: std::collections::HashMap::new(),
                 config: loaded.document.compatibility_view(),
                 config_revision: revision,
                 definitions: loaded.document,
@@ -1140,6 +1145,7 @@ impl HandyApplication {
                     observed_service_ids: BTreeSet::new(),
                     acquired_generations: BTreeMap::new(),
                     readiness_graph: graph.clone(),
+                    start_operation_id: None,
                 });
                 (ids, Some(id))
             }
@@ -1274,6 +1280,9 @@ impl HandyApplication {
                 AppError::new("RUNTIME_UNAVAILABLE", "The operation worker is unavailable")
             }
         })?;
+        if let Some(activation) = new_activation.as_mut() {
+            activation.start_operation_id = Some(operation.id.clone());
+        }
         let stored = data.receipts.accept(&operation, new_activation.as_ref());
         #[cfg(test)]
         let stored = stored.and_then(|()| {
@@ -1729,6 +1738,7 @@ impl HandyApplication {
         let lifecycle_locks = {
             let mut data = self.data.lock().unwrap();
             data.closing = true;
+            self.changes.notify();
             for sender in data.readiness_cancellations.values() {
                 sender.send_replace(true);
             }

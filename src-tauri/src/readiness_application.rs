@@ -9,6 +9,8 @@ use crate::readiness_scheduler::{
 };
 use tokio::time::Instant as TokioInstant;
 
+pub(super) type ProbeWatch = tokio::sync::watch::Receiver<Option<bool>>;
+
 impl HandyApplication {
     pub fn readiness_settings(&self, service_id: &str) -> Result<(ReadinessPolicy, u64), AppError> {
         let data = self.data.lock().unwrap();
@@ -84,6 +86,144 @@ impl HandyApplication {
         let data = self.data.lock().unwrap();
         data.require_known_lab(lab_id)?;
         self.plan_graph_inner(&data, &data.definitions, target, lab_id, true)
+    }
+
+    pub fn activation_readiness(
+        &self,
+        activation_id: &str,
+        lab_id: &str,
+    ) -> Result<Value, AppError> {
+        let activation_id = normalize_uuid(
+            activation_id,
+            "INVALID_ACTIVATION_ID",
+            "activationId must be a UUID",
+        )?;
+        validate_lab(lab_id)?;
+        let data = self.data.lock().unwrap();
+        data.require_known_lab(lab_id)?;
+        let activation = match data.activations.get(&activation_id) {
+            Some(activation) => activation.clone(),
+            None => data
+                .receipts
+                .activation(&activation_id)
+                .map_err(receipt_read_error)?
+                .ok_or_else(activation_not_found)?,
+        };
+        if activation.lab_id != lab_id {
+            return Err(activation_not_found());
+        }
+        if activation.state == "interrupted" {
+            return Err(AppError::new(
+                "ACTIVATION_INACTIVE",
+                "The activation no longer has a usable startup",
+            ));
+        }
+        let graph = activation
+            .readiness_graph
+            .as_ref()
+            .ok_or_else(readiness_undefined)?;
+        if graph
+            .nodes
+            .values()
+            .any(|node| !node.policy.one_shot && node.policy.probe.is_none())
+        {
+            return Err(readiness_undefined());
+        }
+        let mut operation = data
+            .operations
+            .values()
+            .find(|operation| {
+                operation.action == Action::Start
+                    && operation.activation_id.as_deref() == Some(activation_id.as_str())
+            })
+            .map(|operation| data.project_progress(operation));
+        if operation.is_none() {
+            if let Some(id) = &activation.start_operation_id {
+                operation = data.receipts.operation(id).map_err(receipt_read_error)?;
+            }
+        }
+        if operation
+            .as_ref()
+            .is_some_and(|operation| operation.runtime_session_id != self.changes.session_id)
+        {
+            return Err(AppError::new(
+                "ACTIVATION_INACTIVE",
+                "This activation predates the current Handy runtime",
+            ));
+        }
+        let readiness = operation
+            .as_ref()
+            .map_or(&[][..], |operation| operation.readiness.as_slice());
+        let mut result = json!({
+            "activationId": activation_id,
+            "state": "waiting",
+            "readiness": readiness,
+            "labId": lab_id,
+        });
+        if let Some(operation) = &operation {
+            result["operationId"] = json!(operation.id);
+            result["operationState"] = json!(operation.state);
+        }
+        if let Some(failure) = readiness.iter().find(|item| {
+            matches!(
+                item.phase,
+                NodePhase::Failed | NodePhase::Blocked | NodePhase::Cancelled
+            )
+        }) {
+            result["state"] = json!("failed");
+            result["error"] = json!(AppError::new(
+                failure
+                    .cause
+                    .as_ref()
+                    .map_or("READINESS_FAILED", |cause| cause.code.as_str()),
+                "A required service did not become usable",
+            ));
+        } else if let Some(operation) = &operation {
+            if !Data::active_operation(operation) && operation.state != "succeeded" {
+                result["state"] = json!("failed");
+                result["error"] = json!(operation.error.clone().unwrap_or_else(|| AppError::new(
+                    "READINESS_FAILED",
+                    "Startup did not complete"
+                )));
+            }
+        }
+        if result["state"] == "waiting" {
+            let ready = graph.nodes.values().all(|node| {
+                let observed = readiness
+                    .iter()
+                    .find(|item| item.service_id == node.service_id);
+                if node.policy.one_shot {
+                    return observed.is_some_and(|item| item.phase == NodePhase::Completed);
+                }
+                if node.kind == NodeKind::Remote {
+                    return observed.is_some_and(|item| item.phase == NodePhase::Ready);
+                }
+                let runtime = self
+                    .runtime
+                    .entry_instance(&InstanceKey::new(lab_id, &node.service_id));
+                let current = runtime.generation_id.as_ref();
+                observed.is_some_and(|item| {
+                    item.phase == NodePhase::Ready
+                        && item
+                            .evidence
+                            .as_ref()
+                            .map(|evidence| &evidence.generation_id)
+                            == current
+                }) && activation.acquired_generations.get(&node.service_id) == current
+                    && runtime.status == ProcessStatus::Running
+                    && runtime.health == "healthy"
+            });
+            if ready {
+                result["state"] = json!("ready");
+            } else if activation.state != "starting" {
+                result["state"] = json!("failed");
+                result["error"] = json!(AppError::new(
+                    "READINESS_FAILED",
+                    "A required service generation is no longer ready"
+                ));
+            }
+        }
+        Ok(json!({"sessionId": self.changes.session_id, "data": result}))
     }
 
     pub(super) fn plan_readiness(
@@ -277,6 +417,57 @@ impl HandyApplication {
         lock
     }
 
+    fn generation_probe(
+        self: &Arc<Self>,
+        key: &InstanceKey,
+        generation: &str,
+        probe: &ReadinessProbe,
+        timing: dependency_graph::ReadinessTiming,
+    ) -> ProbeWatch {
+        let monitor_key = (key.clone(), generation.to_owned());
+        let mut data = self.data.lock().unwrap();
+        if let Some(receiver) = data.readiness_monitors.get(&monitor_key) {
+            return receiver.clone();
+        }
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        data.readiness_monitors
+            .insert(monitor_key.clone(), receiver.clone());
+        let owner = Arc::downgrade(self);
+        let changes = self.changes.subscribe();
+        let slots = Arc::clone(&data.readiness_probe_slots);
+        let probe = probe.clone();
+        tokio::spawn(monitor_generation(
+            owner,
+            monitor_key,
+            probe,
+            timing,
+            slots,
+            changes,
+            sender,
+        ));
+        receiver
+    }
+
+    fn owns_probe_generation(&self, key: &InstanceKey, generation: &str) -> bool {
+        let data = self.data.lock().unwrap();
+        if data.closing
+            || !data.activations.values().any(|activation| {
+                activation.lab_id == key.lab_id()
+                    && activation.owns()
+                    && activation
+                        .acquired_generations
+                        .get(key.command_id())
+                        .is_some_and(|held| held == generation)
+            })
+        {
+            return false;
+        }
+        let runtime = self.runtime.entry_instance(key);
+        runtime.managed
+            && runtime.generation_id.as_deref() == Some(generation)
+            && runtime.status == ProcessStatus::Running
+    }
+
     pub(super) async fn execute_readiness(
         self: Arc<Self>,
         mut operation: Operation,
@@ -327,10 +518,9 @@ impl HandyApplication {
                     |result| {
                         if result.phase == NodePhase::Failed {
                             if let Some(evidence) = &result.evidence {
-                                self.runtime.mark_probe_health(
+                                self.runtime.mark_first_probe_failure(
                                     &InstanceKey::new(&operation.lab_id, &result.service_id),
                                     &evidence.generation_id,
-                                    false,
                                 );
                             }
                         }
@@ -754,32 +944,22 @@ impl ReadinessBackend for ApplicationReadiness {
     ) -> ReadinessTask<'a, Result<bool, NodeFailure>> {
         Box::pin(async move {
             let key = InstanceKey::new(&self.lab_id, &node.service_id);
-            let _slot = self
-                .probe_slots
-                .acquire()
-                .await
-                .map_err(|_| failure("READINESS_CANCELLED"))?;
-            let good = match probe {
-                ReadinessProbe::Tcp { host, port } => {
-                    tokio::net::TcpStream::connect((*host, *port)).await.is_ok()
-                }
-                ReadinessProbe::Http { endpoint_id } | ReadinessProbe::Remote { endpoint_id } => {
-                    self.app
-                        .observe_approved_endpoint(endpoint_id)
-                        .await
-                        .is_ok_and(|value| (200..300).contains(&value.status_code))
-                }
-                ReadinessProbe::Command => self
-                    .app
-                    .runtime
-                    .probe_generation(&key, generation)
+            if node.kind == NodeKind::Remote {
+                let _slot = self
+                    .probe_slots
+                    .acquire()
                     .await
-                    .map_err(|_| failure("GENERATION_SUPERSEDED"))?,
-            };
-            if good {
-                self.app.runtime.mark_probe_health(&key, generation, true);
+                    .map_err(|_| failure("READINESS_CANCELLED"))?;
+                return Ok(probe_once(&self.app, &key, generation, probe).await);
             }
-            Ok(good)
+            let mut samples =
+                self.app
+                    .generation_probe(&key, generation, probe, node.policy.timing);
+            let sample = samples
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| failure("GENERATION_SUPERSEDED"))?;
+            Ok((*sample).unwrap_or(false))
         })
     }
 
@@ -789,6 +969,100 @@ impl ReadinessBackend for ApplicationReadiness {
         _deadline: TokioInstant,
     ) -> ReadinessTask<'a, Result<(), NodeFailure>> {
         Box::pin(async { Err(failure("USE_RELEASE_OPERATION")) })
+    }
+}
+
+async fn probe_once(
+    app: &HandyApplication,
+    key: &InstanceKey,
+    generation: &str,
+    probe: &ReadinessProbe,
+) -> bool {
+    match probe {
+        ReadinessProbe::Tcp { host, port } => {
+            tokio::net::TcpStream::connect((*host, *port)).await.is_ok()
+        }
+        ReadinessProbe::Http { endpoint_id } | ReadinessProbe::Remote { endpoint_id } => app
+            .observe_approved_endpoint(endpoint_id)
+            .await
+            .is_ok_and(|value| (200..300).contains(&value.status_code)),
+        ReadinessProbe::Command => app
+            .runtime
+            .probe_generation(key, generation)
+            .await
+            .unwrap_or(false),
+    }
+}
+
+async fn monitor_generation(
+    owner: std::sync::Weak<HandyApplication>,
+    monitor_key: (InstanceKey, String),
+    probe: ReadinessProbe,
+    timing: dependency_graph::ReadinessTiming,
+    slots: Arc<tokio::sync::Semaphore>,
+    mut changes: tokio::sync::broadcast::Receiver<crate::events::Change>,
+    sender: tokio::sync::watch::Sender<Option<bool>>,
+) {
+    let (key, generation) = &monitor_key;
+    let attempt = std::time::Duration::from_millis(timing.attempt_ms);
+    let interval = std::time::Duration::from_millis(timing.interval_ms);
+    let mut previously_healthy = false;
+    loop {
+        let Some(app) = owner
+            .upgrade()
+            .filter(|app| app.owns_probe_generation(key, generation))
+        else {
+            break;
+        };
+        let probe_result = tokio::select! {
+            sample = tokio::time::timeout(attempt, async {
+                let Ok(_permit) = slots.acquire().await else { return false };
+                probe_once(&app, key, generation, &probe).await
+            }) => sample.unwrap_or(false),
+            _ = probe_ownership_lost(&owner, key, generation, &mut changes) => break,
+        };
+        if !app.owns_probe_generation(key, generation) {
+            break;
+        }
+        if probe_result || previously_healthy {
+            app.runtime.mark_probe_health(key, generation, probe_result);
+        }
+        previously_healthy |= probe_result;
+        sender.send_replace(Some(probe_result));
+        drop(app);
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {},
+            _ = probe_ownership_lost(&owner, key, generation, &mut changes) => break,
+        }
+    }
+    if let Some(app) = owner.upgrade() {
+        app.data
+            .lock()
+            .unwrap()
+            .readiness_monitors
+            .remove(&monitor_key);
+    }
+}
+
+async fn probe_ownership_lost(
+    owner: &std::sync::Weak<HandyApplication>,
+    key: &InstanceKey,
+    generation: &str,
+    changes: &mut tokio::sync::broadcast::Receiver<crate::events::Change>,
+) {
+    loop {
+        if !owner
+            .upgrade()
+            .is_some_and(|app| app.owns_probe_generation(key, generation))
+        {
+            return;
+        }
+        if matches!(
+            changes.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        ) {
+            return;
+        }
     }
 }
 
@@ -813,4 +1087,15 @@ fn failed_launch(code: &str) -> LaunchFailure {
         cause: failure(code),
         cleanup: None,
     }
+}
+
+fn activation_not_found() -> AppError {
+    AppError::new("ACTIVATION_NOT_FOUND", "Unknown activation ID in this lab")
+}
+
+fn readiness_undefined() -> AppError {
+    AppError::new(
+        "READINESS_UNDEFINED",
+        "A required service has no readiness probe or one-shot completion",
+    )
 }
