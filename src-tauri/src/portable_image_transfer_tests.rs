@@ -1,0 +1,272 @@
+use super::{command, profile, project, AUTHOR_REF, AUTHOR_TOKEN, RECIPIENT_REF, RECIPIENT_TOKEN};
+use crate::application::{Actor, ContainerBinding, HandyApplication};
+use crate::core_tests::{
+    close_profile, command_target, finished, group_target, release, start_request,
+};
+use crate::definitions::DefinitionApplyRequest;
+use crate::execution_bindings::image_catalog_app::ImageArtifactRef;
+use crate::model::Group;
+use crate::portable::{
+    LaunchSpec, PortableExportRequest, PortableImportRequest, TargetKind, TargetRef,
+};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+const REPOSITORY: &str = "ghcr.io/handy-fixtures/database";
+const PLATFORM: &str = "linux/amd64";
+
+fn image_id(byte: &str) -> String {
+    format!("sha256:{}", byte.repeat(64))
+}
+
+struct DockerFixture {
+    root: PathBuf,
+    executable: PathBuf,
+}
+
+impl DockerFixture {
+    fn new(profile: &Path, name: &str, mode: &str) -> Self {
+        let root = profile.join(name);
+        std::fs::create_dir(&root).unwrap();
+        let executable = root.join("docker-fixture");
+        std::fs::write(
+            &executable,
+            include_str!("execution_bindings/docker_lifecycle_fixture.py"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fixture = Self { root, executable };
+        fixture.mode(mode);
+        fixture
+    }
+
+    fn mode(&self, mode: &str) {
+        std::fs::write(self.root.join("mode"), mode).unwrap();
+    }
+
+    fn calls(&self) -> Vec<Vec<String>> {
+        std::fs::read_to_string(self.root.join("calls"))
+            .map(|text| {
+                text.lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    async fn bind(&self, app: &HandyApplication, service: &str, artifact: ImageArtifactRef) {
+        app.save_container_binding(
+            service,
+            Some(ContainerBinding {
+                docker_executable: self.executable.clone(),
+                docker_config: self.root.clone(),
+                docker_context: "fixture".into(),
+                artifact,
+                candidates: Vec::new(),
+                list_local_images: false,
+            }),
+            app.snapshot().config_revision,
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn portable_published_pin_requires_recipient_cache_and_releases_only_its_container() {
+    let exact = ImageArtifactRef::Published {
+        repository: REPOSITORY.into(),
+        digest: image_id("3"),
+        platform: PLATFORM.into(),
+    };
+    let neighbor_image = ImageArtifactRef::Local {
+        image_id: image_id("1"),
+        platform: PLATFORM.into(),
+        exact_build: None,
+    };
+    let (source, author) = profile(AUTHOR_REF, AUTHOR_TOKEN);
+    let author_docker =
+        DockerFixture::new(&source, "author-docker-private-settings", "portable_cached");
+    author
+        .save_project(
+            project("author-container-project", &source),
+            vec![command(
+                "author-container-project",
+                "author-database",
+                "Pinned database",
+            )],
+            author.snapshot().config_revision,
+        )
+        .unwrap();
+    author_docker
+        .bind(&author, "author-database", exact.clone())
+        .await;
+    author
+        .save_group(
+            Group {
+                id: "author-pinned-recipe".into(),
+                name: "Pinned database recipe".into(),
+                targets: vec![command_target("author-database")],
+            },
+            author.snapshot().config_revision,
+        )
+        .unwrap();
+    let baseline = author_docker.calls();
+    let projection = author
+        .export_portable_recipe(PortableExportRequest {
+            target: TargetRef {
+                kind: TargetKind::Recipe,
+                id: "author-pinned-recipe".into(),
+            },
+        })
+        .unwrap()
+        .projection;
+    assert_eq!(author_docker.calls(), baseline);
+    assert_eq!(projection.bundle.services.len(), 1);
+    assert!(matches!(
+        &projection.bundle.services[0].launch,
+        LaunchSpec::PublishedContainer { image, .. }
+            if image.repository == REPOSITORY && image.digest == image_id("3") && image.platform == PLATFORM
+    ));
+    let bundle_json = serde_json::to_string(&projection.bundle).unwrap();
+    assert!(!bundle_json.contains("author-docker-private-settings"));
+    assert!(!bundle_json.contains("docker-fixture"));
+    assert!(!bundle_json.contains(&image_id("2")));
+
+    let (recipient, app) = profile(RECIPIENT_REF, RECIPIENT_TOKEN);
+    let docker = DockerFixture::new(&recipient, "recipient-docker-fixture", "portable_missing");
+    let preview = app
+        .preview_portable_import(
+            PortableImportRequest {
+                bundle_json,
+                reuse: Vec::new(),
+            },
+            Actor::desktop(),
+        )
+        .unwrap();
+    let receipt = app
+        .apply_portable_import(
+            DefinitionApplyRequest {
+                preview_id: preview.preview_id,
+                expected_session_id: preview.session_id,
+                expected_config_revision: preview.config_revision,
+                request_id: Uuid::new_v4().to_string(),
+            },
+            Actor::desktop(),
+        )
+        .unwrap();
+    let stack = group_target(&receipt.mapping[&projection.bundle.entry.id]);
+    let service = &receipt.mapping[&projection.bundle.services[0].id];
+    let project_id = &receipt.mapping[&projection.bundle.projects[0].id];
+    assert!(app
+        .submit(start_request(&app, stack.clone()), Actor::desktop())
+        .is_err());
+    app.reconcile().await;
+    assert!(docker.calls().is_empty());
+
+    let config = app.snapshot();
+    app.save_project(
+        project(project_id, &recipient),
+        vec![config.config.commands[service].clone()],
+        config.config_revision,
+    )
+    .unwrap();
+    docker.bind(&app, service, neighbor_image.clone()).await;
+    let wrong_binding_calls = docker.calls();
+    assert!(app
+        .submit(start_request(&app, stack.clone()), Actor::desktop())
+        .is_err());
+    assert_eq!(docker.calls(), wrong_binding_calls);
+    docker.bind(&app, service, exact).await;
+    let missing = app
+        .submit(start_request(&app, stack.clone()), Actor::desktop())
+        .unwrap();
+    assert_ne!(finished(&app, &missing).await.state, "succeeded");
+    let cold_calls = docker.calls();
+    assert!(cold_calls
+        .iter()
+        .any(|args| args.starts_with(&["image".into(), "inspect".into()])));
+    assert!(!cold_calls
+        .iter()
+        .flatten()
+        .any(|arg| matches!(arg.as_str(), "pull" | "run" | "build")));
+
+    docker.mode("portable_cached");
+    let database = app
+        .submit(start_request(&app, stack), Actor::desktop())
+        .unwrap();
+    let started = finished(&app, &database).await;
+    assert_eq!(started.state, "succeeded", "{:?}", started.error);
+    let evidence = app.runtime.entry(service).container.unwrap();
+    assert_eq!(evidence.image_id, image_id("2"));
+    assert!(evidence.verified);
+    let database_id = evidence.runtime_id.unwrap();
+
+    app.save_project(
+        project("neighbor-container-project", &recipient),
+        vec![command(
+            "neighbor-container-project",
+            "neighbor-container",
+            "Neighbor container",
+        )],
+        app.snapshot().config_revision,
+    )
+    .unwrap();
+    docker
+        .bind(&app, "neighbor-container", neighbor_image)
+        .await;
+    let neighbor = app
+        .submit(
+            start_request(&app, command_target("neighbor-container")),
+            Actor::desktop(),
+        )
+        .unwrap();
+    assert_eq!(finished(&app, &neighbor).await.state, "succeeded");
+    let neighbor_before = app.runtime.entry("neighbor-container").container.unwrap();
+    assert_ne!(
+        neighbor_before.runtime_id.as_deref(),
+        Some(database_id.as_str())
+    );
+    assert_eq!(
+        release(
+            &app,
+            database.activation_id.as_deref().unwrap(),
+            Actor::desktop()
+        )
+        .await
+        .state,
+        "succeeded"
+    );
+    assert_eq!(
+        app.runtime
+            .entry("neighbor-container")
+            .container
+            .unwrap()
+            .runtime_id,
+        neighbor_before.runtime_id
+    );
+    let snapshot = docker.calls();
+    let removed: Vec<_> = snapshot
+        .iter()
+        .filter(|args| args.starts_with(&["container".into(), "rm".into()]))
+        .filter_map(|args| args.last().map(String::as_str))
+        .collect();
+    assert_eq!(removed, [database_id.as_str()]);
+    assert!(!snapshot
+        .iter()
+        .flatten()
+        .any(|arg| matches!(arg.as_str(), "pull" | "build" | "--volumes")));
+    assert_eq!(
+        release(
+            &app,
+            neighbor.activation_id.as_deref().unwrap(),
+            Actor::desktop()
+        )
+        .await
+        .state,
+        "succeeded"
+    );
+    close_profile(app, &recipient).await;
+    close_profile(author, &source).await;
+}

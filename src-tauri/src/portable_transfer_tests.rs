@@ -1,3 +1,7 @@
+#[cfg(unix)]
+#[path = "portable_image_transfer_tests.rs"]
+mod portable_image_transfer_tests;
+
 use super::{
     close_profile, command_target, connect, definition_apply_request, finished, fixture_program,
     group_target, long_running, release, start_request, wait_started, Actor, CallToolRequestParams,
