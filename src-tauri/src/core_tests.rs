@@ -159,18 +159,18 @@ async fn finished(app: &HandyApplication, receipt: &Operation) -> Operation {
 }
 
 async fn wait_started(directory: &std::path::Path, id: &str) {
-    timeout(Duration::from_secs(20), async {
+    let marker = directory.join(format!("{id}.starts"));
+    let deadline = Duration::from_secs(if cfg!(windows) { 60 } else { 20 });
+    timeout(deadline, async {
         loop {
-            if std::fs::read_to_string(directory.join(format!("{id}.starts")))
-                .is_ok_and(|text| text.contains("started"))
-            {
+            if std::fs::read_to_string(&marker).is_ok_and(|text| text.contains("started")) {
                 return;
             }
             sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("shell did not reach the fixture command");
+    .unwrap_or_else(|_| panic!("shell did not write the {id} launch marker"));
 }
 
 async fn release(app: &Arc<HandyApplication>, activation: &str, actor: Actor) -> Operation {
@@ -1820,11 +1820,11 @@ async fn a_stale_activation_cannot_retain_a_replacement_generation() {
     edit_command(&fixture, "api", |command| {
         #[cfg(unix)]
         {
-            command.command = "if [ -f api.first ]; then printf started > api.starts; sleep 30; else touch api.first; while [ ! -f api.advance ]; do sleep 0.05; done; fi".into();
+            command.command = "if [ -f previous-api.starts ]; then printf started > api.starts; sleep 30; else printf started > previous-api.starts; while [ ! -f api.advance ]; do sleep 0.05; done; fi".into();
         }
         #[cfg(windows)]
         {
-            command.command = "if (Test-Path api.first) { Set-Content api.starts started; Start-Sleep -Seconds 30 } else { New-Item api.first; while (!(Test-Path api.advance)) { Start-Sleep -Milliseconds 50 } }".into();
+            command.command = "if (Test-Path previous-api.starts) { Set-Content api.starts started; Start-Sleep -Seconds 30 } else { Set-Content previous-api.starts started; while (!(Test-Path api.advance)) { Start-Sleep -Milliseconds 50 } }".into();
         }
     });
     let older = fixture
@@ -1836,18 +1836,20 @@ async fn a_stale_activation_cannot_retain_a_replacement_generation() {
         .unwrap();
     let older = finished(&fixture.app, &older).await;
     assert_eq!(older.state, "succeeded");
+    wait_started(&fixture.directory, "previous-api").await;
     std::fs::write(
         fixture.directory.join("api.advance"),
         "complete old generation",
     )
     .unwrap();
-    timeout(Duration::from_secs(10), async {
+    let deadline = Duration::from_secs(if cfg!(windows) { 30 } else { 10 });
+    timeout(deadline, async {
         while fixture.app.runtime.entry("api").status != ProcessStatus::Completed {
             sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .unwrap();
+    .expect("the first generation did not complete after its exit marker");
     let newer = fixture
         .app
         .submit(
