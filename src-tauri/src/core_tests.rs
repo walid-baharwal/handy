@@ -1779,15 +1779,18 @@ async fn lab_scope_keeps_same_service_processes_and_claims_independent() {
     assert_eq!(
         fixture
             .app
-            .submit(stop.clone(), Actor::agent())
+            .submit_in_lab(stop.clone(), Actor::agent(), crate::instance::DEFAULT_LAB_ID)
             .unwrap_err()
             .code,
         "ACTIVATION_NOT_FOUND"
     );
-    let released = fixture
+    let released = fixture.app.submit(stop.clone(), Actor::agent()).unwrap();
+    assert_eq!(released.lab_id, lab);
+    let retry = fixture
         .app
         .submit_in_lab(stop, Actor::agent(), lab)
         .unwrap();
+    assert_eq!(retry.id, released.id);
     assert_eq!(
         finished(&fixture.app, &released).await.results[0].outcome,
         "stopped"
