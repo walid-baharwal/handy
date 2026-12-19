@@ -60,7 +60,7 @@ jobs:
           if-no-files-found: error
       - name: Install packaged smoke dependencies
         if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: sudo apt-get install -y python3-gi gir1.2-atspi-2.0 at-spi2-core xvfb xdotool imagemagick dbus-x11 rpm2cpio cpio
+        run: sudo apt-get install -y python3-gi gir1.2-atspi-2.0 at-spi2-core xvfb xdotool imagemagick dbus-x11 libarchive-tools
       - name: Smoke extracted RPM
         if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: bash
@@ -74,10 +74,8 @@ jobs:
           fi
           scratch=$(mktemp -d "${RUNNER_TEMP}/handy-ci-smoke.XXXXXX")
           mkdir -p "$scratch/package" "$scratch/home" "$scratch/evidence"
-          echo "Reading the RPM payload"
-          rpm2cpio "${packages[0]}" > "$scratch/package.cpio"
           echo "Extracting the RPM payload"
-          (cd "$scratch/package" && cpio -idmu < "$scratch/package.cpio")
+          bsdtar -xf "${packages[0]}" -C "$scratch/package"
           binary="$scratch/package/usr/bin/handy"
           if [[ ! -x "$binary" ]]; then
             echo "The RPM did not contain an executable usr/bin/handy" >&2
