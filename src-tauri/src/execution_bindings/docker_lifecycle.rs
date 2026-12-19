@@ -573,7 +573,6 @@ struct ContainerState {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -598,9 +597,8 @@ mod tests {
             ));
             std::fs::create_dir(&root).unwrap();
             std::fs::write(root.join("mode"), mode).unwrap();
-            let executable = root.join("docker-fake");
-            std::fs::write(&executable, include_str!("docker_lifecycle_fixture.py")).unwrap();
-            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let executable = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("src/execution_bindings/docker_lifecycle_fixture.py");
             let docker = LocalDockerImages::open(executable, root.clone(), "fixture")
                 .await
                 .unwrap();
