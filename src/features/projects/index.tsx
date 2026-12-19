@@ -11,6 +11,13 @@ import {
   type CommonViewProps,
 } from "../../lib/runtime";
 import type { CommandSuggestion, Config, HandyCommand, Project } from "../../types";
+import { commandSummary, StructuredCommandFields } from "../definitions/process";
+import {
+  DefinitionReview,
+  EditConflict,
+  useDefinitionReview,
+  type DefinitionEditorProps,
+} from "../definitions/review";
 
 export function ProjectsView(
   props: CommonViewProps & {
@@ -18,6 +25,8 @@ export function ProjectsView(
     onEdit: (project: Project) => void;
     onDelete: (project: Project) => void;
     onLogs: (id: string) => void;
+    pendingTrust: ReadonlySet<string>;
+    onReviewTrust: (id: string) => void;
   },
 ) {
   const projects = Object.values(props.config.projects);
@@ -151,7 +160,7 @@ export function ProjectsView(
                                 <span className={`service-light ${status}`} />
                                 <span>
                                   <strong>{command.name}</strong>
-                                  <code>{command.command}</code>
+                                  <code>{commandSummary(command)}</code>
                                 </span>
                               </div>
                             </td>
@@ -162,7 +171,11 @@ export function ProjectsView(
                               <button title="View logs" onClick={() => props.onLogs(command.id)}>
                                 Logs
                               </button>
-                              {stoppable ? (
+                              {props.pendingTrust.has(command.id) ? (
+                                <button onClick={() => props.onReviewTrust(command.id)}>
+                                  Review execution
+                                </button>
+                              ) : stoppable ? (
                                 <button
                                   className="stop"
                                   onClick={() => props.onStop({ kind: "command", id: command.id })}
@@ -198,23 +211,26 @@ export function ProjectEditor({
   value,
   config,
   onClose,
-  onSave,
   onError,
+  ...editor
 }: {
   value?: Project;
   config: Config;
   onClose: () => void;
-  onSave: (project: Project, commands: HandyCommand[]) => Promise<void>;
   onError: (error: unknown) => void;
-}) {
+} & DefinitionEditorProps) {
   const [name, setName] = useState(value?.name ?? "");
   const [baseDir, setBaseDir] = useState(value?.baseDir ?? "");
   const [commands, setCommands] = useState<HandyCommand[]>(
     value?.commandIds.map((id) => config.commands[id]).filter(Boolean) ?? [],
   );
   const [suggestions, setSuggestions] = useState<CommandSuggestion[]>([]);
-  const [saving, setSaving] = useState(false);
   const [projectId] = useState(() => value?.id ?? crypto.randomUUID());
+  const editing = useDefinitionReview(
+    editor,
+    (draft: { project: Project; commands: HandyCommand[] }, revision) =>
+      api.previewProject(draft.project, draft.commands, revision),
+  );
 
   async function chooseFolder() {
     const selected = await open({
@@ -251,37 +267,70 @@ export function ProjectEditor({
   function addManual() {
     setCommands((current) => [
       ...current,
-      { id: crypto.randomUUID(), projectId, name: "New command", command: "", cwd: "." },
+      {
+        id: crypto.randomUUID(),
+        projectId,
+        name: "New command",
+        command: "",
+        cwd: ".",
+        execution: { start: { executable: "", args: [] } },
+      },
     ]);
   }
 
-  async function submit(event: React.FormEvent) {
+  function submit(event: React.FormEvent) {
     event.preventDefault();
-    setSaving(true);
-    try {
-      await onSave(
-        {
-          id: projectId,
-          name: name.trim(),
-          baseDir,
-          commandIds: commands.map((command) => command.id),
-        },
-        commands,
-      );
-    } catch (error) {
-      onError(error);
-      setSaving(false);
-    }
+    void editing.preview({
+      project: {
+        id: projectId,
+        name: name.trim(),
+        baseDir,
+        commandIds: commands.map((command) => command.id),
+      },
+      commands,
+    });
+  }
+
+  const modal = {
+    title: value ? "Edit project" : "Add project",
+    subtitle: "Commands run locally inside this folder.",
+    wide: true,
+    onClose,
+  };
+  if (editing.review) {
+    return (
+      <Modal
+        {...modal}
+        onClose={() => {
+          if (!editing.applying) onClose();
+        }}
+      >
+        <DefinitionReview
+          review={editing.review}
+          stale={editing.stale}
+          applying={editing.applying}
+          error={editing.error}
+          onBack={editing.back}
+          onApply={editing.apply}
+        />
+      </Modal>
+    );
   }
 
   return (
-    <Modal
-      title={value ? "Edit project" : "Add project"}
-      subtitle="Commands run locally inside this folder."
-      onClose={onClose}
-      wide
-    >
+    <Modal {...modal}>
       <form onSubmit={submit}>
+        {editing.stale && (
+          <EditConflict
+            revision={editor.configRevision}
+            onReviewLatest={editing.useLatestRevision}
+          />
+        )}
+        {editing.error && (
+          <div className="error-banner" role="alert">
+            <span>{editing.error}</span>
+          </div>
+        )}
         <label>
           Project folder
           <div className="folder-field">
@@ -351,49 +400,60 @@ export function ProjectEditor({
                   }
                   placeholder="Service name"
                 />
-                <input
-                  aria-label="Shell command"
-                  required
-                  className="mono-input"
-                  value={command.command}
-                  onChange={(event) =>
-                    setCommands(updateAt(commands, index, { command: event.target.value }))
-                  }
-                  placeholder="pnpm dev"
-                />
-                <div className="split-fields">
-                  <input
-                    aria-label="Working directory"
-                    value={command.cwd}
-                    onChange={(event) =>
-                      setCommands(updateAt(commands, index, { cwd: event.target.value }))
-                    }
-                    placeholder="Relative directory (.)"
+                {command.execution ? (
+                  <StructuredCommandFields
+                    command={{ ...command, execution: command.execution }}
+                    onChange={(patch) => setCommands(updateAt(commands, index, patch))}
                   />
-                  <input
-                    aria-label="Optional stop command"
-                    value={command.stopCommand ?? ""}
-                    onChange={(event) =>
-                      setCommands(
-                        updateAt(commands, index, { stopCommand: event.target.value || undefined }),
-                      )
-                    }
-                    placeholder="Optional stop command"
-                  />
-                </div>
-                <input
-                  aria-label="Optional status command"
-                  className="mono-input"
-                  value={command.statusCommand ?? ""}
-                  onChange={(event) =>
-                    setCommands(
-                      updateAt(commands, index, {
-                        statusCommand: event.target.value || undefined,
-                      }),
-                    )
-                  }
-                  placeholder="Optional status command (exit 0 = running)"
-                />
+                ) : (
+                  <>
+                    <input
+                      aria-label="Shell command"
+                      required
+                      className="mono-input"
+                      value={command.command}
+                      onChange={(event) =>
+                        setCommands(updateAt(commands, index, { command: event.target.value }))
+                      }
+                      placeholder="pnpm dev"
+                    />
+                    <div className="split-fields">
+                      <input
+                        aria-label="Working directory"
+                        value={command.cwd}
+                        onChange={(event) =>
+                          setCommands(updateAt(commands, index, { cwd: event.target.value }))
+                        }
+                        placeholder="Relative directory (.)"
+                      />
+                      <input
+                        aria-label="Optional stop command"
+                        value={command.stopCommand ?? ""}
+                        onChange={(event) =>
+                          setCommands(
+                            updateAt(commands, index, {
+                              stopCommand: event.target.value || undefined,
+                            }),
+                          )
+                        }
+                        placeholder="Optional stop command"
+                      />
+                    </div>
+                    <input
+                      aria-label="Optional status command"
+                      className="mono-input"
+                      value={command.statusCommand ?? ""}
+                      onChange={(event) =>
+                        setCommands(
+                          updateAt(commands, index, {
+                            statusCommand: event.target.value || undefined,
+                          }),
+                        )
+                      }
+                      placeholder="Optional status command (exit 0 = running)"
+                    />
+                  </>
+                )}
               </div>
               <button
                 type="button"
@@ -410,8 +470,8 @@ export function ProjectEditor({
           <button type="button" onClick={onClose}>
             Cancel
           </button>
-          <button className="primary" disabled={saving} type="submit">
-            {saving ? "Saving…" : "Save project"}
+          <button className="primary" disabled={editing.previewing || editing.stale} type="submit">
+            {editing.previewing ? "Loading preview…" : "Preview project"}
           </button>
         </div>
       </form>

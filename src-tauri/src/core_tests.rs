@@ -1271,9 +1271,9 @@ async fn oversized_log_lines_are_bounded_and_response_truncation_advances_the_cu
 }
 
 #[tokio::test]
-async fn config_v1_round_trips_without_migration_or_execution_metadata() {
+async fn legacy_projection_remains_v1_and_runtime_does_not_write_v2_definitions() {
     let fixture = Fixture::new();
-    let saved = std::fs::read(fixture.directory.join("config.v1.json")).unwrap();
+    let saved = std::fs::read(fixture.directory.join("config.v2.json")).unwrap();
     let snapshot = fixture.app.snapshot();
     assert_eq!(snapshot.config.schema_version, 1);
     let receipt = fixture
@@ -1285,7 +1285,7 @@ async fn config_v1_round_trips_without_migration_or_execution_metadata() {
         .unwrap();
     finished(&fixture.app, &receipt).await;
     assert_eq!(
-        std::fs::read(fixture.directory.join("config.v1.json")).unwrap(),
+        std::fs::read(fixture.directory.join("config.v2.json")).unwrap(),
         saved
     );
     let agent = fixture.app.agent_snapshot();
@@ -1892,5 +1892,367 @@ async fn a_stale_activation_cannot_retain_a_replacement_generation() {
     )
     .await;
     assert_eq!(stale.results[0].outcome, "already_released");
+    fixture.close().await;
+}
+
+fn definition_apply_request(
+    preview: &crate::definitions::DefinitionPreview,
+) -> crate::definitions::DefinitionApplyRequest {
+    crate::definitions::DefinitionApplyRequest {
+        preview_id: preview.preview_id.clone(),
+        expected_session_id: preview.validation.session_id.clone(),
+        expected_config_revision: preview.validation.config_revision,
+        request_id: Uuid::new_v4().to_string(),
+    }
+}
+
+fn fixture_program(unix: &str, windows: &str) -> crate::definitions::Program {
+    let _ = (unix, windows);
+    #[cfg(unix)]
+    let (executable, args) = ("/bin/sh", vec!["-c".into(), unix.into()]);
+    #[cfg(windows)]
+    let (executable, args) = (
+        "powershell.exe",
+        vec!["-NoProfile".into(), "-Command".into(), windows.into()],
+    );
+    crate::definitions::Program {
+        executable: executable.into(),
+        args,
+    }
+}
+
+#[tokio::test]
+async fn pending_trust_blocks_status_start_and_cleanup_through_restart() {
+    use crate::definitions::{DefinitionChange, DefinitionKind, ProcessExecution};
+
+    let fixture = Fixture::new();
+    let preview = fixture
+        .app
+        .preview_definition(
+            DefinitionChange::Service {
+                id: None,
+                project_id: Some("p".into()),
+                name: Some("Agent program".into()),
+                cwd: Some(".".into()),
+                root_slot: None,
+                required_bindings: None,
+                execution: Some(ProcessExecution {
+                    start: fixture_program(
+                        "printf started > typed.starts; sleep 30",
+                        "Set-Content typed.starts started; Start-Sleep -Seconds 30",
+                    ),
+                    status: Some(fixture_program(
+                        "printf started > typed-probe.starts; exit 1",
+                        "Set-Content typed-probe.starts started; exit 1",
+                    )),
+                    cleanup: Some(fixture_program(
+                        "printf cleaned > typed-cleaned",
+                        "Set-Content typed-cleaned cleaned",
+                    )),
+                }),
+            },
+            Actor::agent(),
+        )
+        .unwrap();
+    assert_eq!(preview.validation.trust_changes.len(), 1);
+    assert!(!preview.validation.trust_changes[0].approved);
+    assert!(!fixture.directory.join("typed-probe.starts").exists());
+    let request = definition_apply_request(&preview);
+    let applied = fixture
+        .app
+        .apply_definition(request.clone(), Actor::agent())
+        .unwrap();
+    let id = &applied.targets[0].id;
+    fixture.app.reconcile().await;
+    assert!(!fixture.directory.join("typed-probe.starts").exists());
+    let blocked = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, command_target(id)),
+            Actor::agent(),
+        )
+        .unwrap_err();
+    assert_eq!(blocked.code, "EXECUTION_UNAPPROVED");
+    let stop = fixture
+        .app
+        .stop_desktop_target(
+            &command_target(id),
+            &Uuid::new_v4().to_string(),
+            &fixture.app.changes.session_id,
+        )
+        .unwrap();
+    assert_eq!(finished(&fixture.app, &stop[0]).await.state, "failed");
+    assert!(!fixture.directory.join("typed-cleaned").exists());
+
+    let Fixture { directory, app } = fixture;
+    shutdown_owner(app, &directory).await;
+    let fixture = Fixture {
+        app: HandyApplication::open(directory.clone()).unwrap(),
+        directory,
+    };
+    fixture.app.reconcile().await;
+    assert!(!fixture.directory.join("typed-probe.starts").exists());
+    let replay = fixture
+        .app
+        .apply_definition(request, Actor::agent())
+        .unwrap();
+    assert_eq!(replay.config_revision, applied.config_revision);
+    assert_eq!(replay.targets, applied.targets);
+    let remote = fixture
+        .app
+        .inspect_definition(DefinitionKind::Service, id)
+        .unwrap();
+    assert_eq!(remote["approved"], false);
+    assert!(!remote.to_string().contains("typed-probe"));
+    let before = fixture.app.review_definition_trust(id).unwrap();
+    let approved = fixture
+        .app
+        .approve_definition_trust(id, before.config_revision, before.execution_revision)
+        .unwrap();
+    assert!(approved.approved);
+    assert!(!fixture.directory.join("typed.starts").exists());
+    assert!(!fixture.directory.join("typed-probe.starts").exists());
+
+    let launched = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, command_target(id)),
+            Actor::desktop(),
+        )
+        .unwrap();
+    assert_eq!(finished(&fixture.app, &launched).await.state, "succeeded");
+    wait_started(&fixture.directory, "typed").await;
+    wait_started(&fixture.directory, "typed-probe").await;
+    let stopped = release(
+        &fixture.app,
+        launched.activation_id.as_deref().unwrap(),
+        Actor::desktop(),
+    )
+    .await;
+    assert_eq!(stopped.state, "succeeded");
+    assert!(fixture.directory.join("typed-cleaned").exists());
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn definition_apply_reconciles_uncertain_commit_and_preserves_exact_retry_after_later_edit() {
+    use crate::definitions::DefinitionChange;
+
+    let fixture = Fixture::new();
+    let actor = Actor::agent();
+    let first = fixture
+        .app
+        .preview_definition(
+            DefinitionChange::Recipe {
+                id: Some("first".into()),
+                name: Some("Updated".into()),
+                targets: None,
+            },
+            actor.clone(),
+        )
+        .unwrap();
+    let competing = fixture
+        .app
+        .preview_definition(
+            DefinitionChange::Recipe {
+                id: Some("first".into()),
+                name: Some("Competing".into()),
+                targets: None,
+            },
+            actor.clone(),
+        )
+        .unwrap();
+    let key = definition_apply_request(&first);
+    let blocked_stage = fixture.directory.join("config.v2.stage.tmp");
+    std::fs::create_dir(&blocked_stage).unwrap();
+    let before_replace = fixture
+        .app
+        .apply_definition(key.clone(), actor.clone())
+        .unwrap_err();
+    assert_eq!(before_replace.code, "CONFIG_WRITE_FAILED");
+    assert_eq!(fixture.app.snapshot().config.groups["first"].name, "first");
+    std::fs::remove_dir(&blocked_stage).unwrap();
+
+    fixture.app.fail_definition_directory_sync(true);
+    let uncertain = fixture
+        .app
+        .apply_definition(key.clone(), actor.clone())
+        .unwrap_err();
+    assert_eq!(uncertain.code, "CONFIG_DURABILITY_UNCERTAIN");
+    assert!(uncertain.message.contains(&key.request_id));
+    assert_eq!(fixture.app.snapshot().config.groups["first"].name, "first");
+    assert_eq!(
+        fixture
+            .app
+            .apply_definition(definition_apply_request(&competing), actor.clone())
+            .unwrap_err()
+            .code,
+        "CONFIG_DURABILITY_UNCERTAIN"
+    );
+    fixture.app.fail_definition_directory_sync(false);
+    let resolved = fixture
+        .app
+        .apply_definition(key.clone(), Actor::agent())
+        .unwrap();
+    assert_eq!(
+        fixture.app.snapshot().config.groups["first"].name,
+        "Updated"
+    );
+    assert_eq!(
+        fixture
+            .app
+            .apply_definition(definition_apply_request(&competing), actor.clone())
+            .unwrap_err()
+            .code,
+        "CONFIG_CONFLICT"
+    );
+
+    let later = fixture
+        .app
+        .preview_definition(
+            DefinitionChange::Recipe {
+                id: Some("first".into()),
+                name: Some("Later".into()),
+                targets: None,
+            },
+            actor.clone(),
+        )
+        .unwrap();
+    fixture
+        .app
+        .apply_definition(definition_apply_request(&later), actor.clone())
+        .unwrap();
+    let Fixture { directory, app } = fixture;
+    shutdown_owner(app, &directory).await;
+    let app = HandyApplication::open(directory.clone()).unwrap();
+    let retry = app.apply_definition(key, Actor::agent()).unwrap();
+    assert_eq!(retry.config_revision, resolved.config_revision);
+    assert_eq!(app.snapshot().config.groups["first"].name, "Later");
+    close_profile(app, &directory).await;
+}
+
+#[tokio::test]
+async fn definition_edit_protects_indirect_active_recipe_membership_but_permits_a_new_name() {
+    use crate::definitions::DefinitionChange;
+
+    let fixture = Fixture::new();
+    fixture
+        .app
+        .save_group(
+            Group {
+                id: "parent".into(),
+                name: "Parent".into(),
+                targets: vec![group_target("first")],
+            },
+            fixture.app.snapshot().config_revision,
+        )
+        .unwrap();
+    let started = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, group_target("parent")),
+            Actor::desktop(),
+        )
+        .unwrap();
+    assert_eq!(finished(&fixture.app, &started).await.state, "succeeded");
+
+    let actor = Actor::agent();
+    let membership = fixture
+        .app
+        .preview_definition(
+            DefinitionChange::Recipe {
+                id: Some("first".into()),
+                name: None,
+                targets: Some(vec![command_target("api")]),
+            },
+            actor.clone(),
+        )
+        .unwrap();
+    assert_eq!(membership.validation.affected_active_instances.len(), 2);
+    assert_eq!(
+        fixture
+            .app
+            .apply_definition(definition_apply_request(&membership), actor.clone())
+            .unwrap_err()
+            .code,
+        "SERVICE_IN_USE"
+    );
+    let display = fixture
+        .app
+        .preview_definition(
+            DefinitionChange::Recipe {
+                id: Some("first".into()),
+                name: Some("Renamed".into()),
+                targets: None,
+            },
+            actor.clone(),
+        )
+        .unwrap();
+    assert!(display.validation.affected_active_instances.is_empty());
+    fixture
+        .app
+        .apply_definition(definition_apply_request(&display), actor)
+        .unwrap();
+    assert_eq!(
+        fixture.app.snapshot().config.groups["first"].name,
+        "Renamed"
+    );
+    assert_eq!(
+        fixture.app.runtime.entry("db").status,
+        ProcessStatus::Running
+    );
+    fixture.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn definition_apply_rechecks_a_working_directory_symlink_after_preview() {
+    use crate::definitions::DefinitionChange;
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let root = fixture.directory.join("workspace");
+    let inside = root.join("inside");
+    let outside = fixture.directory.join("outside");
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let moved = root.join("selected");
+    symlink(&inside, &moved).unwrap();
+    let snapshot = fixture.app.snapshot();
+    let mut project = snapshot.config.projects["p"].clone();
+    project.base_dir = root.to_string_lossy().into_owned();
+    fixture
+        .app
+        .save_project(
+            project,
+            snapshot.config.commands.into_values().collect(),
+            snapshot.config_revision,
+        )
+        .unwrap();
+
+    let preview = fixture
+        .app
+        .preview_definition(
+            DefinitionChange::Service {
+                id: Some("api".into()),
+                project_id: None,
+                name: None,
+                cwd: Some("selected".into()),
+                root_slot: None,
+                required_bindings: None,
+                execution: None,
+            },
+            Actor::agent(),
+        )
+        .unwrap();
+    std::fs::remove_file(&moved).unwrap();
+    symlink(outside, &moved).unwrap();
+    let error = fixture
+        .app
+        .apply_definition(definition_apply_request(&preview), Actor::agent())
+        .unwrap_err();
+    assert_eq!(error.code, "VALIDATION_ERROR");
+    assert!(error.message.contains("outside its approved root"));
+    assert_eq!(fixture.app.snapshot().config.commands["api"].cwd, ".");
     fixture.close().await;
 }

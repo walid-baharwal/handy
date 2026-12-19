@@ -46,11 +46,17 @@ impl InstanceGuard {
 }
 
 #[derive(Clone, Default)]
-pub struct Access(Arc<Mutex<Option<String>>>);
+pub struct Access(Arc<Mutex<AutomationAccess>>);
 
-impl Access {
-    fn token_matches(expected: Option<&String>, token: &str) -> bool {
-        expected.is_some_and(|expected| {
+#[derive(Default)]
+struct AutomationAccess {
+    token: Option<String>,
+    definition_edits: bool,
+}
+
+impl AutomationAccess {
+    fn authorized(&self, token: &str) -> bool {
+        self.token.as_ref().is_some_and(|expected| {
             let difference = expected
                 .as_bytes()
                 .iter()
@@ -59,9 +65,11 @@ impl Access {
             expected.len() == token.len() && difference == 0
         })
     }
+}
 
+impl Access {
     pub fn authorized(&self, token: &str) -> bool {
-        Self::token_matches(self.0.lock().unwrap().as_ref(), token)
+        self.0.lock().unwrap().authorized(token)
     }
 
     pub(crate) fn with_authorized<T>(
@@ -70,13 +78,35 @@ impl Access {
         action: impl FnOnce() -> Result<T, crate::application::AppError>,
     ) -> Result<T, crate::application::AppError> {
         let access = self.0.lock().unwrap();
-        if !Self::token_matches(access.as_ref(), token) {
+        if !access.authorized(token) {
             return Err(crate::application::AppError::new(
                 "ACCESS_REVOKED",
                 "Local automation access was revoked",
             ));
         }
-        // Admission must finish before this access can be disabled or rotated.
+        action()
+    }
+
+    pub(crate) fn with_definition_edits<T>(
+        &self,
+        token: &str,
+        action: impl FnOnce() -> Result<T, crate::application::AppError>,
+    ) -> Result<T, crate::application::AppError> {
+        use crate::application::AppError;
+        // Hold until apply finishes so rotation or disable cannot race an authorized commit.
+        let access = self.0.lock().unwrap();
+        if !access.authorized(token) {
+            return Err(AppError::new(
+                "ACCESS_REVOKED",
+                "Local automation access was revoked",
+            ));
+        }
+        if !access.definition_edits {
+            return Err(AppError::new(
+                "DEFINITION_EDITS_DISABLED",
+                "Enable Allow definition edits in Handy before applying definitions",
+            ));
+        }
         action()
     }
 }
@@ -93,6 +123,7 @@ struct Connection {
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionStatus {
     pub enabled: bool,
+    pub definition_edits_enabled: bool,
     pub connection_file: String,
 }
 
@@ -279,16 +310,31 @@ impl LocalEndpoint {
         })
     }
 
-    pub fn status(&self) -> ConnectionStatus {
+    fn status_for(&self, access: &AutomationAccess) -> ConnectionStatus {
         ConnectionStatus {
-            enabled: self.access.0.lock().unwrap().is_some(),
+            enabled: access.token.is_some(),
+            definition_edits_enabled: access.definition_edits,
             connection_file: self.connection_file.display().to_string(),
         }
     }
 
+    pub fn status(&self) -> ConnectionStatus {
+        self.status_for(&self.access.0.lock().unwrap())
+    }
+
+    pub fn set_definition_edits(&self, enabled: bool) -> Result<ConnectionStatus, String> {
+        let mut access = self.access.0.lock().unwrap();
+        if enabled && access.token.is_none() {
+            return Err("Enable local automation before allowing definition edits".into());
+        }
+        access.definition_edits = enabled;
+        Ok(self.status_for(&access))
+    }
+
     pub fn set_enabled(&self, enabled: bool) -> Result<ConnectionStatus, String> {
         let mut access = self.access.0.lock().unwrap();
-        *access = None;
+        let prior_definition_edits = access.definition_edits;
+        *access = AutomationAccess::default();
         if self.connection_file.exists() {
             fs::remove_file(&self.connection_file)
                 .map_err(|_| "Could not remove MCP credentials")?;
@@ -303,18 +349,16 @@ impl LocalEndpoint {
                     runtime_session_id: self.session_id.clone(),
                 },
             )?;
-            *access = Some(token);
+            access.token = Some(token);
+            access.definition_edits = prior_definition_edits;
         }
-        Ok(ConnectionStatus {
-            enabled,
-            connection_file: self.connection_file.display().to_string(),
-        })
+        Ok(self.status_for(&access))
     }
 }
 
 impl Drop for LocalEndpoint {
     fn drop(&mut self) {
-        *self.access.0.lock().unwrap() = None;
+        *self.access.0.lock().unwrap() = AutomationAccess::default();
         self.task.abort();
         let _ = fs::remove_file(&self.connection_file);
     }

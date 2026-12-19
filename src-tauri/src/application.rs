@@ -1,15 +1,22 @@
+use crate::definition_store::DefinitionStore;
+use crate::definitions::{
+    AppliedDefinitionRequest, DefinitionApplied, DefinitionApplyRequest, DefinitionChange,
+    DefinitionDiff, DefinitionDocument, DefinitionKind, DefinitionPreview, DefinitionRef,
+    DefinitionTrustReview, DefinitionValidation, DesktopServiceChange, LocalExecution,
+    ProcessExecution, TrustChange,
+};
 use crate::events::Changes;
 use crate::instance::{InstanceKey, DEFAULT_LAB_ID};
 use crate::model::{Config, Group, HandyCommand, Project, TargetKind, TargetRef};
 use crate::receipt_store::{HistoryCursor, HistoryFilter, HistoryPage, ReceiptStore};
 use crate::runtime::{LogEntry, ProcessStatus, RuntimeEntry, RuntimeManager, StartDisposition};
 use crate::security::Environment;
-use crate::store::ConfigStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
@@ -215,9 +222,19 @@ impl Activation {
     }
 }
 
+struct PendingDefinitionPreview {
+    deadline: Instant,
+    scope: String,
+    response: DefinitionPreview,
+    document: DefinitionDocument,
+}
+
 struct Data {
     config: Config,
     config_revision: u64,
+    definitions: DefinitionDocument,
+    previews: BTreeMap<String, PendingDefinitionPreview>,
+    unconfirmed_definitions: Option<(DefinitionDocument, Option<String>)>,
     receipts: ReceiptStore,
     operations: BTreeMap<String, Operation>,
     activations: BTreeMap<String, Activation>,
@@ -305,6 +322,7 @@ pub struct Snapshot {
     pub activations: Vec<Activation>,
     pub operations: Vec<Operation>,
     pub startup_warning: Option<String>,
+    pub pending_trust_service_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -336,7 +354,7 @@ pub struct LogPage {
 
 pub struct HandyApplication {
     data: Mutex<Data>,
-    store: ConfigStore,
+    store: DefinitionStore,
     pub runtime: Arc<RuntimeManager>,
     pub changes: Arc<Changes>,
     gate: AsyncMutex<()>,
@@ -358,15 +376,24 @@ impl HandyApplication {
         environment: Arc<Environment>,
     ) -> Result<Arc<Self>, String> {
         let owner = crate::ipc::InstanceGuard::acquire(&directory)?;
-        let store = ConfigStore::new(directory.clone())?;
-        let loaded = store.load();
+        let (store, loaded) = DefinitionStore::open(&directory)?;
         let receipts = ReceiptStore::open(&directory)?;
         let changes = Arc::new(Changes::new());
         let (queue, mut receiver) = tokio::sync::mpsc::channel(START_LIMIT + RELEASE_QUEUE_RESERVE);
+        let revision = loaded.document.revision;
+        let runtime = Arc::new(RuntimeManager::new(changes.clone(), environment));
+        runtime.configuration_with_definitions(
+            revision,
+            &[],
+            loaded.document.runtime_definitions(),
+        );
         let app = Arc::new(Self {
             data: Mutex::new(Data {
-                config: loaded.config,
-                config_revision: 1,
+                config: loaded.document.compatibility_view(),
+                config_revision: revision,
+                definitions: loaded.document,
+                previews: BTreeMap::new(),
+                unconfirmed_definitions: None,
                 receipts,
                 operations: BTreeMap::new(),
                 activations: BTreeMap::new(),
@@ -380,7 +407,7 @@ impl HandyApplication {
                 fixture_labs: BTreeSet::new(),
             }),
             store,
-            runtime: Arc::new(RuntimeManager::new(changes.clone(), environment)),
+            runtime,
             changes,
             gate: AsyncMutex::new(()),
             queue,
@@ -598,6 +625,30 @@ impl HandyApplication {
     pub fn compact_snapshot_for_lab(&self, lab: &str) -> Result<Snapshot, AppError> {
         validate_lab(lab)?;
         let data = self.data.lock().unwrap();
+        self.compact_snapshot_for_data(&data, lab)
+    }
+
+    pub fn compact_desktop_snapshot(
+        &self,
+    ) -> Result<(Snapshot, BTreeMap<String, ProcessExecution>), AppError> {
+        let data = self.data.lock().unwrap();
+        let executions = data
+            .definitions
+            .local
+            .execution
+            .iter()
+            .filter_map(|(id, record)| match &record.execution {
+                LocalExecution::Process(execution) => Some((id.clone(), execution.clone())),
+                LocalExecution::Legacy { .. } => None,
+            })
+            .collect();
+        Ok((
+            self.compact_snapshot_for_data(&data, DEFAULT_LAB_ID)?,
+            executions,
+        ))
+    }
+
+    fn compact_snapshot_for_data(&self, data: &Data, lab: &str) -> Result<Snapshot, AppError> {
         let mut operations: Vec<_> = data
             .operations
             .values()
@@ -684,6 +735,14 @@ impl HandyApplication {
                 .storage_warning
                 .clone()
                 .or_else(|| data.initial_warning.clone()),
+            pending_trust_service_ids: data
+                .definitions
+                .local
+                .execution
+                .iter()
+                .filter(|(_, record)| !record.approved())
+                .map(|(id, _)| id.clone())
+                .collect(),
         }
     }
 
@@ -841,6 +900,7 @@ impl HandyApplication {
             }
             return Ok(receipt);
         }
+        self.reconcile_definition_commit(&mut data)?;
         data.flush_receipts()
             .map_err(|message| AppError::new("RECEIPT_WRITE_FAILED", message))?;
         if data.closing {
@@ -896,6 +956,25 @@ impl HandyApplication {
                         "EMPTY_TARGET",
                         "The target contains no services",
                     ));
+                }
+                for id in &ids {
+                    let record = &data.definitions.local.execution[id];
+                    if !record.approved() {
+                        return Err(AppError::new(
+                            "EXECUTION_UNAPPROVED",
+                            "Review pending service execution settings in Handy before starting",
+                        ));
+                    }
+                    if !data
+                        .definitions
+                        .missing_bindings(&data.definitions.definitions.services[id])
+                        .is_empty()
+                    {
+                        return Err(AppError::new(
+                            "BINDING_UNRESOLVED",
+                            "Bind the service's required local inputs before starting",
+                        ));
+                    }
                 }
                 let id = Uuid::new_v4().to_string();
                 new_activation = Some(Activation {
@@ -1309,7 +1388,10 @@ impl HandyApplication {
     pub async fn reconcile(&self) {
         let _guard = self.gate.lock().await;
         let (config, revision) = {
-            let data = self.data.lock().unwrap();
+            let mut data = self.data.lock().unwrap();
+            if self.reconcile_definition_commit(&mut data).is_err() {
+                return;
+            }
             (data.config.clone(), data.config_revision)
         };
         self.runtime.refresh_statuses(&config, revision).await;
@@ -1332,6 +1414,7 @@ impl HandyApplication {
         mutate: impl FnOnce(&mut Config) -> Result<(), String>,
     ) -> Result<Config, AppError> {
         let mut data = self.data.lock().unwrap();
+        self.reconcile_definition_commit(&mut data)?;
         if expected_revision != data.config_revision {
             return Err(AppError::new(
                 "CONFIG_CONFLICT",
@@ -1398,29 +1481,528 @@ impl HandyApplication {
                 ));
             }
         }
-        self.store.save(&next)?;
+        let mut document = data.definitions.clone();
+        document.sync_desktop_config(next.clone(), data.config_revision + 1);
+        self.require_edit_safe(&data, &document)?;
+        self.commit_definitions(&mut data, document, None)?;
+        Ok(next)
+    }
+
+    pub fn preview_desktop_project(
+        &self,
+        mut project: Project,
+        commands: Vec<DesktopServiceChange>,
+        expected_config_revision: u64,
+    ) -> Result<DefinitionPreview, AppError> {
+        let mut data = self.data.lock().unwrap();
+        self.reconcile_definition_commit(&mut data)?;
+        self.check_definition_revision(&data, expected_config_revision)?;
+        let project_id = project.id.clone();
+        let old_project = data.config.projects.get(&project_id).cloned();
+        let mut config = data.config.clone();
+        if !std::path::Path::new(&project.base_dir).is_dir() {
+            return Err(AppError::new(
+                "VALIDATION_ERROR",
+                "Choose an existing project folder",
+            ));
+        }
+        let mut ids = HashSet::new();
+        if commands
+            .iter()
+            .any(|entry| entry.command.project_id != project.id || !ids.insert(&entry.command.id))
+        {
+            return Err(AppError::new(
+                "VALIDATION_ERROR",
+                "Each project command requires a distinct ID and its own project",
+            ));
+        }
+        if let Some(existing) = config.projects.get(&project.id) {
+            for id in &existing.command_ids {
+                config.commands.remove(id);
+            }
+        }
+        project.command_ids = commands
+            .iter()
+            .map(|entry| entry.command.id.clone())
+            .collect();
+        config.projects.insert(project.id.clone(), project);
+        for entry in &commands {
+            let mut command = entry.command.clone();
+            if entry.execution.is_some() {
+                command.command = "[structured process]".into();
+                command.stop_command = None;
+                command.status_command = None;
+            }
+            config.commands.insert(command.id.clone(), command);
+        }
+        config.validate()?;
+        let revision = data.config_revision + 1;
+        let mut next = data.definitions.clone();
+        next.sync_desktop_config(config, revision);
+        for entry in &commands {
+            if let Some(execution) = &entry.execution {
+                next.set_desktop_process(&entry.command.id, execution.clone(), revision)?;
+            }
+        }
+        next.validate()?;
+        let targets = commands
+            .into_iter()
+            .map(|entry| DefinitionRef {
+                kind: DefinitionKind::Service,
+                id: entry.command.id,
+            })
+            .collect();
+        let next_project = &next.definitions.projects[&project_id];
+        let old_root = data.definitions.local.roots.get(&project_id);
+        let new_root = next.local.roots.get(&project_id);
+        let mut extra = Vec::new();
+        let mut before = old_project.as_ref().map(|project| json!({
+            "name": project.name, "serviceIds": project.command_ids, "folder": "[local folder]",
+        })).unwrap_or(Value::Null);
+        let mut after = json!({
+            "name": next_project.name, "serviceIds": next_project.service_ids,
+            "folder": if old_root != new_root { "[local folder changed]" } else { "[local folder]" },
+        });
+        self.runtime.environment.project_agent(&mut before);
+        self.runtime.environment.project_agent(&mut after);
+        if before != after {
+            extra.push(DefinitionDiff {
+                field: project_id.clone(),
+                before,
+                after,
+            });
+        }
+        if let Some(old_project) = old_project {
+            for id in old_project
+                .command_ids
+                .iter()
+                .filter(|id| !next_project.service_ids.contains(id))
+            {
+                let mut before = data.definitions.inspect(&DefinitionRef {
+                    kind: DefinitionKind::Service,
+                    id: id.clone(),
+                })?;
+                self.runtime.environment.project_agent(&mut before);
+                extra.push(DefinitionDiff {
+                    field: id.clone(),
+                    before,
+                    after: Value::Null,
+                });
+            }
+        }
+        let mut preview =
+            self.create_definition_preview(&mut data, next, targets, &Actor::desktop())?;
+        preview.validation.diff.extend(extra);
+        data.previews.get_mut(&preview.preview_id).unwrap().response = preview.clone();
+        Ok(preview)
+    }
+
+    pub fn preview_desktop_recipe(
+        &self,
+        recipe: Group,
+        expected_config_revision: u64,
+    ) -> Result<DefinitionPreview, AppError> {
+        let mut data = self.data.lock().unwrap();
+        self.reconcile_definition_commit(&mut data)?;
+        self.check_definition_revision(&data, expected_config_revision)?;
+        let actor = Actor::desktop();
+        let (next, target) = data.definitions.edit(
+            DefinitionChange::Recipe {
+                id: Some(recipe.id),
+                name: Some(recipe.name),
+                targets: Some(recipe.targets),
+            },
+            &actor,
+        )?;
+        self.create_definition_preview(&mut data, next, vec![target], &actor)
+    }
+
+    pub fn review_definition_trust(&self, id: &str) -> Result<DefinitionTrustReview, AppError> {
+        self.definition_trust_review(&self.data.lock().unwrap(), id)
+    }
+
+    pub fn approve_definition_trust(
+        &self,
+        id: &str,
+        expected_config_revision: u64,
+        execution_revision: u64,
+    ) -> Result<DefinitionTrustReview, AppError> {
+        let mut data = self.data.lock().unwrap();
+        self.reconcile_definition_commit(&mut data)?;
+        self.check_definition_revision(&data, expected_config_revision)?;
+        let mut next = data.definitions.clone();
+        let record = next
+            .local
+            .execution
+            .get_mut(id)
+            .ok_or_else(|| AppError::new("TARGET_NOT_FOUND", "Unknown service definition"))?;
+        if record.execution_revision != execution_revision {
+            return Err(AppError::new(
+                "CONFIG_CONFLICT",
+                "Execution settings changed; review the new revision",
+            ));
+        }
+        if !record.approved() {
+            record.approved_revision = Some(execution_revision);
+            next.revision = data.config_revision + 1;
+            next.validate_service_paths(id)?;
+            self.require_edit_safe(&data, &next)?;
+            self.commit_definitions(&mut data, next, None)?;
+        }
+        self.definition_trust_review(&data, id)
+    }
+
+    fn definition_trust_review(
+        &self,
+        data: &Data,
+        id: &str,
+    ) -> Result<DefinitionTrustReview, AppError> {
+        let record = data
+            .definitions
+            .local
+            .execution
+            .get(id)
+            .ok_or_else(|| AppError::new("TARGET_NOT_FOUND", "Unknown service definition"))?;
+        let service = &data.definitions.definitions.services[id];
+        let configured_directory = data
+            .definitions
+            .local
+            .roots
+            .get(&service.root_slot)
+            .map(|root| {
+                PathBuf::from(root)
+                    .join(&service.cwd)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_else(|| service.cwd.clone());
+        let working_directory = data
+            .definitions
+            .validate_service_paths(id)
+            .ok()
+            .flatten()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or(configured_directory);
+        Ok(DefinitionTrustReview {
+            service_id: id.into(),
+            session_id: self.changes.session_id.clone(),
+            config_revision: data.config_revision,
+            execution_revision: record.execution_revision,
+            approved: record.approved(),
+            execution: record.execution.clone(),
+            working_directory,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_definition_directory_sync(&self, enabled: bool) {
+        self.store.fail_directory_sync(enabled);
+    }
+
+    pub fn inspect_definition(&self, kind: DefinitionKind, id: &str) -> Result<Value, AppError> {
+        let mut value = self
+            .data
+            .lock()
+            .unwrap()
+            .definitions
+            .inspect(&DefinitionRef {
+                kind,
+                id: id.into(),
+            })?;
+        self.runtime.environment.project_agent(&mut value);
+        Ok(value)
+    }
+
+    pub fn validate_definition(
+        &self,
+        change: DefinitionChange,
+        actor: Actor,
+    ) -> Result<DefinitionValidation, AppError> {
+        let data = self.data.lock().unwrap();
+        let (next, target) = data.definitions.edit(change, &actor)?;
+        self.definition_validation(&data, &next, vec![target])
+    }
+
+    pub fn preview_definition(
+        &self,
+        change: DefinitionChange,
+        actor: Actor,
+    ) -> Result<DefinitionPreview, AppError> {
+        let mut data = self.data.lock().unwrap();
+        self.reconcile_definition_commit(&mut data)?;
+        let (next, target) = data.definitions.edit(change, &actor)?;
+        self.create_definition_preview(&mut data, next, vec![target], &actor)
+    }
+
+    fn create_definition_preview(
+        &self,
+        data: &mut Data,
+        mut next: DefinitionDocument,
+        targets: Vec<DefinitionRef>,
+        actor: &Actor,
+    ) -> Result<DefinitionPreview, AppError> {
+        let now = Instant::now();
+        data.previews.retain(|_, preview| preview.deadline > now);
+        if data.previews.len() >= 64 {
+            return Err(AppError::new(
+                "PREVIEW_CAPACITY",
+                "Too many definition previews are open",
+            ));
+        }
+        let preview = DefinitionPreview {
+            preview_id: Uuid::new_v4().to_string(),
+            expires_at: timestamp_millis().saturating_add(600_000),
+            validation: self.definition_validation(data, &next, targets)?,
+        };
+        next.applied_requests.clear();
+        data.previews.insert(
+            preview.preview_id.clone(),
+            PendingDefinitionPreview {
+                deadline: now + std::time::Duration::from_secs(600),
+                scope: actor.kind.clone(),
+                response: preview.clone(),
+                document: next,
+            },
+        );
+        Ok(preview)
+    }
+
+    pub fn apply_definition(
+        &self,
+        mut request: DefinitionApplyRequest,
+        actor: Actor,
+    ) -> Result<DefinitionApplied, AppError> {
+        // IPC holds its separate edit authorization through this transaction.
+        let mut data = self.data.lock().unwrap();
+        self.reconcile_definition_commit(&mut data)?;
+        request.request_id = normalize_uuid(
+            &request.request_id,
+            "INVALID_REQUEST_ID",
+            "requestId must be a UUID",
+        )?;
+        request.preview_id = normalize_uuid(
+            &request.preview_id,
+            "INVALID_PREVIEW_ID",
+            "previewId must be a UUID",
+        )?;
+        request.expected_session_id = normalize_uuid(
+            &request.expected_session_id,
+            "INVALID_SESSION_ID",
+            "expectedSessionId must be a UUID",
+        )?;
+        if let Some(record) = data.definitions.applied_requests.get(&request.request_id) {
+            return if record.intent == request {
+                Ok(record.result.clone())
+            } else {
+                Err(AppError::new(
+                    "IDEMPOTENCY_CONFLICT",
+                    "This request key already identifies a different definition apply",
+                ))
+            };
+        }
+        if request.expected_session_id != self.changes.session_id {
+            return Err(AppError::new(
+                "SESSION_CHANGED",
+                "Read a fresh definition snapshot before applying changes",
+            ));
+        }
+        self.check_definition_revision(&data, request.expected_config_revision)?;
+        let preview = data
+            .previews
+            .get(&request.preview_id)
+            .filter(|preview| preview.deadline > Instant::now() && preview.scope == actor.kind)
+            .ok_or_else(|| {
+                AppError::new(
+                    "PREVIEW_EXPIRED",
+                    "Create a new preview from the current definitions",
+                )
+            })?;
+        if preview.response.validation.config_revision != data.config_revision {
+            return Err(AppError::new(
+                "CONFIG_CONFLICT",
+                "Configuration changed; preview the change again",
+            ));
+        }
+        let mut next = preview.document.clone();
+        next.applied_requests = data.definitions.applied_requests.clone();
+        for target in &preview.response.validation.targets {
+            if target.kind == DefinitionKind::Service
+                && next.local.execution[&target.id].execution_revision == next.revision
+            {
+                next.validate_service_paths(&target.id)?;
+            }
+        }
+        self.require_edit_safe(&data, &next)?;
+        let result = DefinitionApplied {
+            request_id: request.request_id.clone(),
+            preview_id: request.preview_id.clone(),
+            session_id: self.changes.session_id.clone(),
+            config_revision: next.revision,
+            targets: preview.response.validation.targets.clone(),
+            diff: preview.response.validation.diff.clone(),
+        };
+        next.applied_requests.insert(
+            request.request_id.clone(),
+            AppliedDefinitionRequest {
+                intent: request.clone(),
+                result: result.clone(),
+            },
+        );
+        self.commit_definitions(&mut data, next, Some(&request.request_id))?;
+        Ok(result)
+    }
+
+    fn check_definition_revision(&self, data: &Data, expected: u64) -> Result<(), AppError> {
+        if data.config_revision != expected {
+            return Err(AppError::new(
+                "CONFIG_CONFLICT",
+                "Configuration changed; refresh before editing definitions",
+            ));
+        }
+        Ok(())
+    }
+
+    fn definition_validation(
+        &self,
+        data: &Data,
+        next: &DefinitionDocument,
+        targets: Vec<DefinitionRef>,
+    ) -> Result<DefinitionValidation, AppError> {
+        let mut diff = Vec::new();
+        let mut missing_bindings = BTreeSet::new();
+        let mut trust_changes = BTreeMap::new();
+        for target in &targets {
+            let mut before = data.definitions.inspect(target).unwrap_or(Value::Null);
+            let mut after = next.inspect(target)?;
+            self.runtime.environment.project_agent(&mut before);
+            self.runtime.environment.project_agent(&mut after);
+            if before != after {
+                diff.push(DefinitionDiff {
+                    field: target.id.clone(),
+                    before,
+                    after,
+                });
+            }
+            for id in next.definition_targets(target)? {
+                missing_bindings.extend(next.missing_bindings(&next.definitions.services[&id]));
+                let record = &next.local.execution[&id];
+                if data.definitions.local.execution.get(&id) != Some(record) {
+                    trust_changes.insert(
+                        id.clone(),
+                        TrustChange {
+                            service_id: id,
+                            execution_revision: record.execution_revision,
+                            approved: record.approved(),
+                        },
+                    );
+                }
+            }
+        }
+        Ok(DefinitionValidation {
+            session_id: self.changes.session_id.clone(),
+            config_revision: data.config_revision,
+            targets,
+            diff,
+            missing_bindings: missing_bindings.into_iter().collect(),
+            affected_active_instances: self.affected_active_instances(data, next),
+            trust_changes: trust_changes.into_values().collect(),
+        })
+    }
+
+    fn affected_active_instances(&self, data: &Data, next: &DefinitionDocument) -> Vec<String> {
+        let next_config = next.compatibility_view();
+        let mut affected = BTreeSet::new();
+        for activation in data
+            .activations
+            .values()
+            .filter(|activation| activation.owns())
+        {
+            let membership_changed = data.config.resolve(&activation.target).ok()
+                != next_config.resolve(&activation.target).ok();
+            for id in &activation.service_ids {
+                if membership_changed || execution_changed(&data.definitions, next, id) {
+                    affected.insert(InstanceKey::new(&activation.lab_id, id).encoded());
+                }
+            }
+        }
+        for id in data.config.commands.keys() {
+            if self.runtime.is_active(id) && execution_changed(&data.definitions, next, id) {
+                affected.insert(InstanceKey::default_for(id).encoded());
+            }
+        }
+        affected.into_iter().collect()
+    }
+
+    fn require_edit_safe(&self, data: &Data, next: &DefinitionDocument) -> Result<(), AppError> {
+        if data.closing || data.operations.values().any(Data::active_operation) {
+            return Err(AppError::new(
+                "OPERATION_IN_PROGRESS",
+                "Wait for pending runtime operations before changing definitions",
+            ));
+        }
+        if !self.affected_active_instances(data, next).is_empty() {
+            return Err(AppError::new("SERVICE_IN_USE", "Release affected instances before changing execution settings or recipe membership"));
+        }
+        Ok(())
+    }
+
+    fn commit_definitions(
+        &self,
+        data: &mut Data,
+        next: DefinitionDocument,
+        key: Option<&str>,
+    ) -> Result<(), AppError> {
+        match self.store.save(&next) {
+            Ok(()) => self.publish_definitions(data, next),
+            Err(error) if error.replaced => {
+                data.unconfirmed_definitions = Some((next, key.map(str::to_owned)));
+                self.reconcile_definition_commit(data)?;
+            }
+            Err(_) => {
+                return Err(AppError::new(
+                    "CONFIG_WRITE_FAILED",
+                    "No definition changes were applied because they could not be saved",
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile_definition_commit(&self, data: &mut Data) -> Result<(), AppError> {
+        if let Some((next, key)) = &data.unconfirmed_definitions {
+            if self.store.confirm(next).is_err() {
+                let suffix = key
+                    .as_ref()
+                    .map(|key| format!(" Look up apply request {key} before retrying."))
+                    .unwrap_or_default();
+                return Err(AppError::new(
+                    "CONFIG_DURABILITY_UNCERTAIN",
+                    format!("Could not confirm the definition commit on disk.{suffix}"),
+                ));
+            }
+            let (confirmed, _) = data.unconfirmed_definitions.take().unwrap();
+            self.publish_definitions(data, confirmed);
+        }
+        Ok(())
+    }
+
+    fn publish_definitions(&self, data: &mut Data, next: DefinitionDocument) {
         let invalidated: Vec<_> = data
             .config
             .commands
-            .iter()
-            .filter_map(|(id, old)| {
-                let changed = next.commands.get(id).is_none_or(|new| {
-                    old.project_id != new.project_id
-                        || old.cwd != new.cwd
-                        || old.command != new.command
-                        || old.stop_command != new.stop_command
-                        || old.status_command != new.status_command
-                        || data.config.projects[&old.project_id].base_dir
-                            != next.projects[&new.project_id].base_dir
-                });
-                changed.then(|| id.clone())
-            })
+            .keys()
+            .filter(|id| execution_changed(&data.definitions, &next, id))
+            .cloned()
             .collect();
-        data.config = next.clone();
-        data.config_revision += 1;
-        self.runtime
-            .configuration_changed(data.config_revision, &invalidated);
-        Ok(next)
+        data.config = next.compatibility_view();
+        data.config_revision = next.revision;
+        data.definitions = next;
+        data.previews.clear();
+        self.runtime.configuration_with_definitions(
+            data.config_revision,
+            &invalidated,
+            data.definitions.runtime_definitions(),
+        );
     }
 
     pub fn detect(
@@ -1597,6 +2179,28 @@ fn resolve_operation_target(config: &Config, target: &TargetRef) -> Result<Vec<S
         .ensure_target_exists(target)
         .map_err(|error| AppError::new("TARGET_NOT_FOUND", error))?;
     Ok(config.resolve(target)?.into_iter().collect())
+}
+
+fn execution_changed(old: &DefinitionDocument, next: &DefinitionDocument, id: &str) -> bool {
+    let old_service = old.definitions.services.get(id);
+    let next_service = next.definitions.services.get(id);
+    old.local.execution.get(id) != next.local.execution.get(id)
+        || old_service
+            .zip(next_service)
+            .is_some_and(|(old_service, next_service)| {
+                old_service.cwd != next_service.cwd
+                    || old_service.root_slot != next_service.root_slot
+                    || old_service.required_bindings != next_service.required_bindings
+                    || old.local.roots.get(&old_service.root_slot)
+                        != next.local.roots.get(&next_service.root_slot)
+            })
+}
+
+fn timestamp_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn snapshot_too_large() -> AppError {

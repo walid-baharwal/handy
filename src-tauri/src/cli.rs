@@ -7,6 +7,7 @@ use rmcp::ServiceExt;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::{self, Read};
 use std::path::PathBuf;
 use tokio::time::{sleep_until, timeout_at, Duration, Instant};
 use uuid::Uuid;
@@ -15,6 +16,7 @@ const SETUP_LIMIT: Duration = Duration::from_secs(10);
 const CALL_LIMIT: Duration = Duration::from_secs(30);
 const DEFAULT_WAIT: Duration = Duration::from_secs(30);
 const WAIT_INTERVAL: Duration = Duration::from_millis(150);
+const MAX_DEFINITION_BYTES: u64 = 256 * 1024;
 
 const HELP: &str = "Handy local automation\n\
 \nUsage: handy [--connection PATH] COMMAND [OPTIONS]\n\
@@ -30,6 +32,7 @@ const HELP: &str = "Handy local automation\n\
   operation wait ID     Wait for a terminal receipt\n\
   operations list       Read recent operation history\n\
   logs                  Read a filtered, bounded log page\n\
+  definitions           Inspect, validate, preview or apply a service or recipe\n\
   mcp                   Forward MCP over standard input and output\n\
 \nHandy must be open with local automation enabled. Help and version work offline.\n\
 Use --json for a single JSON result. Run handy COMMAND --help for options.\n\
@@ -50,6 +53,10 @@ enum Command {
     Wait,
     Operations,
     Logs,
+    DefinitionInspect,
+    DefinitionValidate,
+    DefinitionPreview,
+    DefinitionApply,
 }
 
 impl Command {
@@ -89,6 +96,15 @@ impl Command {
                 Some("get") => Ok(Self::Get),
                 Some("wait") => Ok(Self::Wait),
                 _ => Err(Failure::arguments("Usage: handy operation get|wait ID")),
+            },
+            "definitions" => match arguments.next().as_deref().and_then(|arg| arg.to_str()) {
+                Some("inspect") => Ok(Self::DefinitionInspect),
+                Some("validate") => Ok(Self::DefinitionValidate),
+                Some("preview") => Ok(Self::DefinitionPreview),
+                Some("apply") => Ok(Self::DefinitionApply),
+                _ => Err(Failure::arguments(
+                    "Usage: handy definitions inspect|validate|preview|apply",
+                )),
             },
             "start" => Ok(Self::Start),
             "stop" => Ok(Self::Stop),
@@ -149,6 +165,14 @@ impl Command {
                 option,
                 "--service" | "--stream" | "--since" | "--contains" | "--max-bytes"
             ),
+            Self::DefinitionInspect => matches!(option, "--service" | "--recipe"),
+            Self::DefinitionValidate | Self::DefinitionPreview => {
+                matches!(option, "--file" | "--stdin")
+            }
+            Self::DefinitionApply => matches!(
+                option,
+                "--preview" | "--session" | "--config-revision" | "--request-id"
+            ),
             _ => false,
         }
     }
@@ -165,6 +189,10 @@ impl Command {
             Self::Get | Self::Wait => "handy_operation",
             Self::Operations => "handy_list_operations",
             Self::Logs => "handy_logs",
+            Self::DefinitionInspect => "handy_definition_inspect",
+            Self::DefinitionValidate => "handy_definition_validate",
+            Self::DefinitionPreview => "handy_definition_preview",
+            Self::DefinitionApply => "handy_definition_apply",
         }
     }
 
@@ -173,10 +201,45 @@ impl Command {
     }
 }
 
+enum DefinitionInput {
+    File(PathBuf),
+    Stdin,
+}
+
+impl DefinitionInput {
+    fn read(self) -> Result<Map<String, Value>, Failure> {
+        let reader: Box<dyn Read> =
+            match self {
+                Self::File(path) => {
+                    if !path.is_file() {
+                        return Err(Failure::arguments(
+                            "The definition input path must be a regular file",
+                        ));
+                    }
+                    Box::new(std::fs::File::open(path).map_err(|_| {
+                        Failure::arguments("Could not open the definition JSON file")
+                    })?)
+                }
+                Self::Stdin => Box::new(io::stdin().lock()),
+            };
+        let mut bytes = Vec::new();
+        reader
+            .take(MAX_DEFINITION_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Failure::arguments("Could not read the definition JSON input"))?;
+        if bytes.len() as u64 > MAX_DEFINITION_BYTES {
+            return Err(Failure::arguments("Definition JSON input exceeds 256 KiB"));
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|_| Failure::arguments("Provide one UTF-8 JSON definition object"))
+    }
+}
+
 struct Options {
     command: Command,
     arguments: Map<String, Value>,
     connection: Option<PathBuf>,
+    definition_input: Option<DefinitionInput>,
     wait: Option<Duration>,
     verbose: bool,
 }
@@ -244,6 +307,7 @@ fn parse(
     }
     let mut arguments = arguments.peekable();
     let mut flags = BTreeMap::new();
+    let mut file = None;
     while let Some(argument) = arguments.next() {
         let argument = argument.to_str().unwrap_or_default();
         let (flag, inline) = argument
@@ -254,9 +318,21 @@ fn parse(
                 "Unsupported option for {name}. Run handy {name} --help."
             )));
         }
+        if flag == "--file" {
+            if file.is_some() {
+                return Err(Failure::arguments("--file may only appear once"));
+            }
+            let path = inline
+                .map(OsString::from)
+                .or_else(|| arguments.next())
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| Failure::arguments("--file requires a path"))?;
+            file = Some(PathBuf::from(path));
+            continue;
+        }
         let value = match (flag, inline) {
-            ("--wait" | "--verbose", None) => "true".into(),
-            ("--wait" | "--verbose", Some(_)) => {
+            ("--wait" | "--verbose" | "--stdin", None) => "true".into(),
+            ("--wait" | "--verbose" | "--stdin", Some(_)) => {
                 return Err(Failure::arguments(format!("{flag} does not take a value")));
             }
             ("--contains", Some(value)) => value.to_owned(),
@@ -291,7 +367,47 @@ fn parse(
         None
     };
 
-    if command.writes() {
+    let mut definition_input = None;
+    if command == Command::DefinitionInspect {
+        let (kind, id) = match (flags.get("--service"), flags.get("--recipe")) {
+            (Some(id), None) => ("service", id),
+            (None, Some(id)) => ("recipe", id),
+            _ => {
+                return Err(Failure::arguments(
+                    "Provide exactly one of --service or --recipe",
+                ))
+            }
+        };
+        request.insert("kind".into(), json!(kind));
+        request.insert("id".into(), json!(id));
+    } else if matches!(
+        command,
+        Command::DefinitionValidate | Command::DefinitionPreview
+    ) {
+        definition_input = match (file, flags.contains_key("--stdin")) {
+            (Some(path), false) if path == PathBuf::from("-") => Some(DefinitionInput::Stdin),
+            (Some(path), false) => Some(DefinitionInput::File(path)),
+            (None, true) => Some(DefinitionInput::Stdin),
+            _ => return Err(Failure::arguments("Provide either --file PATH or --stdin")),
+        };
+    } else if command == Command::DefinitionApply {
+        for (flag, key) in [
+            ("--preview", "previewId"),
+            ("--session", "expectedSessionId"),
+            ("--request-id", "requestId"),
+        ] {
+            let value = flags
+                .get(flag)
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .ok_or_else(|| Failure::arguments(format!("{flag} requires a UUID")))?;
+            request.insert(key.into(), json!(value.to_string()));
+        }
+        let revision = flags
+            .get("--config-revision")
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| Failure::arguments("--config-revision requires the preview revision"))?;
+        request.insert("expectedConfigRevision".into(), json!(revision));
+    } else if command.writes() {
         if json && (!flags.contains_key("--request-id") || !flags.contains_key("--session")) {
             return Err(Failure::arguments(
                 "JSON mutations require --request-id UUID and --session ID",
@@ -422,6 +538,7 @@ fn parse(
         command,
         arguments: request,
         connection,
+        definition_input,
         wait,
         verbose,
     })
@@ -439,6 +556,7 @@ fn command_help(name: &str) -> Option<&'static str> {
         "operation" => "Usage: handy operation get ID [--verbose] [--json]\n       handy operation wait ID [--timeout DURATION] [--verbose] [--json]\nBoth accept an operation ID or original request UUID. The default wait is 30s.",
         "operations" => "Usage: handy operations list [--state STATE] [--target ID] [--initiator ID] [--limit N] [--cursor CURSOR] [--json]",
         "logs" => "Usage: handy logs [--service ID] [--stream stdout|stderr|system] [--since TIME] [--contains TEXT] [--limit N] [--max-bytes N] [--cursor CURSOR] [--json]\nDefaults: 50 entries and 16 KiB. Limits: 1–1,000 entries and 1 KiB–1 MiB. Since accepts RFC 3339 or relative time, such as 5m. Use --contains=TEXT when TEXT starts with a dash.",
+        "definitions" => "Usage: handy definitions inspect (--service ID | --recipe ID) [--json]\n       handy definitions validate (--file PATH | --stdin) [--json]\n       handy definitions preview (--file PATH | --stdin) [--json]\n       handy definitions apply --preview ID --session ID --config-revision N --request-id UUID [--json]\nInput is one JSON definition through a file or stdin, up to 256 KiB. Preview and apply require Allow definition edits.",
         "mcp" => "Usage: handy mcp [--connection PATH]\nConnect an MCP client over standard input and output.",
         _ => return None,
     })
@@ -590,6 +708,7 @@ impl Failure {
             | "INVALID_LAB"
             | "EMPTY_TARGET"
             | "INVALID_SESSION_ID"
+            | "INVALID_PREVIEW_ID"
             | "UNSAFE_IDENTIFIER"
             | "INVALID_CURSOR"
             | "LOG_BUDGET_TOO_SMALL"
@@ -597,7 +716,9 @@ impl Failure {
             "ACCESS_REVOKED"
             | "MCP_ACCESS_DENIED"
             | "HANDY_UNAVAILABLE"
-            | "RUNTIME_UNAVAILABLE" => 3,
+            | "RUNTIME_UNAVAILABLE"
+            | "DEFINITION_EDITS_DISABLED"
+            | "EXECUTION_UNAPPROVED" => 3,
             "STALE_SESSION"
             | "SESSION_CHANGED"
             | "STALE_REVISION"
@@ -607,8 +728,15 @@ impl Failure {
             | "OPERATION_NOT_FOUND"
             | "TARGET_NOT_FOUND"
             | "LAB_NOT_FOUND"
+            | "PREVIEW_NOT_FOUND"
+            | "PREVIEW_EXPIRED"
+            | "DEFINITION_NOT_FOUND"
             | "NOT_FOUND"
-            | "AMBIGUOUS_BINDING" => 4,
+            | "AMBIGUOUS_BINDING"
+            | "BINDING_UNRESOLVED"
+            | "SERVICE_IN_USE"
+            | "RECIPE_IN_USE"
+            | "OPERATION_IN_PROGRESS" => 4,
             "WAIT_TIMEOUT" => 6,
             _ => 1,
         };
@@ -735,9 +863,13 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
         command,
         mut arguments,
         connection,
+        definition_input,
         wait: wait_duration,
         verbose,
     } = options;
+    if let Some(input) = definition_input {
+        arguments = input.read()?;
+    }
     let deadline = wait_duration.map(|duration| Instant::now() + duration);
     let connection = match connection {
         Some(path) => path,
@@ -774,14 +906,21 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
         }
     }
 
+    if command == Command::DefinitionApply {
+        recovery.session = arguments["expectedSessionId"].as_str().map(str::to_owned);
+        recovery.data =
+            json!({"requestId": arguments["requestId"], "previewId": arguments["previewId"]});
+    }
     let result = match call(&client, command.tool(), arguments, deadline).await {
         Ok(result) => result,
         Err(error)
-            if command.writes()
+            if (command.writes() || command == Command::DefinitionApply)
                 && (matches!(error.exit, 3 | 6)
                     || matches!(
                         error.code.as_str(),
-                        "INVALID_RESPONSE" | "RECEIPT_DURABILITY_UNCERTAIN"
+                        "INVALID_RESPONSE"
+                            | "RECEIPT_DURABILITY_UNCERTAIN"
+                            | "CONFIG_DURABILITY_UNCERTAIN"
                     )) =>
         {
             return Err(error.with_reply(recovery))
@@ -789,7 +928,13 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
         Err(error) => return Err(error),
     };
     if !(command.writes() || command == Command::Get) {
-        let reply = Reply::read(result)?;
+        let reply = Reply::read(result).map_err(|error| {
+            if command == Command::DefinitionApply {
+                error.with_reply(recovery)
+            } else {
+                error
+            }
+        })?;
         if command == Command::Status
             && (reply.session.is_none()
                 || reply.revision.is_none()

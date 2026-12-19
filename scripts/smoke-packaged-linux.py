@@ -6,6 +6,7 @@ No test hooks, configuration-file edits, Vite server or alternative runtime are 
 """
 
 import argparse
+import definition_scenario
 import hashlib
 import json
 import os
@@ -67,9 +68,13 @@ class NativeUI:
         self.xdotool = xdotool
 
     def find(self, role, label, scope=None, exact=True):
-        return next((node for node in descendants(scope or self.app)
-                     if node.get_role_name() == role
-                     and (node.get_name() == label if exact else label in node.get_name())), None)
+        for node in descendants(scope or self.app):
+            try:
+                if node.get_role_name() == role and (node.get_name() == label if exact else label in node.get_name()):
+                    return node
+            except GLib.Error:
+                continue
+        return None
 
     def click(self, label, scope=None, role="button", exact=True):
         node = wait_for(label, lambda: self.find(role, label, scope, exact))
@@ -276,18 +281,34 @@ def run(args):
         for index, name in enumerate(services):
             ui.click("＋ Add manually")
             ui.fill("Command name", name, index=index)
-            ui.fill("Shell command", "/usr/bin/python3 -u " + shlex.quote(str(service)) + " " + str(index), index=index)
+            ui.fill("Start executable", "/usr/bin/python3", index=index)
+            ui.fill("Start arguments as a JSON array", json.dumps(["-u", str(service), str(index)]), index=index)
         (evidence / "project-editor.txt").write_text(text(application))
-        ui.click("Save project")
+        ui.click("Preview project")
+        ui.click("Apply changes")
         wait_for("saved project", lambda: len(client.tool("handy_snapshot")["config"]["commands"]) == 3)
+        initial = client.tool("handy_snapshot")
+        first_service = next(iter(initial["config"]["commands"].values()))["id"]
+        cli, change = definition_scenario.exercise(args.binary, connection_file, first_service,
+                                                    lab / "0.starts", ui, application, text, wait_for)
+        node = wait_for("Allow definition edits", lambda: next((n for n in descendants(application)
+                        if n.get_name() == "Allow definition edits"), None))
+        assert node.get_action_iface().do_action(0)
         ui.click("02 Recipes")
+        ui.click("New recipe")
+        ui.fill("Group name", "Unsaved desktop draft")
+        definition_scenario.apply_and_check(cli, change, lab / "0.starts", ui, application, text,
+                                            wait_for, "Unsaved desktop draft")
+        report["checks"].append("CLI authorization, competing previews and exact retry preserved stale desktop draft without execution")
+        ui.click("Cancel")
         for name, selections in [("UI recipe", services[:2]), ("Agent recipe", services[1:])]:
             ui.click("New recipe")
             ui.fill("Group name", name)
             for selection in selections:
                 checkbox = wait_for("target " + selection, lambda: ui.find("check box", selection, exact=False))
                 checkbox.get_action_iface().do_action(0)
-            ui.click("Save group")
+            ui.click("Preview group")
+            ui.click("Apply changes")
             wait_for("saved " + name, lambda: any(g["name"] == name for g in client.tool("handy_snapshot")["config"]["groups"].values()))
         snapshot = client.tool("handy_snapshot")
         groups = {group["name"]: group["id"] for group in snapshot["config"]["groups"].values()}

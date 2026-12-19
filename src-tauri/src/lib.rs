@@ -5,6 +5,10 @@ pub mod cli;
 #[cfg(all(test, feature = "core"))]
 mod core_tests;
 #[cfg(feature = "core")]
+mod definition_store;
+#[cfg(feature = "core")]
+pub mod definitions;
+#[cfg(feature = "core")]
 mod detector;
 #[cfg(feature = "core")]
 pub mod events;
@@ -29,6 +33,10 @@ mod desktop {
     use crate::application::{
         Action, Actor, AppError, HandyApplication, LogPage, LogRequest, Operation, OperationRequest,
     };
+    use crate::definitions::{
+        DefinitionApplied, DefinitionApplyRequest, DefinitionPreview, DefinitionTrustReview,
+        DesktopServiceChange,
+    };
     use crate::ipc::{ConnectionStatus, LocalEndpoint};
     use crate::model::{Config, Group, HandyCommand, Project, TargetRef};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,8 +54,10 @@ mod desktop {
 
     #[tauri::command]
     fn get_snapshot(state: State<'_, AppState>) -> Result<serde_json::Value, AppError> {
-        let mut snapshot = serde_json::to_value(state.core.compact_snapshot()?).unwrap();
+        let (snapshot, executions) = state.core.compact_desktop_snapshot()?;
+        let mut snapshot = serde_json::to_value(snapshot).unwrap();
         snapshot["mcp"] = serde_json::to_value(state.endpoint.status()).unwrap();
+        snapshot["desktopExecutions"] = serde_json::to_value(executions).unwrap();
         Ok(snapshot)
     }
 
@@ -69,6 +79,69 @@ mod desktop {
         let status = state.endpoint.set_enabled(enabled)?;
         state.core.changes.notify();
         Ok(status)
+    }
+
+    #[tauri::command]
+    fn set_definition_edits(
+        enabled: bool,
+        state: State<'_, AppState>,
+    ) -> Result<ConnectionStatus, String> {
+        let status = state.endpoint.set_definition_edits(enabled)?;
+        state.core.changes.notify();
+        Ok(status)
+    }
+
+    #[tauri::command]
+    fn preview_desktop_project(
+        project: Project,
+        commands: Vec<DesktopServiceChange>,
+        expected_config_revision: u64,
+        state: State<'_, AppState>,
+    ) -> Result<DefinitionPreview, AppError> {
+        state
+            .core
+            .preview_desktop_project(project, commands, expected_config_revision)
+    }
+
+    #[tauri::command]
+    fn preview_desktop_recipe(
+        recipe: Group,
+        expected_config_revision: u64,
+        state: State<'_, AppState>,
+    ) -> Result<DefinitionPreview, AppError> {
+        state
+            .core
+            .preview_desktop_recipe(recipe, expected_config_revision)
+    }
+
+    #[tauri::command]
+    fn apply_definition(
+        request: DefinitionApplyRequest,
+        state: State<'_, AppState>,
+    ) -> Result<DefinitionApplied, AppError> {
+        state.core.apply_definition(request, Actor::desktop())
+    }
+
+    #[tauri::command]
+    fn review_definition_trust(
+        service_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<DefinitionTrustReview, AppError> {
+        state.core.review_definition_trust(&service_id)
+    }
+
+    #[tauri::command]
+    fn approve_definition_trust(
+        service_id: String,
+        expected_config_revision: u64,
+        execution_revision: u64,
+        state: State<'_, AppState>,
+    ) -> Result<DefinitionTrustReview, AppError> {
+        state.core.approve_definition_trust(
+            &service_id,
+            expected_config_revision,
+            execution_revision,
+        )
     }
 
     #[tauri::command]
@@ -268,6 +341,12 @@ mod desktop {
                 read_logs,
                 get_operation,
                 set_mcp_access,
+                set_definition_edits,
+                preview_desktop_project,
+                preview_desktop_recipe,
+                apply_definition,
+                review_definition_trust,
+                approve_definition_trust,
                 detect_commands,
                 save_project,
                 delete_project,

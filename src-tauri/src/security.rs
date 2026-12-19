@@ -120,14 +120,17 @@ pub fn safe_agent_routes(value: &Value) -> bool {
         Value::Object(items) => items.iter().all(|(key, value)| {
             if key == "instanceId" {
                 value.as_str().is_some_and(safe_instance_route)
-            } else if matches!(key.as_str(), "instanceIds" | "currentInstanceIds") {
+            } else if matches!(
+                key.as_str(),
+                "instanceIds" | "currentInstanceIds" | "affectedActiveInstances"
+            ) {
                 value.as_array().is_some_and(|ids| {
                     ids.iter()
                         .all(|id| id.as_str().is_some_and(safe_instance_route))
                 })
             } else if matches!(
                 key.as_str(),
-                "id" | "projectId" | "commandId" | "activationId" | "labId"
+                "id" | "projectId" | "commandId" | "activationId" | "labId" | "serviceId"
             ) {
                 value
                     .as_str()

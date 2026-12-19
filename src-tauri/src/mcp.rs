@@ -2,6 +2,7 @@
 mod automation;
 
 use crate::application::{Actor, AppError, HandyApplication, LogRequest, OperationRequest};
+use crate::definitions::{DefinitionApplyRequest, DefinitionChange, DefinitionKind};
 use crate::instance::DEFAULT_LAB_ID;
 use rmcp::{
     model::*,
@@ -34,6 +35,23 @@ pub struct HandyMcp {
     pub actor: Actor,
     pub access: crate::ipc::Access,
     pub generation: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DefinitionInspect {
+    kind: DefinitionKind,
+    id: String,
+}
+
+fn definition_input<T: serde::de::DeserializeOwned>(arguments: Value) -> Result<T, AppError> {
+    serde_json::from_value(arguments)
+        .map_err(|_| AppError::new("INVALID_ARGUMENTS", "Provide typed definition arguments"))
+}
+
+fn definition_result<T: serde::Serialize>(result: T) -> Result<Value, AppError> {
+    serde_json::to_value(result)
+        .map_err(|_| AppError::new("INTERNAL_ERROR", "Could not encode the definition result"))
 }
 
 impl HandyMcp {
@@ -126,6 +144,28 @@ impl HandyMcp {
                     })?;
                     serde_json::to_value(operation).unwrap()
                 }
+                "handy_definition_inspect" => {
+                    let DefinitionInspect { kind, id } = definition_input(arguments)?;
+                    definition_result(self.app.inspect_definition(kind, &id)?)?
+                }
+                "handy_definition_validate" => {
+                    let change: DefinitionChange = definition_input(arguments)?;
+                    definition_result(self.app.validate_definition(change, self.actor.clone())?)?
+                }
+                "handy_definition_preview" => {
+                    let preview = self.access.with_definition_edits(&self.generation, || {
+                        let change: DefinitionChange = definition_input(arguments)?;
+                        self.app.preview_definition(change, self.actor.clone())
+                    })?;
+                    definition_result(preview)?
+                }
+                "handy_definition_apply" => {
+                    let result = self.access.with_definition_edits(&self.generation, || {
+                        let apply: DefinitionApplyRequest = definition_input(arguments)?;
+                        self.app.apply_definition(apply, self.actor.clone())
+                    })?;
+                    definition_result(result)?
+                }
                 "handy_operation" => {
                     let id = arguments.get("id").and_then(Value::as_str).ok_or_else(|| {
                         AppError::new(
@@ -179,7 +219,37 @@ pub fn tools() -> Vec<Tool> {
         "labId":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200},"cursor":{"type":"string"},
         "state":{"type":"string"},"target":{"type":"string"},"initiator":{"type":"string"}
     },"additionalProperties":false});
+    let process = json!({"type":"object","properties":{
+        "executable":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}
+    },"required":["executable"],"additionalProperties":false});
+    let change = json!({"type":"object","oneOf":[
+        {"type":"object","properties":{
+            "kind":{"const":"service"},"id":{"type":"string"},"projectId":{"type":"string"},
+            "name":{"type":"string"},"cwd":{"type":"string"},"rootSlot":{"type":"string"},
+            "requiredBindings":{"type":"array","items":{"type":"string"}},
+            "execution":{"type":"object","properties":{
+                "start":process, "status":process, "cleanup":process
+            },"required":["start"],"additionalProperties":false}
+        },"required":["kind"],"additionalProperties":false},
+        {"type":"object","properties":{
+            "kind":{"const":"recipe"},"id":{"type":"string"},"name":{"type":"string"},
+            "targets":{"type":"array","items":{"type":"object","properties":{
+                "kind":{"type":"string","enum":["project","command","group"]},"id":{"type":"string"}
+            },"required":["kind","id"],"additionalProperties":false}}
+        },"required":["kind"],"additionalProperties":false}
+    ]});
+    let inspect = json!({"type":"object","properties":{
+        "kind":{"type":"string","enum":["service","recipe"]},"id":{"type":"string"}
+    },"required":["kind","id"],"additionalProperties":false});
+    let apply = json!({"type":"object","properties":{
+        "previewId":{"type":"string","format":"uuid"},"expectedSessionId":{"type":"string","format":"uuid"},
+        "expectedConfigRevision":{"type":"integer","minimum":0},"requestId":{"type":"string","format":"uuid"}
+    },"required":["previewId","expectedSessionId","expectedConfigRevision","requestId"],"additionalProperties":false});
     [
+        ("handy_definition_inspect", "Read the sanitized definition for an exact service or recipe ID.", inspect, true),
+        ("handy_definition_validate", "Check a typed definition change. Does not save or execute it.", change.clone(), true),
+        ("handy_definition_preview", "Create a short-lived preview without saving or executing. Requires Allow definition edits.", change, true),
+        ("handy_definition_apply", "Apply an authorized preview by original session, revision and request UUID. Applying never starts or approves execution.", apply, false),
         ("handy_list_activations", "List active or unresolved acquisition claims.", list.clone(), true),
         ("handy_list_operations", "Read a filtered page of durable operation receipts.", history, true),
         ("handy_snapshot", "Fresh authoritative state, activations and operations. Read after reconnect or an event gap. Shell text and secrets are withheld. Use compact for recent activity.", json!({"type":"object","properties":{"compact":{"type":"boolean"},"labId":{"type":"string"}},"additionalProperties":false}), true),
@@ -199,7 +269,7 @@ pub fn tools() -> Vec<Tool> {
         },"additionalProperties":false}), true),
     ].into_iter().map(|(name, description, schema, read_only)| {
         Tool::new(name, description, Arc::new(schema.as_object().unwrap().clone()))
-            .with_annotations(ToolAnnotations::new().read_only(read_only).idempotent(true).destructive(!read_only).open_world(!read_only))
+            .with_annotations(ToolAnnotations::new().read_only(read_only).idempotent(name != "handy_definition_preview").destructive(!read_only).open_world(!read_only))
     }).collect()
 }
 
@@ -207,7 +277,7 @@ impl ServerHandler for HandyMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("handy", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Handy must already be running. Read handy_snapshot first and after reconnect. Use stable requestId UUIDs for retries; track operation IDs. Disconnecting never releases services. Stop explicit activation IDs only. No definition editing, bindings or import/export in phase one.")
+            .with_instructions("Handy must already be running. Read handy_snapshot first and after reconnect. Use stable requestId UUIDs for retries; track operation IDs. Disconnecting never releases services. Stop explicit activation IDs only. Definition preview and apply require desktop edit access. Applying never grants execution trust.")
     }
 
     async fn list_tools(

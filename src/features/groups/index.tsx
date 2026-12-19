@@ -1,4 +1,5 @@
 import { Fragment, useState } from "react";
+import { api } from "../../api";
 import { Empty, Glyph, Modal, PageHeader, Status } from "../../components/ui";
 import {
   aggregateStatus,
@@ -11,6 +12,13 @@ import {
   type CommonViewProps,
 } from "../../lib/runtime";
 import type { Config, Group, TargetRef } from "../../types";
+import { commandSummary } from "../definitions/process";
+import {
+  DefinitionReview,
+  EditConflict,
+  useDefinitionReview,
+  type DefinitionEditorProps,
+} from "../definitions/review";
 
 export function GroupsView(
   props: CommonViewProps & {
@@ -147,19 +155,17 @@ export function GroupEditor({
   value,
   config,
   onClose,
-  onSave,
-  onError,
+  ...editor
 }: {
   value?: Group;
   config: Config;
   onClose: () => void;
-  onSave: (group: Group) => Promise<void>;
-  onError: (error: unknown) => void;
-}) {
+} & DefinitionEditorProps) {
   const [name, setName] = useState(value?.name ?? "");
   const [targets, setTargets] = useState<TargetRef[]>(value?.targets ?? []);
   const [search, setSearch] = useState("");
   const [groupId] = useState(() => value?.id ?? crypto.randomUUID());
+  const editing = useDefinitionReview(editor, api.previewRecipe);
   const choices: Array<{ target: TargetRef; name: string; detail: string }> = [
     ...Object.values(config.projects).map((project) => ({
       target: { kind: "project" as const, id: project.id },
@@ -169,7 +175,7 @@ export function GroupEditor({
     ...Object.values(config.commands).map((command) => ({
       target: { kind: "command" as const, id: command.id },
       name: command.name,
-      detail: command.command,
+      detail: commandSummary(command),
     })),
     ...Object.values(config.groups)
       .filter((group) => group.id !== groupId)
@@ -187,18 +193,50 @@ export function GroupEditor({
     setTargets(exists ? targets.filter((item) => !sameTarget(item, target)) : [...targets, target]);
   }
 
+  const modal = {
+    title: value ? "Edit group" : "New group",
+    subtitle: "One button can run projects, commands, and nested groups.",
+    onClose,
+  };
+  if (editing.review) {
+    return (
+      <Modal
+        {...modal}
+        onClose={() => {
+          if (!editing.applying) onClose();
+        }}
+      >
+        <DefinitionReview
+          review={editing.review}
+          stale={editing.stale}
+          applying={editing.applying}
+          error={editing.error}
+          onBack={editing.back}
+          onApply={editing.apply}
+        />
+      </Modal>
+    );
+  }
+
   return (
-    <Modal
-      title={value ? "Edit group" : "New group"}
-      subtitle="One button can run projects, commands, and nested groups."
-      onClose={onClose}
-    >
+    <Modal {...modal}>
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          void onSave({ id: groupId, name: name.trim(), targets }).catch(onError);
+          void editing.preview({ id: groupId, name: name.trim(), targets });
         }}
       >
+        {editing.stale && (
+          <EditConflict
+            revision={editor.configRevision}
+            onReviewLatest={editing.useLatestRevision}
+          />
+        )}
+        {editing.error && (
+          <div className="error-banner" role="alert">
+            <span>{editing.error}</span>
+          </div>
+        )}
         <label>
           Group name
           <input
@@ -242,8 +280,8 @@ export function GroupEditor({
           <button type="button" onClick={onClose}>
             Cancel
           </button>
-          <button className="primary" type="submit">
-            Save group
+          <button className="primary" disabled={editing.previewing || editing.stale} type="submit">
+            {editing.previewing ? "Loading preview…" : "Preview group"}
           </button>
         </div>
       </form>
