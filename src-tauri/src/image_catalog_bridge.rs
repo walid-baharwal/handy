@@ -801,7 +801,13 @@ impl HandyApplication {
         }
         if self
             .runtime
-            .launch_container(key, engine, prepared, previous.environment.clone())
+            .launch_container_with_mode(
+                key,
+                engine,
+                prepared,
+                previous.environment.clone(),
+                previous.one_shot,
+            )
             .await
             .is_ok()
         {
@@ -815,11 +821,12 @@ impl HandyApplication {
         }
         if self
             .runtime
-            .launch_container(
+            .launch_container_with_mode(
                 key,
                 previous.docker,
                 previous.prepared,
                 previous.environment,
+                previous.one_shot,
             )
             .await
             .is_ok()

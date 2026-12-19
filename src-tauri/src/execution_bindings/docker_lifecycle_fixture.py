@@ -47,11 +47,15 @@ elif args[:2] == ["container", "run"]:
     assert args[6] == "handy-" + generation
     assert generation[0] in ("a", "b", "c", "d")
     container_id = generation[0] * 64
+    running = not ((mode == "exits" and generation[0] == "b")
+                   or mode in ("one_shot_success", "one_shot_failure"))
     containers[container_id] = {
         "Id": container_id,
         "Image": args[marker + 1],
         "Config": {"Labels": labels},
-        "State": {"Running": not (mode == "exits" and generation[0] == "b")},
+        "State": {"Running": running,
+                  "Status": "running" if running else "exited",
+                  "ExitCode": 7 if mode == "one_shot_failure" else 0},
     }
     state_path.write_text(json.dumps(containers))
     if mode == "unconfirmed" and generation[0] == "b":

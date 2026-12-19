@@ -3,7 +3,8 @@ use super::{
 };
 use crate::execution_bindings::docker_images::LocalDockerImages;
 use crate::execution_bindings::docker_lifecycle::{
-    ContainerClaim, DockerLifecycle, LaunchFailure, PendingContainerClaim, PreparedImage,
+    ContainerClaim, DockerLifecycle, DockerObservation, LaunchFailure, PendingContainerClaim,
+    PreparedImage,
 };
 use crate::security::Environment;
 use serde::Serialize;
@@ -16,6 +17,7 @@ pub(crate) struct ContainerLaunchSettings {
     pub(crate) docker: Arc<LocalDockerImages>,
     pub(crate) prepared: PreparedImage,
     pub(crate) environment: Arc<Environment>,
+    pub(crate) one_shot: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -89,6 +91,18 @@ impl RuntimeManager {
         prepared: PreparedImage,
         environment: Arc<Environment>,
     ) -> Result<StartDisposition, String> {
+        self.launch_container_with_mode(key, docker, prepared, environment, false)
+            .await
+    }
+
+    pub(crate) async fn launch_container_with_mode(
+        self: &Arc<Self>,
+        key: &InstanceKey,
+        docker: Arc<LocalDockerImages>,
+        prepared: PreparedImage,
+        environment: Arc<Environment>,
+        one_shot: bool,
+    ) -> Result<StartDisposition, String> {
         let generation = Uuid::new_v4();
         let existing = {
             let mut state = self.state.lock().unwrap();
@@ -126,6 +140,7 @@ impl RuntimeManager {
             if !Arc::ptr_eq(&existing.settings.docker, &docker)
                 || existing.settings.prepared != prepared
                 || existing.settings.environment.values != environment.values
+                || existing.settings.one_shot != one_shot
             {
                 return Err(
                     "INSTANCE_CONFLICT: the running instance uses a different Docker selection"
@@ -135,9 +150,20 @@ impl RuntimeManager {
             let Authority::Verified(claim) = existing.authority else {
                 return Err("CLEANUP_PENDING: Docker launch ownership is unresolved".into());
             };
-            return match lifecycle.is_running(&claim).await {
-                Ok(true) => Ok(StartDisposition::Managed),
-                Ok(false) => Err(
+            return match lifecycle.observe(&claim).await {
+                Ok(DockerObservation::Running) => Ok(StartDisposition::Managed),
+                Ok(observed @ DockerObservation::Exited(_)) if one_shot => {
+                    let (status, exit_code) = docker_status(observed, true);
+                    self.set_status(
+                        &mut self.state.lock().unwrap(),
+                        key,
+                        Some(existing.generation),
+                        status,
+                        exit_code,
+                    );
+                    Ok(StartDisposition::Managed)
+                }
+                Ok(_) => Err(
                     "CLEANUP_PENDING: release the stopped container before starting it again"
                         .into(),
                 ),
@@ -148,17 +174,25 @@ impl RuntimeManager {
             };
         }
 
-        let launch = lifecycle
-            .launch(&key.encoded(), &generation.to_string(), prepared.clone())
-            .await;
+        let launch = if one_shot {
+            lifecycle
+                .launch_one_shot(&key.encoded(), &generation.to_string(), prepared.clone())
+                .await
+        } else {
+            lifecycle
+                .launch(&key.encoded(), &generation.to_string(), prepared.clone())
+                .await
+                .map(|claim| (claim, DockerObservation::Running))
+        };
         let settings = ContainerLaunchSettings {
             docker,
             prepared,
             environment,
+            one_shot,
         };
         let mut state = self.state.lock().unwrap();
         match launch {
-            Ok(claim) => {
+            Ok((claim, observation)) => {
                 state.containers.insert(
                     key.clone(),
                     ContainerRuntime {
@@ -169,13 +203,8 @@ impl RuntimeManager {
                         tails: Arc::new(Mutex::new(ContainerTails::default())),
                     },
                 );
-                self.set_status(
-                    &mut state,
-                    key,
-                    Some(generation),
-                    ProcessStatus::Running,
-                    None,
-                );
+                let (status, exit_code) = docker_status(observation, one_shot);
+                self.set_status(&mut state, key, Some(generation), status, exit_code);
                 self.push_log(
                     key,
                     Some(generation),
@@ -344,7 +373,7 @@ async fn watch_container(runtime: Weak<RuntimeManager>, key: InstanceKey, genera
         };
         if let Some((docker, claim)) = poll {
             let lifecycle = DockerLifecycle::new(&docker);
-            let status = lifecycle.is_running(&claim).await;
+            let status = lifecycle.observe(&claim).await;
             let logs = if status.is_ok() {
                 lifecycle.logs(&claim, 200).await.ok()
             } else {
@@ -352,7 +381,10 @@ async fn watch_container(runtime: Weak<RuntimeManager>, key: InstanceKey, genera
             };
             let mut state = runtime.state.lock().unwrap();
             if !state.releasing.contains(&key) {
-                let old = state.entries.get(&key).map(|entry| entry.status);
+                let old = state
+                    .entries
+                    .get(&key)
+                    .map(|entry| (entry.status, entry.exit_code));
                 let Some(container) = state
                     .containers
                     .get_mut(&key)
@@ -364,14 +396,14 @@ async fn watch_container(runtime: Weak<RuntimeManager>, key: InstanceKey, genera
                 if let Some((out, err)) = logs {
                     runtime.publish_container_logs(&key, container, &out, &err);
                 }
-                let observed = match status {
-                    Ok(true) => ProcessStatus::Running,
-                    Ok(false) => ProcessStatus::Completed,
-                    Err(_) => ProcessStatus::Failed,
-                };
-                if old != Some(observed) {
-                    runtime.set_status(&mut state, &key, Some(generation), observed, None);
-                    if observed == ProcessStatus::Failed {
+                let unverified = status.is_err();
+                let (observed, exit_code) = status
+                    .map_or((ProcessStatus::Failed, None), |observation| {
+                        docker_status(observation, container.settings.one_shot)
+                    });
+                if old != Some((observed, exit_code)) {
+                    runtime.set_status(&mut state, &key, Some(generation), observed, exit_code);
+                    if unverified {
                         runtime.push_log(
                             &key,
                             Some(generation),
@@ -384,6 +416,16 @@ async fn watch_container(runtime: Weak<RuntimeManager>, key: InstanceKey, genera
         }
         drop(runtime);
         sleep(Duration::from_secs(1)).await;
+    }
+}
+
+fn docker_status(observation: DockerObservation, one_shot: bool) -> (ProcessStatus, Option<i32>) {
+    match observation {
+        DockerObservation::Running => (ProcessStatus::Running, None),
+        DockerObservation::Exited(0) => (ProcessStatus::Completed, Some(0)),
+        DockerObservation::Exited(code) => (ProcessStatus::Failed, Some(code)),
+        DockerObservation::NotRunning if one_shot => (ProcessStatus::Failed, None),
+        DockerObservation::NotRunning => (ProcessStatus::Completed, None),
     }
 }
 

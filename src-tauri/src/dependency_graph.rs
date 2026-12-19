@@ -328,7 +328,7 @@ fn validate_policy(node: &GraphNode) -> Result<(), GraphIssue> {
         (_, Some(ReadinessProbe::Command)) => node.kind == NodeKind::Process,
         (_, None) => true,
     };
-    if !valid || (node.kind == NodeKind::Container && node.policy.one_shot) {
+    if !valid {
         return Err(GraphIssue::InvalidProbe {
             service_id: node.service_id.clone(),
         });
