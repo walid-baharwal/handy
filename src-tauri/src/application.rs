@@ -1,3 +1,7 @@
+use crate::bindings::{
+    binding_error, BindingChangeRequest, BindingOperationRequest, BindingSwitchPreview,
+    BindingView, WorktreeBinding, WorktreeEvidence,
+};
 use crate::definition_store::DefinitionStore;
 use crate::definitions::{
     AppliedDefinitionRequest, DefinitionApplied, DefinitionApplyRequest, DefinitionChange,
@@ -9,7 +13,9 @@ use crate::events::Changes;
 use crate::instance::{InstanceKey, DEFAULT_LAB_ID};
 use crate::model::{Config, Group, HandyCommand, Project, TargetKind, TargetRef};
 use crate::receipt_store::{HistoryCursor, HistoryFilter, HistoryPage, ReceiptStore};
-use crate::runtime::{LogEntry, ProcessStatus, RuntimeEntry, RuntimeManager, StartDisposition};
+use crate::runtime::{
+    LaunchSettings, LogEntry, ProcessStatus, RuntimeEntry, RuntimeManager, StartDisposition,
+};
 use crate::security::Environment;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -82,6 +88,8 @@ pub struct OperationRequest {
 pub enum Action {
     Start,
     Stop,
+    Restart,
+    Switch,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -94,6 +102,8 @@ struct OriginalIntent {
     expected_session_id: String,
     #[serde(default = "default_lab_id")]
     lab_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<BindingOperationRequest>,
 }
 
 impl OriginalIntent {
@@ -105,6 +115,7 @@ impl OriginalIntent {
             activation_id: request.activation_id.clone(),
             expected_session_id: request.expected_session_id.clone(),
             lab_id: lab_id.into(),
+            binding: None,
         }
     }
 }
@@ -229,10 +240,24 @@ struct PendingDefinitionPreview {
     document: DefinitionDocument,
 }
 
+#[derive(Clone)]
+struct PendingBinding {
+    key: InstanceKey,
+    binding_id: Option<String>,
+    revision: u64,
+    generation: String,
+    activation: String,
+    evidence: Option<WorktreeEvidence>,
+    deadline: Instant,
+}
+
 struct Data {
     config: Config,
     config_revision: u64,
     definitions: DefinitionDocument,
+    binding_previews: BTreeMap<String, PendingBinding>,
+    binding_operations: BTreeMap<String, PendingBinding>,
+    binding_overrides: std::collections::HashMap<InstanceKey, String>,
     previews: BTreeMap<String, PendingDefinitionPreview>,
     unconfirmed_definitions: Option<(DefinitionDocument, Option<String>)>,
     receipts: ReceiptStore,
@@ -392,6 +417,9 @@ impl HandyApplication {
                 config: loaded.document.compatibility_view(),
                 config_revision: revision,
                 definitions: loaded.document,
+                binding_previews: BTreeMap::new(),
+                binding_operations: BTreeMap::new(),
+                binding_overrides: std::collections::HashMap::new(),
                 previews: BTreeMap::new(),
                 unconfirmed_definitions: None,
                 receipts,
@@ -1056,6 +1084,12 @@ impl HandyApplication {
                     (ids, None)
                 }
             }
+            Action::Switch | Action::Restart => {
+                return Err(binding_error(
+                    "INVALID_ARGUMENTS",
+                    "Use the scoped instance replacement request",
+                ));
+            }
         };
         if actor.kind == "mcp" {
             let selected = selected_activation.as_ref().or(new_activation.as_ref());
@@ -1065,17 +1099,7 @@ impl HandyApplication {
                 return Err(AppError::new("UNSAFE_IDENTIFIER", "This operation references an identifier that cannot be exposed to automation. Repair it in Handy."));
             }
         }
-        // Freeze definitions and environment before admitting the operation. Configuration edits
-        // are blocked while any operation is queued or running.
-        let slot = self.queue.try_reserve().map_err(|error| match error {
-            tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                AppError::new("RUNTIME_BUSY", "The operation queue is full; retry shortly")
-            }
-            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                AppError::new("RUNTIME_UNAVAILABLE", "The operation worker is unavailable")
-            }
-        })?;
-        let mut operation = Operation {
+        let operation = Operation {
             id: Uuid::new_v4().to_string(),
             request_id: request.request_id.clone(),
             runtime_session_id: self.changes.session_id.clone(),
@@ -1096,6 +1120,25 @@ impl HandyApplication {
             durable_state: None,
             durable_result_count: None,
         };
+        self.admit_operation(&mut data, operation, new_activation)
+    }
+
+    fn admit_operation(
+        &self,
+        data: &mut Data,
+        mut operation: Operation,
+        mut new_activation: Option<Activation>,
+    ) -> Result<Operation, AppError> {
+        // Freeze definitions and environment before admitting the operation. Configuration edits
+        // are blocked while any operation is queued or running.
+        let slot = self.queue.try_reserve().map_err(|error| match error {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                AppError::new("RUNTIME_BUSY", "The operation queue is full; retry shortly")
+            }
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                AppError::new("RUNTIME_UNAVAILABLE", "The operation worker is unavailable")
+            }
+        })?;
         let stored = data.receipts.accept(&operation, new_activation.as_ref());
         #[cfg(test)]
         let stored = stored.and_then(|()| {
@@ -1110,7 +1153,7 @@ impl HandyApplication {
         });
         if stored.is_err() {
             if matches!(
-                data.receipts.operation_by_request(&request.request_id),
+                data.receipts.operation_by_request(&operation.request_id),
                 Ok(None)
             ) {
                 return Err(AppError::new(
@@ -1118,14 +1161,14 @@ impl HandyApplication {
                     "No operation started because its receipt could not be saved",
                 ));
             }
-            let error = receipt_uncertain(&request.request_id);
+            let error = receipt_uncertain(&operation.request_id);
             operation.state = "interrupted".into();
             operation.error = Some(error.clone());
             if let Some(activation) = &mut new_activation {
                 activation.state = "interrupted".into();
             }
             data.operations
-                .insert(request.request_id, operation.clone());
+                .insert(operation.request_id.clone(), operation.clone());
             data.uncertain_admission = Some((operation, new_activation));
             data.storage_warning = Some(error.message.clone());
             self.changes.notify();
@@ -1135,7 +1178,7 @@ impl HandyApplication {
             data.activations.insert(activation.id.clone(), activation);
         }
         data.operations
-            .insert(request.request_id, operation.clone());
+            .insert(operation.request_id.clone(), operation.clone());
         self.changes.notify();
         slot.send(operation.clone());
         Ok(operation)
@@ -1163,6 +1206,74 @@ impl HandyApplication {
             self.checkpoint(&mut data, &operation);
             data.config.clone()
         };
+        if matches!(operation.action, Action::Restart | Action::Switch) {
+            let plan = self
+                .data
+                .lock()
+                .unwrap()
+                .binding_operations
+                .remove(&operation.request_id);
+            if let Some(plan) = plan {
+                self.execute_binding_operation(&mut operation, plan).await;
+            } else {
+                operation.state = "interrupted".into();
+                operation.error = Some(binding_error(
+                    "BINDING_CHANGED",
+                    "Replacement preflight is no longer available",
+                ));
+                self.checkpoint(&mut self.data.lock().unwrap(), &operation);
+            }
+            return;
+        }
+        let mut worktrees = std::collections::HashMap::new();
+        if operation.action == Action::Start {
+            let (revision, selected) = {
+                let data = self.data.lock().unwrap();
+                let defaults = operation
+                    .target
+                    .as_ref()
+                    .filter(|target| target.kind == TargetKind::Group)
+                    .and_then(|target| data.definitions.local.bindings.recipes.get(&target.id));
+                let selected = operation
+                    .service_ids
+                    .iter()
+                    .filter_map(|id| {
+                        let key = InstanceKey::new(&operation.lab_id, id);
+                        let slot = &data.definitions.definitions.services[id].root_slot;
+                        data.binding_overrides
+                            .get(&key)
+                            .or_else(|| defaults.and_then(|bindings| bindings.get(slot)))
+                            .or_else(|| data.definitions.local.bindings.services.get(id))
+                            .map(|binding| (id.clone(), binding.clone()))
+                    })
+                    .collect::<Vec<_>>();
+                (data.config_revision, selected)
+            };
+            for (id, binding) in selected {
+                match self
+                    .prepare_binding(&id, &binding, revision, &operation.id, None)
+                    .await
+                {
+                    Ok(settings) => {
+                        worktrees.insert(id, (settings, revision));
+                    }
+                    Err(error) => {
+                        operation.state = "failed".into();
+                        operation.error = Some(error);
+                        let mut data = self.data.lock().unwrap();
+                        if let Some(activation) = operation
+                            .activation_id
+                            .as_ref()
+                            .and_then(|id| data.activations.get_mut(id))
+                        {
+                            activation.state = "stopped".into();
+                        }
+                        self.checkpoint(&mut data, &operation);
+                        return;
+                    }
+                }
+            }
+        }
         for id in &operation.service_ids {
             let instance = InstanceKey::new(&operation.lab_id, id);
             let command = &config.commands[id];
@@ -1180,11 +1291,16 @@ impl HandyApplication {
                 None
             };
             let outcome = if operation.action == Action::Start {
-                match self
-                    .runtime
-                    .start_instance(&instance, command.clone(), project.clone())
-                    .await
-                {
+                let started = if let Some((settings, revision)) = worktrees.remove(id) {
+                    self.runtime
+                        .start_with_settings(&instance, settings, revision, false)
+                        .await
+                } else {
+                    self.runtime
+                        .start_instance(&instance, command.clone(), project.clone())
+                        .await
+                };
+                match started {
                     Err(error) => Err(error),
                     Ok(StartDisposition::Observed) => {
                         acquisition = Some(StartDisposition::Observed);
@@ -1486,6 +1602,669 @@ impl HandyApplication {
         self.require_edit_safe(&data, &document)?;
         self.commit_definitions(&mut data, document, None)?;
         Ok(next)
+    }
+
+    pub fn list_bindings(
+        &self,
+        lab: &str,
+        service_id: Option<&str>,
+    ) -> Result<Vec<BindingView>, AppError> {
+        self.binding_views(lab, service_id, false)
+    }
+
+    pub fn list_desktop_bindings(
+        &self,
+        lab: &str,
+        service_id: Option<&str>,
+    ) -> Result<Vec<BindingView>, AppError> {
+        self.binding_views(lab, service_id, true)
+    }
+
+    fn binding_views(
+        &self,
+        lab: &str,
+        service_id: Option<&str>,
+        desktop: bool,
+    ) -> Result<Vec<BindingView>, AppError> {
+        validate_lab(lab)?;
+        let data = self.data.lock().unwrap();
+        let slot = service_id
+            .map(|id| {
+                data.definitions
+                    .definitions
+                    .services
+                    .get(id)
+                    .map(|service| service.root_slot.as_str())
+                    .ok_or_else(|| binding_error("TARGET_NOT_FOUND", "Unknown service ID"))
+            })
+            .transpose()?;
+        Ok(data
+            .definitions
+            .local
+            .bindings
+            .worktrees
+            .values()
+            .filter(|binding| slot.is_none_or(|slot| slot == binding.slot))
+            .map(|binding| binding.view(desktop))
+            .collect())
+    }
+
+    pub fn inspect_binding(&self, lab: &str, id: &str) -> Result<BindingView, AppError> {
+        self.binding_view(lab, id, false)
+    }
+
+    pub fn inspect_desktop_binding(&self, lab: &str, id: &str) -> Result<BindingView, AppError> {
+        self.binding_view(lab, id, true)
+    }
+
+    fn binding_view(&self, lab: &str, id: &str, desktop: bool) -> Result<BindingView, AppError> {
+        validate_lab(lab)?;
+        self.data
+            .lock()
+            .unwrap()
+            .definitions
+            .local
+            .bindings
+            .worktrees
+            .get(id)
+            .map(|binding| binding.view(desktop))
+            .ok_or_else(|| binding_error("BINDING_NOT_FOUND", "Unknown worktree binding"))
+    }
+
+    pub fn preview_binding_change(
+        &self,
+        change: BindingChangeRequest,
+        expected_config_revision: u64,
+    ) -> Result<DefinitionPreview, AppError> {
+        let mut data = self.data.lock().unwrap();
+        self.reconcile_definition_commit(&mut data)?;
+        self.check_definition_revision(&data, expected_config_revision)?;
+        if !data
+            .definitions
+            .definitions
+            .binding_slots
+            .contains(&change.slot)
+        {
+            return Err(binding_error(
+                "BINDING_INVALID",
+                "Select a declared root slot",
+            ));
+        }
+        let id = change
+            .id
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        if change
+            .environment
+            .iter()
+            .filter_map(|entry| entry.value.as_ref())
+            .any(|value| self.runtime.environment.redact(value) != *value)
+        {
+            return Err(binding_error(
+                "BINDING_INVALID",
+                "Use a named credential reference for sensitive environment values",
+            ));
+        }
+        let candidate = WorktreeBinding::from_change(id.clone(), &change)?;
+        let mut next = data.definitions.clone();
+        next.revision += 1;
+        if let Some(service_id) = &change.service_id {
+            let slot = next
+                .definitions
+                .services
+                .get(service_id)
+                .map(|service| service.root_slot.as_str());
+            if slot != Some(&candidate.slot) {
+                return Err(binding_error(
+                    "BINDING_INVALID",
+                    "The service must declare the binding's root slot",
+                ));
+            }
+            next.local
+                .bindings
+                .services
+                .insert(service_id.clone(), id.clone());
+        }
+        if let Some(recipe_id) = &change.recipe_id {
+            let target = TargetRef {
+                kind: TargetKind::Group,
+                id: recipe_id.clone(),
+            };
+            let members = data.config.resolve(&target)?;
+            if !members
+                .iter()
+                .any(|id| next.definitions.services[id].root_slot == candidate.slot)
+            {
+                return Err(binding_error(
+                    "BINDING_INVALID",
+                    "The recipe has no service in this root slot",
+                ));
+            }
+            next.local
+                .bindings
+                .recipes
+                .entry(recipe_id.clone())
+                .or_default()
+                .insert(candidate.slot.clone(), id.clone());
+        }
+        let view = candidate.view(false);
+        let previous = next.local.bindings.worktrees.insert(id.clone(), candidate);
+        let mut preview =
+            self.create_definition_preview(&mut data, next, Vec::new(), &Actor::desktop())?;
+        let mut before = previous.map_or(Value::Null, |binding| json!(binding.view(false)));
+        let mut after =
+            json!({"binding":view,"serviceId":change.service_id,"recipeId":change.recipe_id});
+        self.runtime.environment.project_agent(&mut before);
+        self.runtime.environment.project_agent(&mut after);
+        preview.validation.diff.push(DefinitionDiff {
+            field: id,
+            before,
+            after,
+        });
+        data.previews.get_mut(&preview.preview_id).unwrap().response = preview.clone();
+        Ok(preview)
+    }
+
+    fn sole_binding_owner(
+        &self,
+        data: &Data,
+        key: &InstanceKey,
+    ) -> Result<(String, crate::runtime::RuntimeEntry), AppError> {
+        let entry = self.runtime.entry_instance(key);
+        let Some(generation) = entry.generation_id.as_ref().filter(|_| entry.managed) else {
+            return Err(binding_error(
+                "INSTANCE_NOT_RUNNING",
+                "No managed generation is available to replace",
+            ));
+        };
+        let mut owners = data.activations.values().filter(|activation| {
+            activation.lab_id == key.lab_id()
+                && activation.owns()
+                && activation.acquired_generations.get(key.command_id()) == Some(generation)
+        });
+        let owner = owners.next().ok_or_else(|| {
+            binding_error(
+                "INSTANCE_NOT_OWNED",
+                "No current activation owns this generation",
+            )
+        })?;
+        if owners.next().is_some() {
+            return Err(binding_error(
+                "INSTANCE_SHARED",
+                "Release competing activations before replacing this instance",
+            ));
+        }
+        Ok((owner.id.clone(), entry))
+    }
+
+    fn worktree_inputs(
+        data: &Data,
+        service_id: &str,
+        binding_id: &str,
+    ) -> Result<(WorktreeBinding, ProcessExecution, String), AppError> {
+        let service = data
+            .definitions
+            .definitions
+            .services
+            .get(service_id)
+            .ok_or_else(|| binding_error("TARGET_NOT_FOUND", "Unknown service definition"))?;
+        let binding = data
+            .definitions
+            .local
+            .bindings
+            .worktrees
+            .get(binding_id)
+            .filter(|binding| binding.slot == service.root_slot)
+            .ok_or_else(|| {
+                binding_error(
+                    "BINDING_NOT_FOUND",
+                    "The selected worktree does not match this service's root slot",
+                )
+            })?;
+        let record = &data.definitions.local.execution[service_id];
+        if !record.approved() {
+            return Err(binding_error(
+                "EXECUTION_UNAPPROVED",
+                "Review the service execution settings before selecting a worktree",
+            ));
+        }
+        let LocalExecution::Process(execution) = &record.execution else {
+            return Err(binding_error(
+                "BINDING_INVALID",
+                "Worktree selection requires a structured process definition",
+            ));
+        };
+        Ok((binding.clone(), execution.clone(), service.cwd.clone()))
+    }
+
+    pub async fn preview_binding_switch(
+        &self,
+        instance_id: &str,
+        binding_id: Option<&str>,
+    ) -> Result<BindingSwitchPreview, AppError> {
+        let key = parse_instance_id(instance_id)?;
+        let (activation, entry, revision, current, desired) = {
+            let data = self.data.lock().unwrap();
+            let (activation, entry) = self.sole_binding_owner(&data, &key)?;
+            let current = entry
+                .worktree
+                .as_ref()
+                .and_then(|evidence| {
+                    data.definitions
+                        .local
+                        .bindings
+                        .worktrees
+                        .get(&evidence.binding_id)
+                })
+                .map(|binding| binding.view(false));
+            let desired = binding_id
+                .map(|id| Self::worktree_inputs(&data, key.command_id(), id))
+                .transpose()?;
+            (activation, entry, data.config_revision, current, desired)
+        };
+        let generation = entry.generation_id.unwrap();
+        let (replacement, evidence) = if let Some((binding, process, cwd)) = desired {
+            let (_, evidence, _) = binding
+                .prepare(
+                    &process,
+                    &cwd,
+                    revision,
+                    &generation,
+                    &self.runtime.environment,
+                    None,
+                )
+                .await?;
+            (Some(binding.view(false)), Some(evidence))
+        } else {
+            (current.clone(), entry.worktree)
+        };
+        let id = Uuid::new_v4().to_string();
+        let mut data = self.data.lock().unwrap();
+        let (owner, latest) = self.sole_binding_owner(&data, &key)?;
+        if data.config_revision != revision
+            || latest.generation_id.as_deref() != Some(&generation)
+            || owner != activation
+        {
+            return Err(binding_error(
+                "BINDING_CHANGED",
+                "The instance or definitions changed during preview",
+            ));
+        }
+        let now = Instant::now();
+        data.binding_previews
+            .retain(|_, preview| preview.deadline > now);
+        if data.binding_previews.len() >= 64 {
+            return Err(binding_error(
+                "PREVIEW_CAPACITY",
+                "Too many worktree previews are open",
+            ));
+        }
+        data.binding_previews.insert(
+            id.clone(),
+            PendingBinding {
+                key,
+                binding_id: binding_id.map(str::to_owned),
+                revision,
+                generation: generation.clone(),
+                activation,
+                evidence,
+                deadline: now + std::time::Duration::from_secs(600),
+            },
+        );
+        Ok(BindingSwitchPreview {
+            preview_id: id,
+            session_id: self.changes.session_id.clone(),
+            instance_id: instance_id.into(),
+            generation_id: generation,
+            config_revision: revision,
+            current,
+            replacement,
+            blockers: Vec::new(),
+        })
+    }
+
+    pub async fn submit_binding_operation(
+        self: &Arc<Self>,
+        request: BindingOperationRequest,
+        actor: Actor,
+    ) -> Result<Operation, AppError> {
+        self.admit_binding_operation(request, actor)
+    }
+
+    pub fn admit_binding_operation(
+        self: &Arc<Self>,
+        mut request: BindingOperationRequest,
+        actor: Actor,
+    ) -> Result<Operation, AppError> {
+        request.request_id = normalize_uuid(
+            &request.request_id,
+            "INVALID_REQUEST_ID",
+            "requestId must be a UUID",
+        )?;
+        request.expected_session_id = normalize_uuid(
+            &request.expected_session_id,
+            "INVALID_SESSION_ID",
+            "expectedSessionId must be a UUID",
+        )?;
+        let key = parse_instance_id(&request.instance_id)?;
+        let mut data = self.data.lock().unwrap();
+        if let Some(existing) = data.operation_by_request(&request.request_id)? {
+            if existing
+                .original_intent
+                .as_ref()
+                .and_then(|intent| intent.binding.as_ref())
+                == Some(&request)
+            {
+                return Ok(existing);
+            }
+            return Err(binding_error(
+                "IDEMPOTENCY_CONFLICT",
+                "This request key already identifies a different operation",
+            ));
+        }
+        self.reconcile_definition_commit(&mut data)?;
+        data.flush_receipts()
+            .map_err(|message| AppError::new("RECEIPT_WRITE_FAILED", message))?;
+        if data.closing {
+            return Err(binding_error("SHUTTING_DOWN", "Handy is shutting down"));
+        }
+        if request.expected_session_id != self.changes.session_id {
+            return Err(binding_error(
+                "SESSION_CHANGED",
+                "Read a fresh runtime snapshot",
+            ));
+        }
+        let (activation, entry) = self.sole_binding_owner(&data, &key)?;
+        let generation = entry.generation_id.unwrap();
+        let action = if request.binding_id.is_some() {
+            Action::Switch
+        } else {
+            Action::Restart
+        };
+        let plan = if let Some(id) = &request.preview_id {
+            data.binding_previews
+                .get(id)
+                .filter(|preview| {
+                    preview.key == key
+                        && preview.binding_id == request.binding_id
+                        && preview.deadline > Instant::now()
+                        && preview.revision == data.config_revision
+                        && preview.generation == generation
+                        && preview.activation == activation
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    binding_error(
+                        "BINDING_CHANGED",
+                        "Preview this selection again before replacing the instance",
+                    )
+                })?
+        } else if action == Action::Restart {
+            PendingBinding {
+                key: key.clone(),
+                binding_id: None,
+                revision: data.config_revision,
+                generation,
+                activation: activation.clone(),
+                evidence: entry.worktree,
+                deadline: Instant::now(),
+            }
+        } else {
+            return Err(binding_error(
+                "PREVIEW_REQUIRED",
+                "Preview this selection before switching the instance",
+            ));
+        };
+        let target = Some(TargetRef {
+            kind: TargetKind::Command,
+            id: key.command_id().into(),
+        });
+        let operation = Operation {
+            id: Uuid::new_v4().to_string(),
+            request_id: request.request_id.clone(),
+            runtime_session_id: self.changes.session_id.clone(),
+            lab_id: key.lab_id().into(),
+            action,
+            target: target.clone(),
+            activation_id: Some(activation.clone()),
+            actor,
+            state: "queued".into(),
+            created_at: timestamp_millis(),
+            service_ids: vec![key.command_id().into()],
+            results: Vec::new(),
+            error: None,
+            durable_state: None,
+            durable_result_count: None,
+            original_intent: Some(OriginalIntent {
+                version: 1,
+                action,
+                target,
+                activation_id: Some(activation),
+                expected_session_id: request.expected_session_id.clone(),
+                lab_id: key.lab_id().into(),
+                binding: Some(request.clone()),
+            }),
+        };
+        let receipt = self.admit_operation(&mut data, operation, None)?;
+        data.binding_operations
+            .insert(receipt.request_id.clone(), plan);
+        Ok(receipt)
+    }
+
+    async fn prepare_binding(
+        &self,
+        service_id: &str,
+        binding_id: &str,
+        revision: u64,
+        generation: &str,
+        evidence: Option<&WorktreeEvidence>,
+    ) -> Result<LaunchSettings, AppError> {
+        let (binding, process, cwd) = {
+            let data = self.data.lock().unwrap();
+            if data.config_revision != revision {
+                return Err(binding_error(
+                    "BINDING_CHANGED",
+                    "Definitions changed before worktree preflight",
+                ));
+            }
+            Self::worktree_inputs(&data, service_id, binding_id)?
+        };
+        let (frozen, evidence, environment) = binding
+            .prepare(
+                &process,
+                &cwd,
+                revision,
+                generation,
+                &self.runtime.environment,
+                evidence,
+            )
+            .await?;
+        Ok(LaunchSettings::for_worktree(frozen, evidence, environment))
+    }
+
+    async fn execute_binding_operation(
+        self: &Arc<Self>,
+        operation: &mut Operation,
+        plan: PendingBinding,
+    ) {
+        let id = plan.key.command_id().to_owned();
+        let replacement = self.replace_binding_generation(&plan).await;
+        let entry = self.runtime.entry_instance(&plan.key);
+        if let Err(error) = &replacement {
+            operation.error = Some(error.clone());
+        }
+        operation.results.push(ServiceResult {
+            command_id: id.clone(),
+            instance_id: Some(entry.instance_id),
+            generation_id: entry.generation_id.clone(),
+            lab_id: Some(entry.lab_id),
+            status: entry.status,
+            outcome: if replacement.is_ok() {
+                "replaced"
+            } else if operation
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == "REPLACEMENT_RESTORED")
+            {
+                "restored"
+            } else {
+                "failed"
+            }
+            .into(),
+            message: operation.error.as_ref().map(|error| error.message.clone()),
+        });
+        operation.state = if replacement.is_ok() {
+            "succeeded"
+        } else {
+            "failed"
+        }
+        .into();
+        let mut data = self.data.lock().unwrap();
+        if let Some(activation) = data.activations.get_mut(&plan.activation) {
+            if let Some(generation) = entry.generation_id.filter(|_| entry.managed) {
+                activation.acquired_generations.insert(id, generation);
+                activation.retry_cleanup = replacement.is_err() && entry.cleanup_pending;
+            } else {
+                activation.service_ids.retain(|held| held != &id);
+                activation
+                    .instance_ids
+                    .retain(|held| held != &plan.key.encoded());
+                activation.acquired_generations.remove(&id);
+                activation.state = if activation.service_ids.is_empty() {
+                    "stopped"
+                } else {
+                    "partial"
+                }
+                .into();
+            }
+        }
+        if replacement.is_ok() {
+            if let Some(id) = plan.binding_id {
+                data.binding_overrides.insert(plan.key, id);
+            }
+        }
+        self.checkpoint(&mut data, operation);
+    }
+
+    async fn replace_binding_generation(
+        self: &Arc<Self>,
+        plan: &PendingBinding,
+    ) -> Result<(), AppError> {
+        let previous = self.runtime.frozen_settings(&plan.key).ok_or_else(|| {
+            binding_error(
+                "INSTANCE_NOT_RUNNING",
+                "The previous launch is no longer available",
+            )
+        })?;
+        let old_entry = self.runtime.entry_instance(&plan.key);
+        let effective = plan.binding_id.as_deref().or_else(|| {
+            old_entry
+                .worktree
+                .as_ref()
+                .map(|evidence| evidence.binding_id.as_str())
+        });
+        let next = match effective {
+            Some(binding_id) => {
+                self.prepare_binding(
+                    plan.key.command_id(),
+                    binding_id,
+                    plan.revision,
+                    &plan.generation,
+                    plan.evidence.as_ref(),
+                )
+                .await?
+            }
+            None => previous.clone(),
+        };
+        next.preflight_existing()
+            .map_err(|error| AppError::new("BINDING_INVALID", error))?;
+        {
+            let data = self.data.lock().unwrap();
+            let (owner, entry) = self.sole_binding_owner(&data, &plan.key)?;
+            if data.closing
+                || data.config_revision != plan.revision
+                || owner != plan.activation
+                || entry.generation_id.as_deref() != Some(&plan.generation)
+            {
+                return Err(binding_error(
+                    "BINDING_CHANGED",
+                    "The instance or ownership changed before replacement",
+                ));
+            }
+        }
+        if !self
+            .runtime
+            .release_managed_instance(&plan.key)
+            .await
+            .map_err(|error| {
+                AppError::new("STOP_FAILED", self.runtime.environment.redact(&error))
+            })?
+        {
+            return Err(binding_error(
+                "INSTANCE_NOT_RUNNING",
+                "The selected generation already exited",
+            ));
+        }
+        if self
+            .start_binding_launch(&plan.key, next, plan.revision)
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if self.runtime.entry_instance(&plan.key).managed {
+            return Err(binding_error(
+                "REPLACEMENT_CLEANUP_PENDING",
+                "Replacement failed and retains its cleanup obligation",
+            ));
+        }
+        let rollback = if let Some(old) = &old_entry.worktree {
+            self.prepare_binding(
+                plan.key.command_id(),
+                &old.binding_id,
+                plan.revision,
+                &plan.generation,
+                Some(old),
+            )
+            .await
+            .ok()
+            .filter(|candidate| candidate.same_environment(&previous))
+        } else {
+            previous.preflight_existing().ok().map(|()| previous)
+        };
+        if let Some(previous) = rollback {
+            if self
+                .start_binding_launch(&plan.key, previous, plan.revision)
+                .await
+                .is_ok()
+            {
+                return Err(binding_error(
+                    "REPLACEMENT_RESTORED",
+                    "Replacement failed; the previous launch was restored",
+                ));
+            }
+        }
+        Err(binding_error(
+            "REPLACEMENT_FAILED",
+            "The replacement failed and the previous launch could not be restored",
+        ))
+    }
+
+    async fn start_binding_launch(
+        self: &Arc<Self>,
+        key: &InstanceKey,
+        settings: LaunchSettings,
+        revision: u64,
+    ) -> Result<StartDisposition, String> {
+        let disposition = self
+            .runtime
+            .start_with_settings(key, settings, revision, false)
+            .await?;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if self.runtime.entry_instance(key).status == ProcessStatus::Failed {
+            return Err("Process exited during launch".into());
+        }
+        Ok(disposition)
     }
 
     pub fn preview_desktop_project(
@@ -1920,7 +2699,21 @@ impl HandyApplication {
             let membership_changed = data.config.resolve(&activation.target).ok()
                 != next_config.resolve(&activation.target).ok();
             for id in &activation.service_ids {
-                if membership_changed || execution_changed(&data.definitions, next, id) {
+                let entry = self
+                    .runtime
+                    .entry_instance(&InstanceKey::new(&activation.lab_id, id));
+                let live_binding_changed = entry.worktree.as_ref().is_some_and(|evidence| {
+                    data.definitions
+                        .local
+                        .bindings
+                        .worktrees
+                        .get(&evidence.binding_id)
+                        != next.local.bindings.worktrees.get(&evidence.binding_id)
+                });
+                if membership_changed
+                    || live_binding_changed
+                    || execution_changed(&data.definitions, next, id)
+                {
                     affected.insert(InstanceKey::new(&activation.lab_id, id).encoded());
                 }
             }
@@ -2244,4 +3037,25 @@ fn consume_snapshot_budget(
         .checked_sub(bytes.0)
         .ok_or_else(snapshot_too_large)?;
     Ok(())
+}
+
+fn parse_instance_id(value: &str) -> Result<InstanceKey, AppError> {
+    let invalid = || {
+        binding_error(
+            "INVALID_INSTANCE_ID",
+            "Provide an instance ID from a runtime snapshot",
+        )
+    };
+    let (prefix, remainder) = value.split_once(':').ok_or_else(invalid)?;
+    let length: usize = prefix.parse().map_err(|_| invalid())?;
+    let (lab, service) = remainder.split_at_checked(length).ok_or_else(invalid)?;
+    validate_lab(lab)?;
+    if service.is_empty() || !crate::security::safe_routing_id(service) {
+        return Err(invalid());
+    }
+    let key = InstanceKey::new(lab, service);
+    if key.encoded() != value {
+        return Err(invalid());
+    }
+    Ok(key)
 }

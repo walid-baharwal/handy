@@ -5,6 +5,8 @@ pub mod cli;
 #[cfg(all(test, feature = "core"))]
 mod core_tests;
 #[cfg(feature = "core")]
+pub mod bindings;
+#[cfg(feature = "core")]
 mod definition_store;
 #[cfg(feature = "core")]
 pub mod definitions;
@@ -12,6 +14,8 @@ pub mod definitions;
 mod detector;
 #[cfg(feature = "core")]
 pub mod events;
+#[cfg(feature = "core")]
+pub mod execution_bindings;
 #[cfg(feature = "core")]
 mod instance;
 #[cfg(feature = "core")]
@@ -32,6 +36,9 @@ mod store;
 mod desktop {
     use crate::application::{
         Action, Actor, AppError, HandyApplication, LogPage, LogRequest, Operation, OperationRequest,
+    };
+    use crate::bindings::{
+        BindingChangeRequest, BindingOperationRequest, BindingSwitchPreview, BindingView,
     };
     use crate::definitions::{
         DefinitionApplied, DefinitionApplyRequest, DefinitionPreview, DefinitionTrustReview,
@@ -89,6 +96,51 @@ mod desktop {
         let status = state.endpoint.set_definition_edits(enabled)?;
         state.core.changes.notify();
         Ok(status)
+    }
+
+    #[tauri::command]
+    fn list_execution_bindings(
+        lab_id: String,
+        service_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<Vec<BindingView>, AppError> {
+        state
+            .core
+            .list_desktop_bindings(&lab_id, Some(&service_id))
+    }
+
+    #[tauri::command]
+    fn preview_binding_change(
+        change: BindingChangeRequest,
+        expected_config_revision: u64,
+        state: State<'_, AppState>,
+    ) -> Result<DefinitionPreview, AppError> {
+        state
+            .core
+            .preview_binding_change(change, expected_config_revision)
+    }
+
+    #[tauri::command]
+    async fn preview_binding_switch(
+        instance_id: String,
+        binding_id: Option<String>,
+        state: State<'_, AppState>,
+    ) -> Result<BindingSwitchPreview, AppError> {
+        state
+            .core
+            .preview_binding_switch(&instance_id, binding_id.as_deref())
+            .await
+    }
+
+    #[tauri::command]
+    async fn submit_binding_operation(
+        request: BindingOperationRequest,
+        state: State<'_, AppState>,
+    ) -> Result<Operation, AppError> {
+        state
+            .core
+            .submit_binding_operation(request, Actor::desktop())
+            .await
     }
 
     #[tauri::command]
@@ -342,6 +394,10 @@ mod desktop {
                 get_operation,
                 set_mcp_access,
                 set_definition_edits,
+                list_execution_bindings,
+                preview_binding_change,
+                preview_binding_switch,
+                submit_binding_operation,
                 preview_desktop_project,
                 preview_desktop_recipe,
                 apply_definition,

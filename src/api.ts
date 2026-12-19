@@ -2,11 +2,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   CommandSuggestion,
+  BindingDraft,
+  BindingSwitchPreview,
   CompactSnapshot,
   Config,
   DefinitionApplyRequest,
   DefinitionPreview,
   DefinitionTrustReview,
+  ExecutionBinding,
   Group,
   HandyCommand,
   LogCursor,
@@ -31,6 +34,22 @@ export const api = {
   previewRecipe: (recipe: Group, expectedConfigRevision: number) =>
     invoke<DefinitionPreview>("preview_desktop_recipe", { recipe, expectedConfigRevision }),
   applyDefinition: (request: DefinitionApplyRequest) => invoke("apply_definition", { request }),
+  executionBindings: (labId: string, serviceId: string) =>
+    invoke<ExecutionBinding[]>("list_execution_bindings", { labId, serviceId }),
+  previewBindingChange: (change: BindingDraft, expectedConfigRevision: number) =>
+    invoke<DefinitionPreview>("preview_binding_change", { change, expectedConfigRevision }),
+  previewBindingSwitch: (instanceId: string, bindingId?: string) =>
+    invoke<BindingSwitchPreview>("preview_binding_switch", { instanceId, bindingId }),
+  applyBindingSwitch: (preview: BindingSwitchPreview, requestId: string, bindingId?: string) =>
+    invoke<Operation>("submit_binding_operation", {
+      request: {
+        requestId,
+        expectedSessionId: preview.sessionId,
+        instanceId: preview.instanceId,
+        previewId: preview.previewId,
+        bindingId,
+      },
+    }),
   reviewDefinitionTrust: (serviceId: string) =>
     invoke<DefinitionTrustReview>("review_definition_trust", { serviceId }),
   approveDefinitionTrust: (review: DefinitionTrustReview) =>

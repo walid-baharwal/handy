@@ -2,6 +2,7 @@
 mod automation;
 
 use crate::application::{Actor, AppError, HandyApplication, LogRequest, OperationRequest};
+use crate::bindings::BindingOperationRequest;
 use crate::definitions::{DefinitionApplyRequest, DefinitionChange, DefinitionKind};
 use crate::instance::DEFAULT_LAB_ID;
 use rmcp::{
@@ -44,18 +45,39 @@ struct DefinitionInspect {
     id: String,
 }
 
-fn definition_input<T: serde::de::DeserializeOwned>(arguments: Value) -> Result<T, AppError> {
+fn typed_input<T: serde::de::DeserializeOwned>(arguments: Value) -> Result<T, AppError> {
     serde_json::from_value(arguments)
-        .map_err(|_| AppError::new("INVALID_ARGUMENTS", "Provide typed definition arguments"))
+        .map_err(|_| AppError::new("INVALID_ARGUMENTS", "Provide a valid tool argument object"))
 }
 
-fn definition_result<T: serde::Serialize>(result: T) -> Result<Value, AppError> {
+fn typed_result<T: serde::Serialize>(result: T) -> Result<Value, AppError> {
     serde_json::to_value(result)
-        .map_err(|_| AppError::new("INTERNAL_ERROR", "Could not encode the definition result"))
+        .map_err(|_| AppError::new("INTERNAL_ERROR", "Could not encode the tool result"))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BindingListArgs {
+    lab_id: Option<String>,
+    service_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BindingInspectArgs {
+    lab_id: Option<String>,
+    binding_id: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BindingPreviewArgs {
+    instance_id: String,
+    binding_id: Option<String>,
 }
 
 impl HandyMcp {
-    pub fn invoke(&self, name: &str, arguments: Value) -> Result<Value, AppError> {
+    pub async fn invoke(&self, name: &str, arguments: Value) -> Result<Value, AppError> {
         if !self.access.authorized(&self.generation) {
             return Err(AppError::new(
                 "ACCESS_REVOKED",
@@ -145,26 +167,90 @@ impl HandyMcp {
                     serde_json::to_value(operation).unwrap()
                 }
                 "handy_definition_inspect" => {
-                    let DefinitionInspect { kind, id } = definition_input(arguments)?;
-                    definition_result(self.app.inspect_definition(kind, &id)?)?
+                    let DefinitionInspect { kind, id } = typed_input(arguments)?;
+                    typed_result(self.app.inspect_definition(kind, &id)?)?
                 }
                 "handy_definition_validate" => {
-                    let change: DefinitionChange = definition_input(arguments)?;
-                    definition_result(self.app.validate_definition(change, self.actor.clone())?)?
+                    let change: DefinitionChange = typed_input(arguments)?;
+                    typed_result(self.app.validate_definition(change, self.actor.clone())?)?
                 }
                 "handy_definition_preview" => {
                     let preview = self.access.with_definition_edits(&self.generation, || {
-                        let change: DefinitionChange = definition_input(arguments)?;
+                        let change: DefinitionChange = typed_input(arguments)?;
                         self.app.preview_definition(change, self.actor.clone())
                     })?;
-                    definition_result(preview)?
+                    typed_result(preview)?
                 }
                 "handy_definition_apply" => {
                     let result = self.access.with_definition_edits(&self.generation, || {
-                        let apply: DefinitionApplyRequest = definition_input(arguments)?;
+                        let apply: DefinitionApplyRequest = typed_input(arguments)?;
                         self.app.apply_definition(apply, self.actor.clone())
                     })?;
-                    definition_result(result)?
+                    typed_result(result)?
+                }
+                "handy_list_bindings" => {
+                    let options: BindingListArgs = typed_input(arguments)?;
+                    let lab = options.lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID);
+                    let mut bindings =
+                        self.app.list_bindings(lab, options.service_id.as_deref())?;
+                    for binding in &mut bindings {
+                        binding.root = None;
+                    }
+                    let mut result = json!({"sessionId":self.app.changes.session_id,"labId":lab,"bindings":bindings});
+                    self.app.runtime.environment.project_agent(&mut result);
+                    result
+                }
+                "handy_binding_inspect" => {
+                    let options: BindingInspectArgs = typed_input(arguments)?;
+                    let lab = options.lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID);
+                    let mut binding = self.app.inspect_binding(lab, &options.binding_id)?;
+                    binding.root = None;
+                    let mut result = typed_result(binding)?;
+                    self.app.runtime.environment.project_agent(&mut result);
+                    json!({"sessionId":self.app.changes.session_id,"data":result})
+                }
+                "handy_binding_preview" => {
+                    let options: BindingPreviewArgs = typed_input(arguments)?;
+                    let mut preview = self
+                        .app
+                        .preview_binding_switch(&options.instance_id, options.binding_id.as_deref())
+                        .await?;
+                    self.access.with_authorized(&self.generation, || Ok(()))?;
+                    for binding in preview
+                        .current
+                        .iter_mut()
+                        .chain(preview.replacement.iter_mut())
+                    {
+                        binding.root = None;
+                    }
+                    for blocker in &mut preview.blockers {
+                        *blocker = self.app.runtime.environment.redact(blocker);
+                    }
+                    let mut result = typed_result(preview)?;
+                    self.app.runtime.environment.project_agent(&mut result);
+                    result
+                }
+                "handy_restart" | "handy_switch" => {
+                    let request: BindingOperationRequest = typed_input(arguments)?;
+                    if (name == "handy_switch") != request.binding_id.is_some() {
+                        return Err(AppError::new(
+                            "INVALID_ARGUMENTS",
+                            "A binding ID is required for switch and is not accepted for restart",
+                        ));
+                    }
+                    if name == "handy_switch" && request.preview_id.is_none() {
+                        return Err(AppError::new(
+                            "INVALID_ARGUMENTS",
+                            "Preview the binding switch before submitting it",
+                        ));
+                    }
+                    let receipt = self.access.with_authorized(&self.generation, || {
+                        self.app
+                            .admit_binding_operation(request, self.actor.clone())
+                    })?;
+                    let mut result = typed_result(receipt)?;
+                    self.app.runtime.environment.project_agent(&mut result);
+                    result
                 }
                 "handy_operation" => {
                     let id = arguments.get("id").and_then(Value::as_str).ok_or_else(|| {
@@ -245,7 +331,38 @@ pub fn tools() -> Vec<Tool> {
         "previewId":{"type":"string","format":"uuid"},"expectedSessionId":{"type":"string","format":"uuid"},
         "expectedConfigRevision":{"type":"integer","minimum":0},"requestId":{"type":"string","format":"uuid"}
     },"required":["previewId","expectedSessionId","expectedConfigRevision","requestId"],"additionalProperties":false});
+    let binding_list = json!({"type":"object","properties":{
+        "labId":{"type":"string"},"serviceId":{"type":"string"}
+    },"additionalProperties":false});
+    let binding_inspect = json!({"type":"object","properties":{
+        "labId":{"type":"string"},"bindingId":{"type":"string"}
+    },"required":["bindingId"],"additionalProperties":false});
+    let binding_preview = json!({"type":"object","properties":{
+        "instanceId":{"type":"string"},"bindingId":{"type":"string"}
+    },"required":["instanceId"],"additionalProperties":false});
+    let binding_mutation = |switch| {
+        let mut schema = json!({"type":"object","properties":{
+            "instanceId":{"type":"string"},"requestId":{"type":"string","format":"uuid"},
+            "expectedSessionId":{"type":"string","format":"uuid"},"previewId":{"type":"string","format":"uuid"}
+        },"required":["instanceId","requestId","expectedSessionId"],"additionalProperties":false});
+        if switch {
+            schema["properties"]["bindingId"] = json!({"type":"string"});
+            schema["required"] = json!([
+                "instanceId",
+                "requestId",
+                "expectedSessionId",
+                "bindingId",
+                "previewId"
+            ]);
+        }
+        schema
+    };
     [
+        ("handy_list_bindings", "List approved binding metadata without private paths or credentials.", binding_list, true),
+        ("handy_binding_inspect", "Inspect sanitized binding metadata in the selected lab.", binding_inspect, true),
+        ("handy_binding_preview", "Preview a worktree switch or restart and report ownership or preflight blockers. Does not stop or launch any service.", binding_preview, true),
+        ("handy_restart", "Restart exactly one managed instance with its selected binding and return a durable receipt.", binding_mutation(false), false),
+        ("handy_switch", "Apply a previewed worktree binding switch to one managed instance and return a durable receipt.", binding_mutation(true), false),
         ("handy_definition_inspect", "Read the sanitized definition for an exact service or recipe ID.", inspect, true),
         ("handy_definition_validate", "Check a typed definition change. Does not save or execute it.", change.clone(), true),
         ("handy_definition_preview", "Create a short-lived preview without saving or executing. Requires Allow definition edits.", change, true),
@@ -269,7 +386,7 @@ pub fn tools() -> Vec<Tool> {
         },"additionalProperties":false}), true),
     ].into_iter().map(|(name, description, schema, read_only)| {
         Tool::new(name, description, Arc::new(schema.as_object().unwrap().clone()))
-            .with_annotations(ToolAnnotations::new().read_only(read_only).idempotent(name != "handy_definition_preview").destructive(!read_only).open_world(!read_only))
+            .with_annotations(ToolAnnotations::new().read_only(read_only).idempotent(!matches!(name, "handy_definition_preview" | "handy_binding_preview")).destructive(!read_only).open_world(!read_only))
     }).collect()
 }
 
@@ -296,10 +413,12 @@ impl ServerHandler for HandyMcp {
         request: CallToolRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let result = self.invoke(
-            &request.name,
-            Value::Object(request.arguments.unwrap_or_default()),
-        );
+        let result = self
+            .invoke(
+                &request.name,
+                Value::Object(request.arguments.unwrap_or_default()),
+            )
+            .await;
         // The SDK includes both structured content and a text copy. Count that
         // wire result before transport so oversized history fails explicitly.
         let result = result.and_then(|value| {

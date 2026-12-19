@@ -18,7 +18,7 @@ impl Environment {
     pub fn from_values(values: BTreeMap<OsString, OsString>) -> Self {
         let mut secrets: Vec<_> = values
             .iter()
-            .filter(|(key, _)| sensitive_key(&key.to_string_lossy()))
+            .filter(|(key, _)| looks_sensitive_key(&key.to_string_lossy()))
             .flat_map(|(_, value)| {
                 let value = value.to_string_lossy().into_owned();
                 let mut parts = vec![value.clone()];
@@ -29,6 +29,27 @@ impl Environment {
             .collect();
         secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
         Self { values, secrets }
+    }
+
+    pub(crate) fn with_additional_secrets<'a>(
+        mut self,
+        values: impl Iterator<Item = &'a OsString>,
+    ) -> Self {
+        for value in values {
+            let value = value.to_string_lossy();
+            if !value.is_empty() {
+                self.secrets.push(value.to_string());
+                self.secrets.extend(
+                    value
+                        .lines()
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_owned),
+                );
+            }
+        }
+        self.secrets
+            .sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        self
     }
 
     pub fn redact(&self, text: &str) -> String {
@@ -130,7 +151,12 @@ pub fn safe_agent_routes(value: &Value) -> bool {
                 })
             } else if matches!(
                 key.as_str(),
-                "id" | "projectId" | "commandId" | "activationId" | "labId" | "serviceId"
+                "id" | "projectId"
+                    | "commandId"
+                    | "activationId"
+                    | "labId"
+                    | "serviceId"
+                    | "bindingId"
             ) {
                 value
                     .as_str()
@@ -158,7 +184,7 @@ pub fn safe_agent_routes(value: &Value) -> bool {
     }
 }
 
-fn sensitive_key(key: &str) -> bool {
+pub(crate) fn looks_sensitive_key(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
     [
         "SECRET",
