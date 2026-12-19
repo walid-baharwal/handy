@@ -313,8 +313,8 @@ async fn portable_compose_requires_recipient_source_and_equal_public_pin() {
             app.apply_definition(
                 DefinitionApplyRequest {
                     preview_id: preview.preview_id,
-                    expected_session_id: preview.session_id,
-                    expected_config_revision: preview.config_revision,
+                    expected_session_id: preview.validation.session_id,
+                    expected_config_revision: preview.validation.config_revision,
                     request_id: Uuid::new_v4().to_string(),
                 },
                 Actor::desktop(),
