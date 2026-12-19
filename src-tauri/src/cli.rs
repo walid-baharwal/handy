@@ -21,6 +21,7 @@ const MAX_DEFINITION_BYTES: u64 = 256 * 1024;
 const HELP: &str = "Handy local automation\n\
 \nUsage: handy [--connection PATH] COMMAND [OPTIONS]\n\
 \nCommands:\n\
+  labs                  List, create, inspect, snapshot or restore labs\n\
   status                Report session, health and service counts\n\
   projects list         List project IDs and names\n\
   recipes list          List recipe IDs and names\n\
@@ -47,6 +48,12 @@ Example: handy services list --status failed --fields id,name,status --json\n\
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
+    LabList,
+    LabCreate,
+    LabInspect,
+    LabSnapshot,
+    LabRestorePreview,
+    LabRestoreApply,
     Status,
     Projects,
     Recipes,
@@ -91,6 +98,18 @@ impl Command {
             }
         };
         match name {
+            "labs" => match arguments.next().as_deref().and_then(|arg| arg.to_str()) {
+                Some("list") => Ok(Self::LabList),
+                Some("create") => Ok(Self::LabCreate),
+                Some("inspect") => Ok(Self::LabInspect),
+                Some("snapshot") => Ok(Self::LabSnapshot),
+                Some("restore") => match arguments.next().as_deref().and_then(|arg| arg.to_str()) {
+                    Some("preview") => Ok(Self::LabRestorePreview),
+                    Some("apply") => Ok(Self::LabRestoreApply),
+                    _ => Err(Failure::arguments("Usage: handy labs restore preview|apply")),
+                },
+                _ => Err(Failure::arguments("Usage: handy labs list|create|inspect|snapshot|restore")),
+            },
             "status" => Ok(Self::Status),
             "projects" => {
                 subcommand(arguments, "list")?;
@@ -190,7 +209,40 @@ impl Command {
         {
             return true;
         }
+        if option == "--lab"
+            && matches!(
+                self,
+                Self::Status
+                    | Self::Projects
+                    | Self::Recipes
+                    | Self::Services
+                    | Self::Activations
+                    | Self::Operations
+                    | Self::Logs
+                    | Self::Start
+                    | Self::Stop
+            )
+        {
+            return true;
+        }
+        if option == "--all-labs"
+            && matches!(
+                self,
+                Self::Status
+                    | Self::Projects
+                    | Self::Recipes
+                    | Self::Services
+                    | Self::Activations
+                    | Self::Operations
+            )
+        {
+            return true;
+        }
         match self {
+            Self::LabCreate => matches!(option, "--name" | "--session" | "--request-id"),
+            Self::LabInspect | Self::LabSnapshot => option == "--lab",
+            Self::LabRestorePreview => matches!(option, "--file" | "--stdin"),
+            Self::LabRestoreApply => matches!(option, "--lab" | "--preview" | "--session"),
             Self::BindingList => matches!(option, "--lab" | "--service"),
             Self::BindingInspect => matches!(option, "--lab" | "--binding"),
             Self::BindingPreview => matches!(option, "--instance" | "--binding"),
@@ -202,7 +254,13 @@ impl Command {
             ),
             Self::ImagePreview => matches!(
                 option,
-                "--lab" | "--service" | "--session" | "--candidate" | "--restore" | "--allow-pull"
+                "--lab"
+                    | "--service"
+                    | "--session"
+                    | "--candidate"
+                    | "--restore"
+                    | "--allow-pull"
+                    | "--all-labs"
             ),
             Self::ImageSwitch | Self::ImageRestore => option == "--preview",
             Self::ImageDiscover => matches!(
@@ -243,6 +301,12 @@ impl Command {
 
     fn tool(self) -> &'static str {
         match self {
+            Self::LabList => "handy_lab_list",
+            Self::LabCreate => "handy_lab_create",
+            Self::LabInspect => "handy_lab_inspect",
+            Self::LabSnapshot => "handy_lab_snapshot",
+            Self::LabRestorePreview => "handy_lab_restore_preview",
+            Self::LabRestoreApply => "handy_lab_restore_apply",
             Self::Status => "handy_health",
             Self::Projects => "handy_list_projects",
             Self::Recipes => "handy_list_recipes",
@@ -496,10 +560,14 @@ fn parse(
             continue;
         }
         let value = match (flag, inline) {
-            ("--wait" | "--verbose" | "--stdin" | "--restore" | "--allow-pull", None) => {
-                "true".into()
-            }
-            ("--wait" | "--verbose" | "--stdin" | "--restore" | "--allow-pull", Some(_)) => {
+            (
+                "--wait" | "--verbose" | "--stdin" | "--restore" | "--allow-pull" | "--all-labs",
+                None,
+            ) => "true".into(),
+            (
+                "--wait" | "--verbose" | "--stdin" | "--restore" | "--allow-pull" | "--all-labs",
+                Some(_),
+            ) => {
                 return Err(Failure::arguments(format!("{flag} does not take a value")));
             }
             ("--contains", Some(value)) => value.to_owned(),
@@ -549,7 +617,10 @@ fn parse(
         request.insert("id".into(), json!(id));
     } else if matches!(
         command,
-        Command::DefinitionValidate | Command::DefinitionPreview | Command::ImageBuildPreview
+        Command::DefinitionValidate
+            | Command::DefinitionPreview
+            | Command::ImageBuildPreview
+            | Command::LabRestorePreview
     ) {
         definition_input = match (file, flags.contains_key("--stdin")) {
             (Some(path), false) if path == PathBuf::from("-") => Some(JsonInput::Stdin),
@@ -574,6 +645,26 @@ fn parse(
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or_else(|| Failure::arguments("--config-revision requires the preview revision"))?;
         request.insert("expectedConfigRevision".into(), json!(revision));
+    } else if command == Command::LabCreate {
+        request.insert("name".into(), json!(required(&flags, "--name")?));
+        for (flag, key) in [
+            ("--session", "expectedSessionId"),
+            ("--request-id", "requestId"),
+        ] {
+            let value = Uuid::parse_str(required(&flags, flag)?)
+                .map_err(|_| Failure::arguments(format!("{flag} requires a UUID")))?;
+            request.insert(key.into(), json!(value.to_string()));
+        }
+    } else if command == Command::LabRestoreApply {
+        for (flag, key) in [
+            ("--session", "expectedSessionId"),
+            ("--preview", "previewId"),
+        ] {
+            let value = Uuid::parse_str(required(&flags, flag)?)
+                .map_err(|_| Failure::arguments(format!("{flag} requires a UUID")))?;
+            request.insert(key.into(), json!(value.to_string()));
+        }
+        request.insert("labId".into(), json!(required(&flags, "--lab")?));
     } else if command.writes() {
         if json && (!flags.contains_key("--request-id") || !flags.contains_key("--session")) {
             return Err(Failure::arguments(
@@ -727,6 +818,17 @@ fn parse(
             ));
         }
     }
+    if let Some(lab) = flags.get("--lab") {
+        request.insert("labId".into(), json!(lab));
+    }
+    if flags.contains_key("--all-labs") {
+        if flags.contains_key("--lab") || flags.contains_key("--cursor") {
+            return Err(Failure::arguments(
+                "--all-labs cannot be combined with --lab or --cursor",
+            ));
+        }
+        request.insert("allLabs".into(), Value::Bool(true));
+    }
     Ok(Options {
         command,
         arguments: request,
@@ -744,8 +846,8 @@ fn command_help(name: &str) -> Option<&'static str> {
         "recipes" => "Usage: handy recipes list [--limit N] [--cursor CURSOR] [--json]",
         "services" => "Usage: handy services list [--project ID] [--recipe ID] [--service ID] [--status STATUS] [--health HEALTH] [--managed [true|false]] [--fields FIELD,...] [--limit N] [--cursor CURSOR] [--json]",
         "activations" => "Usage: handy activations list [--limit N] [--cursor CURSOR] [--json]",
-        "start" => "Usage: handy start (--project ID | --recipe ID | --service ID) [--session ID] [--request-id UUID] [--wait [--timeout DURATION]] [--verbose] [--json]\nJSON writes require both --session and --request-id. Retry with the same key after uncertain delivery.",
-        "stop" => "Usage: handy stop --activation ID [--session ID] [--request-id UUID] [--wait [--timeout DURATION]] [--verbose] [--json]\nJSON writes require both --session and --request-id. Releasing one activation preserves other claims.",
+        "start" => "Usage: handy start (--project ID | --recipe ID | --service ID) [--lab ID] [--session ID] [--request-id UUID] [--wait [--timeout DURATION]] [--verbose] [--json]\nJSON writes require both --session and --request-id. Retry with the same key after uncertain delivery.",
+        "stop" => "Usage: handy stop --activation ID [--lab ID] [--session ID] [--request-id UUID] [--wait [--timeout DURATION]] [--verbose] [--json]\nJSON writes require both --session and --request-id. Releasing one activation preserves other claims.",
         "operation" => "Usage: handy operation get ID [--verbose] [--json]\n       handy operation wait ID [--timeout DURATION] [--verbose] [--json]\nBoth accept an operation ID or original request UUID. The default wait is 30s.",
         "operations" => "Usage: handy operations list [--state STATE] [--target ID] [--initiator ID] [--limit N] [--cursor CURSOR] [--json]",
         "logs" => "Usage: handy logs [--service ID] [--stream stdout|stderr|system] [--since TIME] [--contains TEXT] [--limit N] [--max-bytes N] [--cursor CURSOR] [--json]\nDefaults: 50 entries and 16 KiB. Limits: 1–1,000 entries and 1 KiB–1 MiB. Since accepts RFC 3339 or relative time, such as 5m. Use --contains=TEXT when TEXT starts with a dash.",
@@ -753,6 +855,7 @@ fn command_help(name: &str) -> Option<&'static str> {
         "bindings" => "Usage: handy bindings list [--lab ID] [--service ID] [--json]\n       handy bindings inspect --binding ID [--lab ID] [--json]\n       handy bindings preview --instance ID [--binding ID] [--json]",
         "restart" => "Usage: handy restart --instance ID [--preview ID] [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]",
         "switch" => "Usage: handy switch --instance ID --binding ID --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]",
+        "labs" => "Usage: handy labs list | inspect [--lab ID] | snapshot [--lab ID] [--json]\n       handy labs create --name NAME --session ID --request-id UUID\n       handy labs restore preview (--file PATH | --stdin)\n       handy labs restore apply --lab ID --preview UUID --session ID",
         "images" => "Usage: handy images list|refresh --service ID [--lab ID] [--source ID] [--pr N] [--commit SHA] [--limit N] [--cursor CURSOR] [--json]\n       handy images preview --service ID [--lab ID] (--candidate ID | --restore) [--session ID] [--allow-pull] [--json]\n       handy images switch|restore --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]\nUse images discover --service ID --source ID [--lab ID] [--commit SHA] [--pr N] [--tag TAG] [--after-tag TAG] to query an approved publication source. Use images build preview (--file JSON | --stdin) to preview an exact local build for approval in the desktop. Run images refresh explicitly to update the local catalog. Image pulls require a preview with --allow-pull.",
         "endpoints" => "Usage: handy endpoints list [--json]\n       handy endpoints inspect|observe --endpoint ID [--json]\nObservation sends a bounded HEAD request to a desktop-approved endpoint.",
         "mcp" => "Usage: handy mcp [--connection PATH]\nConnect an MCP client over standard input and output.",

@@ -1,4 +1,12 @@
+#[path = "lab_application.rs"]
+mod lab_application;
 use crate::dependency_graph::{ExecutionGraph, ReadinessPolicy};
+use crate::lab_isolation::{lab_records::LabRecords, lab_resources::CleanupPreview};
+use lab_application::{IsolatedAllocation, PendingLabRestore};
+pub use lab_application::{
+    LabCleanupApply, LabCleanupRequest, LabCleanupResult, LabProcessBindingRequest,
+    LabRestoreApply, LabRestoreRequest,
+};
 #[path = "endpoint_bridge.rs"]
 mod endpoint_bridge;
 #[path = "image_catalog_bridge.rs"]
@@ -274,6 +282,11 @@ struct PendingBinding {
 }
 
 struct Data {
+    lab_records: Arc<LabRecords>,
+    lab_cleanup_previews: BTreeMap<String, CleanupPreview>,
+    lab_restore_previews: BTreeMap<String, PendingLabRestore>,
+    lab_cleanup_active: BTreeSet<String>,
+    isolated_allocations: std::collections::HashMap<InstanceKey, IsolatedAllocation>,
     image_operations: ImageOperations,
     readiness_locks: std::collections::HashMap<InstanceKey, std::sync::Weak<AsyncMutex<()>>>,
     readiness_cancellations: BTreeMap<String, tokio::sync::watch::Sender<bool>>,
@@ -380,6 +393,8 @@ pub struct Snapshot {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LogCursor {
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lab_id: Option<String>,
     pub sequence: u64,
 }
 
@@ -407,6 +422,7 @@ pub struct HandyApplication {
     data: Mutex<Data>,
     store: DefinitionStore,
     profile_directory: PathBuf,
+    port_allocator: crate::lab_isolation::port_leases::PortAllocator,
     pub runtime: Arc<RuntimeManager>,
     pub changes: Arc<Changes>,
     gate: AsyncMutex<()>,
@@ -429,6 +445,10 @@ impl HandyApplication {
     ) -> Result<Arc<Self>, String> {
         let owner = crate::ipc::InstanceGuard::acquire(&directory)?;
         let (store, loaded) = DefinitionStore::open(&directory)?;
+        let lab_records = Arc::new(
+            LabRecords::open(&directory)
+                .map_err(|_| "Lab records could not be opened".to_owned())?,
+        );
         let receipts = ReceiptStore::open(&directory)?;
         let changes = Arc::new(Changes::new());
         let (queue, mut receiver) = tokio::sync::mpsc::channel(START_LIMIT + RELEASE_QUEUE_RESERVE);
@@ -441,6 +461,11 @@ impl HandyApplication {
         );
         let app = Arc::new(Self {
             data: Mutex::new(Data {
+                lab_records,
+                lab_cleanup_previews: BTreeMap::new(),
+                lab_restore_previews: BTreeMap::new(),
+                lab_cleanup_active: BTreeSet::new(),
+                isolated_allocations: std::collections::HashMap::new(),
                 image_operations: ImageOperations::default(),
                 readiness_locks: std::collections::HashMap::new(),
                 readiness_cancellations: BTreeMap::new(),
@@ -467,6 +492,7 @@ impl HandyApplication {
             }),
             store,
             profile_directory: directory,
+            port_allocator: Default::default(),
             runtime,
             changes,
             gate: AsyncMutex::new(()),
@@ -689,6 +715,7 @@ impl HandyApplication {
     pub fn compact_snapshot_for_lab(&self, lab: &str) -> Result<Snapshot, AppError> {
         validate_lab(lab)?;
         let data = self.data.lock().unwrap();
+        data.require_known_lab(lab)?;
         self.compact_snapshot_for_data(&data, lab)
     }
 
@@ -765,6 +792,7 @@ impl HandyApplication {
             ));
         }
         let data = self.data.lock().unwrap();
+        data.require_known_lab(lab)?;
         let reset = after.is_some_and(|(_, revision)| revision != data.config_revision);
         let cursor = after.filter(|_| !reset).map(|(cursor, _)| cursor);
         let page = data
@@ -817,6 +845,21 @@ impl HandyApplication {
     }
 
     pub fn logs(&self, request: LogRequest) -> Result<LogPage, AppError> {
+        self.logs_for_lab(DEFAULT_LAB_ID, request)
+    }
+
+    pub fn logs_for_lab(&self, lab: &str, request: LogRequest) -> Result<LogPage, AppError> {
+        self.data.lock().unwrap().require_known_lab(lab)?;
+        if request
+            .cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID) != lab)
+        {
+            return Err(AppError::new(
+                "INVALID_CURSOR",
+                "This log cursor belongs to a different lab",
+            ));
+        }
         let max_entries = request.max_entries.unwrap_or(200);
         let max_bytes = request.max_bytes.unwrap_or(256 * 1024);
         if !(1..=1000).contains(&max_entries) || !(1024..=1024 * 1024).contains(&max_bytes) {
@@ -841,7 +884,7 @@ impl HandyApplication {
         }
         // Size the complete serialized page, including cursor, escaped strings and metadata.
         // Search is bounded by log2(maxBytes); each read snapshots the buffer before sizing.
-        let snapshot = self.runtime.log_read_snapshot(after);
+        let snapshot = self.runtime.log_read_snapshot_lab(lab, after);
         let mut low = 0usize;
         let mut high = max_bytes;
         let mut first = true;
@@ -865,6 +908,7 @@ impl HandyApplication {
                 entries,
                 cursor: LogCursor {
                     session_id: self.changes.session_id.clone(),
+                    lab_id: (lab != DEFAULT_LAB_ID).then(|| lab.to_owned()),
                     sequence,
                 },
                 earliest_sequence,
@@ -920,7 +964,43 @@ impl HandyApplication {
         request: OperationRequest,
         actor: Actor,
     ) -> Result<Operation, AppError> {
-        self.submit_in_lab(request, actor, DEFAULT_LAB_ID)
+        self.submit_with_lab(request, actor, None)
+    }
+
+    pub fn submit_with_lab(
+        self: &Arc<Self>,
+        request: OperationRequest,
+        actor: Actor,
+        lab_id: Option<&str>,
+    ) -> Result<Operation, AppError> {
+        if let Some(lab) = lab_id {
+            return self.submit_in_lab(request, actor, lab);
+        }
+        let activation_lab = if request.action == Action::Stop {
+            if let Some(id) = request.activation_id.as_deref() {
+                let id = Uuid::parse_str(id)
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|_| id.to_owned());
+                let data = self.data.lock().unwrap();
+                if let Some(activation) = data.activations.get(&id) {
+                    Some(activation.lab_id.clone())
+                } else {
+                    data.receipts
+                        .activation(&id)
+                        .map_err(receipt_read_error)?
+                        .map(|activation| activation.lab_id)
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.submit_in_lab(
+            request,
+            actor,
+            activation_lab.as_deref().unwrap_or(DEFAULT_LAB_ID),
+        )
     }
 
     pub fn submit_in_lab(
@@ -976,14 +1056,11 @@ impl HandyApplication {
                 "Read a fresh snapshot; this request refers to an older Handy runtime",
             ));
         }
-        #[cfg(test)]
-        let fixture_lab = data.fixture_labs.contains(lab_id);
-        #[cfg(not(test))]
-        let fixture_lab = false;
-        if lab_id != DEFAULT_LAB_ID && !fixture_lab {
+        data.require_known_lab(lab_id)?;
+        if data.lab_cleanup_active.contains(lab_id) {
             return Err(AppError::new(
-                "LAB_NOT_FOUND",
-                "The requested lab is not available",
+                "LAB_REVIEW_CHANGED",
+                "Wait for the lab cleanup to finish",
             ));
         }
         if request.action == Action::Start
@@ -1586,6 +1663,11 @@ impl HandyApplication {
             .await
             .map(|stopped| {
                 if stopped {
+                    self.data
+                        .lock()
+                        .unwrap()
+                        .isolated_allocations
+                        .remove(instance);
                     "stopped"
                 } else {
                     "external_or_stopped"
@@ -1666,6 +1748,11 @@ impl HandyApplication {
 
     pub fn clear_logs(&self) -> u64 {
         self.runtime.clear_logs()
+    }
+
+    pub fn clear_logs_for_lab(&self, lab: &str) -> Result<u64, AppError> {
+        self.data.lock().unwrap().require_known_lab(lab)?;
+        Ok(self.runtime.clear_logs_lab(lab))
     }
 
     fn edit(

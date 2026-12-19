@@ -27,6 +27,8 @@ mod instance;
 #[cfg(feature = "core")]
 pub mod ipc;
 #[cfg(feature = "core")]
+pub mod lab_isolation;
+#[cfg(feature = "core")]
 pub mod mcp;
 mod model;
 #[cfg(feature = "core")]
@@ -43,8 +45,9 @@ mod store;
 #[cfg(feature = "desktop")]
 mod desktop {
     use crate::application::{
-        Action, Actor, AppError, ContainerBinding, HandyApplication, LogPage, LogRequest,
-        Operation, OperationRequest,
+        Action, Actor, AppError, ContainerBinding, HandyApplication, LabCleanupApply,
+        LabCleanupRequest, LabCleanupResult, LabRestoreApply, LabRestoreRequest, LogPage,
+        LogRequest, Operation, OperationRequest,
     };
     use crate::approved_endpoints::{
         EndpointObservation, EndpointView, RemoveApprovedEndpointRequest,
@@ -69,7 +72,12 @@ mod desktop {
     use crate::execution_bindings::registry_discovery::{
         ImageDiscoverRequest, ImageDiscoveryPage, RegistrySource, RegistrySourceSave,
     };
+    use crate::instance::DEFAULT_LAB_ID;
     use crate::ipc::{ConnectionStatus, LocalEndpoint};
+    use crate::lab_isolation::lab_records::{LabCreateRequest, LabRecord};
+    use crate::lab_isolation::lab_resources::CleanupReview;
+    use crate::lab_isolation::lab_snapshots::{LabSnapshot, RestoreIntent, RestoreReview};
+
     use crate::model::{Config, Group, HandyCommand, Project, TargetRef};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -85,17 +93,28 @@ mod desktop {
     }
 
     #[tauri::command]
-    fn get_snapshot(state: State<'_, AppState>) -> Result<serde_json::Value, AppError> {
-        let (snapshot, executions) = state.core.compact_desktop_snapshot()?;
+    fn get_snapshot(
+        lab_id: Option<String>,
+        state: State<'_, AppState>,
+    ) -> Result<serde_json::Value, AppError> {
+        let lab_id = lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID);
+        let (snapshot, executions) = state.core.compact_desktop_snapshot_for_lab(lab_id)?;
         let mut snapshot = serde_json::to_value(snapshot).unwrap();
         snapshot["mcp"] = serde_json::to_value(state.endpoint.status()).unwrap();
         snapshot["desktopExecutions"] = serde_json::to_value(executions).unwrap();
+        snapshot["labs"] = serde_json::to_value(state.core.list_labs()?).unwrap();
         Ok(snapshot)
     }
 
     #[tauri::command]
-    fn read_logs(request: LogRequest, state: State<'_, AppState>) -> Result<LogPage, AppError> {
-        state.core.logs(request)
+    fn read_logs(
+        request: LogRequest,
+        lab_id: Option<String>,
+        state: State<'_, AppState>,
+    ) -> Result<LogPage, AppError> {
+        state
+            .core
+            .logs_for_lab(lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID), request)
     }
 
     #[tauri::command]
@@ -438,9 +457,10 @@ mod desktop {
         target: TargetRef,
         request_id: String,
         expected_session_id: String,
+        lab_id: Option<String>,
         state: State<'_, AppState>,
     ) -> Result<Operation, AppError> {
-        state.core.submit(
+        state.core.submit_in_lab(
             OperationRequest {
                 request_id,
                 expected_session_id,
@@ -449,6 +469,7 @@ mod desktop {
                 activation_id: None,
             },
             Actor::desktop(),
+            lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID),
         )
     }
 
@@ -457,11 +478,15 @@ mod desktop {
         target: TargetRef,
         request_id: String,
         expected_session_id: String,
+        lab_id: Option<String>,
         state: State<'_, AppState>,
     ) -> Result<Vec<Operation>, AppError> {
-        state
-            .core
-            .stop_desktop_target(&target, &request_id, &expected_session_id)
+        state.core.stop_desktop_target_in_lab(
+            &target,
+            &request_id,
+            &expected_session_id,
+            lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID),
+        )
     }
 
     #[tauri::command]
@@ -469,9 +494,10 @@ mod desktop {
         activation_id: String,
         request_id: String,
         expected_session_id: String,
+        lab_id: Option<String>,
         state: State<'_, AppState>,
     ) -> Result<Operation, AppError> {
-        state.core.submit(
+        state.core.submit_in_lab(
             OperationRequest {
                 request_id,
                 expected_session_id,
@@ -480,12 +506,119 @@ mod desktop {
                 activation_id: Some(activation_id),
             },
             Actor::desktop(),
+            lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID),
         )
     }
 
     #[tauri::command]
-    fn clear_logs(state: State<'_, AppState>) -> u64 {
-        state.core.clear_logs()
+    fn clear_logs(lab_id: Option<String>, state: State<'_, AppState>) -> Result<u64, AppError> {
+        state
+            .core
+            .clear_logs_for_lab(lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID))
+    }
+
+    #[tauri::command]
+    fn create_lab(
+        request: LabCreateRequest,
+        state: State<'_, AppState>,
+    ) -> Result<LabRecord, AppError> {
+        state.core.create_lab(request)
+    }
+
+    #[tauri::command]
+    fn inspect_lab(
+        lab_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<serde_json::Value, AppError> {
+        let lab = state.core.inspect_lab(&lab_id)?;
+        let manifest = state.core.lab_resource_manifest(&lab_id)?;
+        Ok(serde_json::json!({ "lab": lab, "manifest": manifest }))
+    }
+
+    #[tauri::command]
+    fn preview_lab_cleanup(
+        request: LabCleanupRequest,
+        state: State<'_, AppState>,
+    ) -> Result<CleanupReview, AppError> {
+        state.core.preview_lab_cleanup(request)
+    }
+
+    #[tauri::command]
+    async fn apply_lab_cleanup(
+        request: LabCleanupApply,
+        state: State<'_, AppState>,
+    ) -> Result<LabCleanupResult, AppError> {
+        state.core.apply_lab_cleanup(request).await
+    }
+
+    #[tauri::command]
+    fn save_lab_snapshot(
+        lab_id: String,
+        path: std::path::PathBuf,
+        state: State<'_, AppState>,
+    ) -> Result<(), AppError> {
+        let snapshot = state.core.snapshot_lab(&lab_id)?;
+        crate::store::write_private_json(&path, &snapshot)
+            .map_err(|_| AppError::new("SNAPSHOT_WRITE_FAILED", "Could not save the lab snapshot"))
+    }
+
+    #[tauri::command]
+    async fn preview_lab_restore_file(
+        lab_id: String,
+        path: std::path::PathBuf,
+        selected_service_ids: Option<Vec<String>>,
+        expected_session_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<RestoreReview, AppError> {
+        use std::io::Read;
+
+        const MAX_BYTES: usize = 2 * 1024 * 1024;
+        let file = std::fs::File::open(path).map_err(|_| {
+            AppError::new(
+                "SNAPSHOT_READ_FAILED",
+                "Could not open the selected lab snapshot",
+            )
+        })?;
+        let mut bytes = Vec::new();
+        file.take((MAX_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| {
+                AppError::new(
+                    "SNAPSHOT_READ_FAILED",
+                    "Could not read the selected lab snapshot",
+                )
+            })?;
+        if bytes.len() > MAX_BYTES {
+            return Err(AppError::new(
+                "SNAPSHOT_LIMIT_EXCEEDED",
+                "Lab snapshot exceeds 2 MiB",
+            ));
+        }
+        let snapshot: LabSnapshot = serde_json::from_slice(&bytes).map_err(|_| {
+            AppError::new(
+                "INVALID_SNAPSHOT",
+                "The selected file is not a supported lab snapshot",
+            )
+        })?;
+        let service_ids =
+            selected_service_ids.unwrap_or_else(|| snapshot.services.keys().cloned().collect());
+        state
+            .core
+            .preview_lab_restore(LabRestoreRequest {
+                lab_id,
+                expected_session_id,
+                snapshot,
+                selected_service_ids: service_ids.into_iter().collect(),
+            })
+            .await
+    }
+
+    #[tauri::command]
+    async fn apply_lab_restore(
+        request: LabRestoreApply,
+        state: State<'_, AppState>,
+    ) -> Result<RestoreIntent, AppError> {
+        state.core.apply_lab_restore(request).await
     }
 
     fn show_main(app: &AppHandle) {
@@ -580,6 +713,13 @@ mod desktop {
             })
             .invoke_handler(tauri::generate_handler![
                 get_snapshot,
+                create_lab,
+                inspect_lab,
+                preview_lab_cleanup,
+                apply_lab_cleanup,
+                save_lab_snapshot,
+                preview_lab_restore_file,
+                apply_lab_restore,
                 read_logs,
                 get_operation,
                 set_mcp_access,

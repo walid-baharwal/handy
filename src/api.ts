@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { DEFAULT_LAB_ID } from "./lib/runtime";
 import type {
   CommandSuggestion,
   BindingDraft,
@@ -21,7 +22,7 @@ import type {
 } from "./types";
 
 export const api = {
-  compactSnapshot: () => invoke<CompactSnapshot>("get_snapshot"),
+  compactSnapshot: (labId: string) => invoke<CompactSnapshot>("get_snapshot", { labId }),
   detect: (baseDir: string) => invoke<CommandSuggestion[]>("detect_commands", { baseDir }),
   deleteProject: (id: string, expectedRevision: number) =>
     invoke<Config>("delete_project", { id, expectedRevision }),
@@ -60,21 +61,28 @@ export const api = {
     }),
   deleteGroup: (id: string, expectedRevision: number) =>
     invoke<Config>("delete_group", { id, expectedRevision }),
-  start: (target: TargetRef, expectedSessionId: string) =>
-    submit("start_target", { target }, expectedSessionId),
-  stop: (target: TargetRef, expectedSessionId: string) =>
-    submit("stop_target", { target }, expectedSessionId).then((operation) => [operation]),
-  stopActivation: (activationId: string, expectedSessionId: string) =>
-    submit("stop_activation", { activationId }, expectedSessionId),
+  start: (target: TargetRef, expectedSessionId: string, labId: string) =>
+    submit("start_target", scoped({ target }, labId), expectedSessionId),
+  stop: (target: TargetRef, expectedSessionId: string, labId: string) =>
+    submit("stop_target", scoped({ target }, labId), expectedSessionId).then((operation) => [
+      operation,
+    ]),
+  stopActivation: (activationId: string, expectedSessionId: string, labId: string) =>
+    submit("stop_activation", scoped({ activationId }, labId), expectedSessionId),
   operation: (id: string) => invoke<Operation>("get_operation", { id }),
-  logs: (cursor?: LogCursor) =>
-    invoke<LogPage>("read_logs", { request: { cursor, maxEntries: 200, maxBytes: 262144 } }),
+  logs: (labId: string, cursor?: LogCursor) =>
+    invoke<LogPage>("read_logs", { labId, request: { cursor, maxEntries: 200, maxBytes: 262144 } }),
   setMcpAccess: (enabled: boolean) => invoke<ConnectionStatus>("set_mcp_access", { enabled }),
   setDefinitionEdits: (enabled: boolean) =>
     invoke<ConnectionStatus>("set_definition_edits", { enabled }),
-  clearLogs: () => invoke<number>("clear_logs"),
+  clearLogs: (labId: string) => invoke<number>("clear_logs", { labId }),
   onChange: (handler: () => void): Promise<UnlistenFn> => listen("application-changed", handler),
 };
+
+// Legacy default-lab requests retain the same retry fingerprint.
+function scoped<T extends object>(target: T, labId: string): T & { labId?: string } {
+  return labId === DEFAULT_LAB_ID ? target : { ...target, labId };
+}
 
 interface PendingRequest {
   requestId: string;
@@ -136,7 +144,7 @@ function clearPending(fingerprint: string, request: PendingRequest) {
 
 function submit(
   command: "start_target" | "stop_target" | "stop_activation",
-  target: { target: TargetRef } | { activationId: string },
+  target: ({ target: TargetRef } | { activationId: string }) & { labId?: string },
   sessionId: string,
 ): Promise<Operation> {
   const fingerprint = JSON.stringify([command, target]);
@@ -151,7 +159,7 @@ function submit(
 
 async function submitOnce(
   command: "start_target" | "stop_target" | "stop_activation",
-  target: { target: TargetRef } | { activationId: string },
+  target: ({ target: TargetRef } | { activationId: string }) & { labId?: string },
   sessionId: string,
 ): Promise<Operation> {
   const fingerprint = JSON.stringify([command, target]);

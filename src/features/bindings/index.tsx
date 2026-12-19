@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../../api";
 import { Modal } from "../../components/ui";
-import { DEFAULT_LAB_ID, formatError } from "../../lib/runtime";
+import { formatError } from "../../lib/runtime";
 import type {
   BindingDraft,
   BindingSwitchPreview,
@@ -21,6 +21,7 @@ interface SwitchRequest {
 
 export function BindingPicker({
   command,
+  labId,
   runtime,
   recipes,
   configRevision,
@@ -28,6 +29,7 @@ export function BindingPicker({
   onClose,
 }: {
   command: HandyCommand;
+  labId: string;
   runtime?: RuntimeEntry;
   recipes: Group[];
   configRevision: number;
@@ -41,7 +43,6 @@ export function BindingPicker({
   const [switchRequest, setSwitchRequest] = useState<SwitchRequest>();
   const canSwitch =
     runtime?.managed && runtime.status === "running" && Boolean(runtime.generationId);
-  const labId = runtime?.labId ?? DEFAULT_LAB_ID;
 
   useEffect(() => {
     let disposed = false;

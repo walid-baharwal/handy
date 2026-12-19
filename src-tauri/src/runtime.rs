@@ -81,6 +81,7 @@ pub enum LogStream {
 }
 
 struct LogBuffer {
+    lab_floor: HashMap<String, u64>,
     entries: VecDeque<LogEntry>,
     bytes: usize,
     next_sequence: u64,
@@ -170,6 +171,20 @@ impl LaunchSettings {
                 worktree: None,
             }),
         }
+    }
+
+    pub(crate) fn with_lab_resources(
+        mut self,
+        values: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    ) -> Result<Self, String> {
+        let mut environment = self.environment.values.clone();
+        for (key, value) in values {
+            if environment.insert(key.clone(), value.clone()).is_some() {
+                return Err("LAB_RESOURCE_CONFLICT: a declared lab variable also appears in the service environment".into());
+            }
+        }
+        self.environment = Arc::new(Environment::from_values(environment));
+        Ok(self)
     }
 
     pub(crate) fn for_worktree(
@@ -306,6 +321,7 @@ impl RuntimeManager {
                 definitions: BTreeMap::new(),
             }),
             logs: Mutex::new(LogBuffer {
+                lab_floor: HashMap::new(),
                 entries: VecDeque::new(),
                 bytes: 0,
                 next_sequence: 1,
@@ -355,10 +371,15 @@ impl RuntimeManager {
     }
 
     pub fn clear_logs(&self) -> u64 {
+        self.clear_logs_lab(DEFAULT_LAB_ID)
+    }
+
+    pub fn clear_logs_lab(&self, lab: &str) -> u64 {
         let mut buffer = self.logs.lock().unwrap();
-        buffer.entries.clear();
-        buffer.bytes = 0;
+        buffer.entries.retain(|entry| entry.lab_id != lab);
+        buffer.bytes = buffer.entries.iter().map(log_size).sum();
         let boundary = buffer.next_sequence;
+        buffer.lab_floor.insert(lab.to_owned(), boundary);
         self.changes.notify();
         boundary
     }
@@ -1316,10 +1337,11 @@ impl RuntimeManager {
 
     pub fn log_read_snapshot_lab(&self, lab_id: &str, after: u64) -> (Vec<LogEntry>, u64, u64) {
         let buffer = self.logs.lock().unwrap();
-        let earliest = buffer
+        let oldest = buffer
             .entries
             .front()
             .map_or(buffer.next_sequence, |entry| entry.sequence);
+        let earliest = oldest.max(*buffer.lab_floor.get(lab_id).unwrap_or(&1));
         (
             buffer
                 .entries

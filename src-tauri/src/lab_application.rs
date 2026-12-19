@@ -1,0 +1,1111 @@
+use super::*;
+use crate::lab_isolation::lab_records::{LabCreateRequest, LabError, LabRecord};
+use crate::lab_isolation::lab_resources::{
+    apply_cleanup, preview_cleanup, CleanupOutcome, CleanupReview, LabManifest,
+};
+use crate::lab_isolation::private_directories::PrivateDirectoryBackend;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LabCleanupRequest {
+    pub lab_id: String,
+    pub expected_session_id: String,
+    #[serde(default)]
+    pub include_durable_data: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LabCleanupApply {
+    pub lab_id: String,
+    pub expected_session_id: String,
+    pub preview_id: String,
+    #[serde(default)]
+    pub durable_data_confirmed: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabCleanupResult {
+    pub lab_id: String,
+    pub outcomes: Vec<(String, CleanupOutcome)>,
+}
+
+impl Data {
+    pub(super) fn require_known_lab(&self, id: &str) -> Result<(), AppError> {
+        #[cfg(test)]
+        if self.fixture_labs.contains(id) {
+            return Ok(());
+        }
+        self.lab_records.inspect(id).map(|_| ()).map_err(lab_error)
+    }
+
+    fn lab_in_use(&self, id: &str) -> bool {
+        self.activations
+            .values()
+            .any(|activation| activation.lab_id == id && activation.owns())
+            || self
+                .operations
+                .values()
+                .any(|operation| operation.lab_id == id && Data::active_operation(operation))
+            || self.lab_cleanup_active.contains(id)
+    }
+}
+
+impl HandyApplication {
+    pub fn list_labs(&self) -> Result<Vec<LabRecord>, AppError> {
+        self.data
+            .lock()
+            .unwrap()
+            .lab_records
+            .list()
+            .map_err(lab_error)
+    }
+
+    pub(crate) fn validate_runtime_lab(&self, id: &str) -> Result<(), AppError> {
+        self.data.lock().unwrap().require_known_lab(id)
+    }
+
+    pub fn inspect_lab(&self, id: &str) -> Result<LabRecord, AppError> {
+        self.data
+            .lock()
+            .unwrap()
+            .lab_records
+            .inspect(id)
+            .map_err(lab_error)
+    }
+
+    pub fn create_lab(&self, request: LabCreateRequest) -> Result<LabRecord, AppError> {
+        let data = self.data.lock().unwrap();
+        if data.closing {
+            return Err(AppError::new("SHUTTING_DOWN", "Handy is shutting down"));
+        }
+        let created = data
+            .lab_records
+            .create(request, &self.changes.session_id)
+            .map_err(lab_error)?;
+        self.changes.notify();
+        Ok(created)
+    }
+
+    pub fn lab_resource_manifest(&self, id: &str) -> Result<LabManifest, AppError> {
+        self.data
+            .lock()
+            .unwrap()
+            .lab_records
+            .manifest(id)
+            .map_err(lab_error)
+    }
+
+    pub fn preview_lab_cleanup(
+        &self,
+        request: LabCleanupRequest,
+    ) -> Result<CleanupReview, AppError> {
+        if request.expected_session_id != self.changes.session_id {
+            return Err(lab_error(LabError::SessionChanged));
+        }
+        let mut data = self.data.lock().unwrap();
+        data.require_known_lab(&request.lab_id)?;
+        let manifest = data
+            .lab_records
+            .manifest(&request.lab_id)
+            .map_err(lab_error)?;
+        let preview = preview_cleanup(
+            &manifest,
+            data.lab_in_use(&request.lab_id),
+            request.include_durable_data,
+        )
+        .map_err(lab_error)?;
+        let review = preview.review().clone();
+        data.lab_cleanup_previews.retain(|_, candidate| {
+            !candidate.expired() && candidate.review().lab_id != request.lab_id
+        });
+        data.lab_cleanup_previews
+            .insert(review.preview_id.clone(), preview);
+        Ok(review)
+    }
+
+    /// Desktop-only. Do not route this through the routine stop or automation authorization path.
+    pub async fn apply_lab_cleanup(
+        self: &Arc<Self>,
+        request: LabCleanupApply,
+    ) -> Result<LabCleanupResult, AppError> {
+        if request.expected_session_id != self.changes.session_id {
+            return Err(lab_error(LabError::SessionChanged));
+        }
+        let _guard = self.gate.lock().await;
+        let (records, preview) = {
+            let mut data = self.data.lock().unwrap();
+            data.require_known_lab(&request.lab_id)?;
+            if data.lab_in_use(&request.lab_id) || data.closing {
+                return Err(lab_error(LabError::ManifestConflict));
+            }
+            let preview = data
+                .lab_cleanup_previews
+                .remove(&request.preview_id)
+                .filter(|candidate| candidate.review().lab_id == request.lab_id)
+                .ok_or_else(|| lab_error(LabError::ManifestConflict))?;
+            data.lab_cleanup_active.insert(request.lab_id.clone());
+            (data.lab_records.clone(), preview)
+        };
+        let cleanup_guard = CleanupAdmission {
+            app: Arc::clone(self),
+            lab_id: request.lab_id.clone(),
+        };
+        let profile = self.profile_directory.clone();
+        let preview_id = request.preview_id;
+        let confirmed = request.durable_data_confirmed;
+        let applied = tokio::task::spawn_blocking(move || {
+            let _admission = cleanup_guard;
+            apply_cleanup(
+                &records,
+                preview,
+                &preview_id,
+                false,
+                confirmed,
+                &mut PrivateDirectoryBackend::new(&profile),
+            )
+        })
+        .await;
+        let outcomes = applied
+            .map_err(|_| lab_error(LabError::WriteUnconfirmed))?
+            .map_err(lab_error)?;
+        Ok(LabCleanupResult {
+            lab_id: request.lab_id,
+            outcomes,
+        })
+    }
+}
+
+struct CleanupAdmission {
+    app: Arc<HandyApplication>,
+    lab_id: String,
+}
+
+impl Drop for CleanupAdmission {
+    fn drop(&mut self) {
+        self.app
+            .data
+            .lock()
+            .unwrap()
+            .lab_cleanup_active
+            .remove(&self.lab_id);
+        self.app.changes.notify();
+    }
+}
+
+pub(super) fn lab_error(error: LabError) -> AppError {
+    use LabError::*;
+    let (code, message) = match error {
+        InvalidId | InvalidName | InvalidRequest => {
+            ("INVALID_LAB", "Choose a valid lab name and request ID")
+        }
+        UnknownLab => ("LAB_NOT_FOUND", "The requested lab is unavailable"),
+        RequestConflict => (
+            "IDEMPOTENCY_CONFLICT",
+            "The request ID already identifies a different lab creation",
+        ),
+        SessionChanged => ("SESSION_CHANGED", "Read a fresh runtime snapshot"),
+        Capacity => (
+            "LAB_CAPACITY",
+            "The profile reached its lab or resource capacity",
+        ),
+        ManifestConflict => (
+            "LAB_REVIEW_CHANGED",
+            "The lab is active or the reviewed resource manifest changed",
+        ),
+        Corrupt | ReadFailed => (
+            "LAB_READ_FAILED",
+            "The local lab records could not be verified",
+        ),
+        WriteFailed => ("LAB_WRITE_FAILED", "The lab records could not be saved"),
+        WriteUnconfirmed => (
+            "LAB_WRITE_UNCONFIRMED",
+            "Recheck the lab manifest before retrying",
+        ),
+    };
+    AppError::new(code, message)
+}
+
+use crate::execution_bindings::image_catalog_app::{
+    ExactBuildInputs, ImageArtifactRef, ImageCatalogScope,
+};
+use crate::execution_bindings::worktree::WorktreeReader;
+use crate::lab_isolation::lab_snapshots::{
+    self, DependencyCondition, DependencyReference, LabSnapshot, ResourceDeclaration,
+    RestoreIntent, RestorePreview, RestoreReview, ServiceSnapshot, SnapshotError, TargetLab,
+    TargetService, VersionReference,
+};
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LabRestoreRequest {
+    pub lab_id: String,
+    pub expected_session_id: String,
+    pub snapshot: LabSnapshot,
+    pub selected_service_ids: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LabRestoreApply {
+    pub lab_id: String,
+    pub expected_session_id: String,
+    pub preview_id: String,
+}
+
+pub(super) struct PendingLabRestore {
+    token: RestorePreview,
+    snapshot: LabSnapshot,
+    selected: BTreeSet<String>,
+}
+
+struct TargetEvidence {
+    versions: BTreeSet<VersionReference>,
+    credentials: BTreeSet<String>,
+}
+
+impl HandyApplication {
+    pub fn compact_desktop_snapshot_for_lab(
+        &self,
+        lab_id: &str,
+    ) -> Result<(Snapshot, BTreeMap<String, ProcessExecution>), AppError> {
+        let data = self.data.lock().unwrap();
+        data.require_known_lab(lab_id)?;
+        let execution = data
+            .definitions
+            .local
+            .execution
+            .iter()
+            .filter_map(|(id, record)| match &record.execution {
+                LocalExecution::Process(execution) => Some((id.clone(), execution.clone())),
+                LocalExecution::Legacy { .. } => None,
+            })
+            .collect();
+        Ok((self.compact_snapshot_for_data(&data, lab_id)?, execution))
+    }
+
+    pub fn stop_desktop_target_in_lab(
+        self: &Arc<Self>,
+        target: &TargetRef,
+        request_id: &str,
+        expected_session_id: &str,
+        lab_id: &str,
+    ) -> Result<Vec<Operation>, AppError> {
+        self.submit_in_lab(
+            OperationRequest {
+                request_id: request_id.into(),
+                expected_session_id: expected_session_id.into(),
+                action: Action::Stop,
+                target: Some(target.clone()),
+                activation_id: None,
+            },
+            Actor::desktop(),
+            lab_id,
+        )
+        .map(|operation| vec![operation])
+    }
+
+    pub fn snapshot_lab(&self, lab_id: &str) -> Result<LabSnapshot, AppError> {
+        let data = self.data.lock().unwrap();
+        data.require_known_lab(lab_id)?;
+        let manifest = data.lab_records.manifest(lab_id).map_err(lab_error)?;
+        let selections = data
+            .lab_records
+            .desired_selections(lab_id)
+            .map_err(lab_error)?;
+        let resources = manifest
+            .resources
+            .iter()
+            .filter(|(_, resource)| {
+                !matches!(
+                    resource.state,
+                    crate::lab_isolation::lab_resources::ResourceState::Removed
+                )
+            })
+            .map(|(id, resource)| {
+                (
+                    id.clone(),
+                    ResourceDeclaration {
+                        kind: resource.kind,
+                        lifetime: resource.lifetime,
+                    },
+                )
+            })
+            .collect();
+        let services = data
+            .definitions
+            .definitions
+            .services
+            .keys()
+            .map(|id| {
+                let key = InstanceKey::new(lab_id, id);
+                let entry = self.runtime.entry_instance(&key);
+                let desired = desired_reference(&data, &selections, id, &entry);
+                let observed = entry
+                    .container
+                    .as_ref()
+                    .filter(|container| container.verified)
+                    .map(|container| VersionReference::LocalImage {
+                        image_id: container.image_id.clone(),
+                        platform: container.platform.clone(),
+                        recipe_digest: None,
+                        build_revision: None,
+                    })
+                    .or_else(|| {
+                        entry
+                            .worktree
+                            .as_ref()
+                            .map(|worktree| VersionReference::Worktree {
+                                binding_id: worktree.binding_id.clone(),
+                                revision: worktree.revision.clone(),
+                                dirty: worktree.dirty,
+                            })
+                    });
+                let dependencies = data
+                    .definitions
+                    .definitions
+                    .readiness
+                    .get(id)
+                    .into_iter()
+                    .flat_map(|policy| policy.dependencies.iter())
+                    .map(|edge| DependencyReference {
+                        service_id: edge.service_id.clone(),
+                        condition: match edge.condition {
+                            crate::dependency_graph::DependencyCondition::Started => {
+                                DependencyCondition::Started
+                            }
+                            crate::dependency_graph::DependencyCondition::Ready => {
+                                DependencyCondition::Ready
+                            }
+                            crate::dependency_graph::DependencyCondition::Completed => {
+                                DependencyCondition::Completed
+                            }
+                        },
+                    })
+                    .collect();
+                let credential_refs =
+                    if let VersionReference::Worktree { binding_id, .. } = &desired {
+                        data.definitions
+                            .local
+                            .bindings
+                            .worktrees
+                            .get(binding_id)
+                            .into_iter()
+                            .flat_map(|worktree| {
+                                worktree
+                                    .environment
+                                    .iter()
+                                    .filter_map(|entry| entry.credential_ref.clone())
+                            })
+                            .collect()
+                    } else {
+                        BTreeSet::new()
+                    };
+                let resource_slots = manifest
+                    .resources
+                    .iter()
+                    .filter(|(_, resource)| {
+                        entry.generation_id.as_deref() == Some(resource.created_by.as_str())
+                            && !matches!(
+                                resource.state,
+                                crate::lab_isolation::lab_resources::ResourceState::Removed
+                            )
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                (
+                    id.clone(),
+                    ServiceSnapshot {
+                        desired,
+                        observed,
+                        dependencies,
+                        credential_refs,
+                        resource_slots,
+                    },
+                )
+            })
+            .collect();
+        let snapshot = LabSnapshot {
+            version: 1,
+            source_lab_id: lab_id.into(),
+            definition_revision: data.config_revision,
+            manifest_revision: manifest.revision,
+            services,
+            resources,
+        };
+        snapshot.validate().map_err(snapshot_error)?;
+        Ok(snapshot)
+    }
+
+    pub async fn preview_lab_restore(
+        &self,
+        request: LabRestoreRequest,
+    ) -> Result<RestoreReview, AppError> {
+        if request.expected_session_id != self.changes.session_id {
+            return Err(lab_error(LabError::SessionChanged));
+        }
+        request.snapshot.validate().map_err(snapshot_error)?;
+        let evidence = self
+            .local_snapshot_evidence(
+                &request.lab_id,
+                &request.snapshot,
+                &request.selected_service_ids,
+            )
+            .await?;
+        let mut data = self.data.lock().unwrap();
+        let (services, resources, config, manifest) =
+            self.restore_target(&data, &request.lab_id)?;
+        let token = lab_snapshots::preview_restore(
+            request.snapshot.clone(),
+            request.selected_service_ids.clone(),
+            TargetLab {
+                lab_id: &request.lab_id,
+                config_revision: config,
+                manifest_revision: manifest,
+                services: &services,
+                available_versions: &evidence.versions,
+                available_credentials: &evidence.credentials,
+                compatible_resources: &resources,
+            },
+        )
+        .map_err(snapshot_error)?;
+        let review = token.review().clone();
+        data.lab_restore_previews.retain(|_, pending| {
+            !pending.token.expired() && pending.token.review().lab_id != request.lab_id
+        });
+        data.lab_restore_previews.insert(
+            review.preview_id.clone(),
+            PendingLabRestore {
+                token,
+                snapshot: request.snapshot,
+                selected: request.selected_service_ids,
+            },
+        );
+        Ok(review)
+    }
+
+    pub async fn apply_lab_restore(
+        &self,
+        request: LabRestoreApply,
+    ) -> Result<RestoreIntent, AppError> {
+        self.apply_lab_restore_with(request, |records, intent| {
+            records.apply_desired_restore(intent).map_err(lab_error)
+        })
+        .await
+    }
+
+    pub(crate) async fn apply_lab_restore_with(
+        &self,
+        request: LabRestoreApply,
+        commit: impl FnOnce(&LabRecords, &RestoreIntent) -> Result<(), AppError> + Send,
+    ) -> Result<RestoreIntent, AppError> {
+        if request.expected_session_id != self.changes.session_id {
+            return Err(lab_error(LabError::SessionChanged));
+        }
+        let _guard = self.gate.lock().await;
+        let pending = self
+            .data
+            .lock()
+            .unwrap()
+            .lab_restore_previews
+            .remove(&request.preview_id)
+            .filter(|pending| pending.token.review().lab_id == request.lab_id)
+            .ok_or_else(|| snapshot_error(SnapshotError::PreviewChanged))?;
+        let evidence = self
+            .local_snapshot_evidence(&request.lab_id, &pending.snapshot, &pending.selected)
+            .await?;
+        let data = self.data.lock().unwrap();
+        let (services, resources, config, manifest) =
+            self.restore_target(&data, &request.lab_id)?;
+        if data.operations.values().any(|operation| {
+            operation.lab_id == request.lab_id && Data::active_operation(operation)
+        }) || data.lab_cleanup_active.contains(&request.lab_id)
+        {
+            return Err(snapshot_error(SnapshotError::PreviewChanged));
+        }
+        let intent = lab_snapshots::apply_restore(
+            pending.token,
+            &request.preview_id,
+            TargetLab {
+                lab_id: &request.lab_id,
+                config_revision: config,
+                manifest_revision: manifest,
+                services: &services,
+                available_versions: &evidence.versions,
+                available_credentials: &evidence.credentials,
+                compatible_resources: &resources,
+            },
+        )
+        .map_err(snapshot_error)?;
+        commit(&data.lab_records, &intent)?;
+        self.changes.notify();
+        Ok(intent)
+    }
+
+    fn restore_target(
+        &self,
+        data: &Data,
+        lab_id: &str,
+    ) -> Result<(BTreeMap<String, TargetService>, BTreeSet<String>, u64, u64), AppError> {
+        data.require_known_lab(lab_id)?;
+        let selections = data
+            .lab_records
+            .desired_selections(lab_id)
+            .map_err(lab_error)?;
+        let manifest = data.lab_records.manifest(lab_id).map_err(lab_error)?;
+        let services = data
+            .definitions
+            .definitions
+            .services
+            .keys()
+            .map(|id| {
+                let entry = self.runtime.entry_instance(&InstanceKey::new(lab_id, id));
+                let owner_ids = data
+                    .activations
+                    .values()
+                    .filter(|activation| {
+                        activation.lab_id == lab_id
+                            && activation.owns()
+                            && entry.generation_id.as_ref().is_some_and(|generation| {
+                                activation.acquired_generations.get(id) == Some(generation)
+                            })
+                    })
+                    .map(|activation| activation.id.clone())
+                    .collect();
+                let desired = desired_reference(data, &selections, id, &entry);
+                (
+                    id.clone(),
+                    TargetService {
+                        desired,
+                        generation_id: entry.generation_id,
+                        owner_ids,
+                    },
+                )
+            })
+            .collect();
+        // Resources remain local declarations. Treat absent or unverified
+        // backend identities as conflicts; this adapter performs no restore IO.
+        let mut resources = BTreeSet::new();
+        for (id, row) in &manifest.resources {
+            if let crate::lab_isolation::lab_resources::ResourceState::Owned { identity } =
+                &row.state
+            {
+                use crate::lab_isolation::lab_resources::{CleanupBackend, Observation};
+                if matches!(
+                    PrivateDirectoryBackend::new(&self.profile_directory).inspect(identity),
+                    Observation::Exact(_)
+                ) {
+                    resources.insert(id.clone());
+                }
+            }
+        }
+        Ok((services, resources, data.config_revision, manifest.revision))
+    }
+
+    async fn local_snapshot_evidence(
+        &self,
+        lab_id: &str,
+        snapshot: &LabSnapshot,
+        selected: &BTreeSet<String>,
+    ) -> Result<TargetEvidence, AppError> {
+        if selected
+            .iter()
+            .any(|id| !snapshot.services.contains_key(id))
+        {
+            return Err(snapshot_error(SnapshotError::InvalidSelection));
+        }
+        let definitions = {
+            let data = self.data.lock().unwrap();
+            data.require_known_lab(lab_id)?;
+            data.definitions.clone()
+        };
+        let mut evidence = TargetEvidence {
+            versions: BTreeSet::new(),
+            credentials: BTreeSet::new(),
+        };
+        for id in selected {
+            let desired = &snapshot.services[id];
+            let verified = match &desired.desired {
+                VersionReference::Worktree {
+                    binding_id,
+                    revision,
+                    dirty: false,
+                } => {
+                    if let Some(binding) = definitions.local.bindings.worktrees.get(binding_id) {
+                        if definitions
+                            .definitions
+                            .services
+                            .get(id)
+                            .is_none_or(|service| service.root_slot != binding.slot)
+                        {
+                            false
+                        } else if let (Ok(reader), Ok(root)) = (
+                            WorktreeReader::new(binding.git.clone()),
+                            binding.root.canonicalize(),
+                        ) {
+                            if definitions
+                                .local
+                                .approved_roots
+                                .get(&binding.slot)
+                                .is_none_or(|approved| !root.starts_with(approved))
+                            {
+                                false
+                            } else {
+                                evidence
+                                    .credentials
+                                    .extend(binding.environment.iter().filter_map(|entry| {
+                                        entry
+                                            .credential_ref
+                                            .as_ref()
+                                            .filter(|name| {
+                                                self.runtime.environment.values.contains_key(
+                                                    std::ffi::OsStr::new(name.as_str()),
+                                                )
+                                            })
+                                            .cloned()
+                                    }));
+                                reader.verify_exact_commit(root, revision).await.is_ok()
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                VersionReference::RemoteEndpoint { endpoint_id } => definitions
+                    .local
+                    .approved_endpoints
+                    .contains_key(endpoint_id),
+                VersionReference::PublishedImage { .. } | VersionReference::LocalImage { .. } => {
+                    if let (Some(binding), Some(artifact)) = (
+                        definitions.local.containers.get(id),
+                        snapshot_artifact(&desired.desired),
+                    ) {
+                        self.prepare_image_artifact(
+                            &ImageCatalogScope {
+                                lab_id: lab_id.into(),
+                                service_id: id.clone(),
+                            },
+                            binding,
+                            &artifact,
+                            false,
+                        )
+                        .await
+                        .is_ok()
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if verified {
+                evidence.versions.insert(desired.desired.clone());
+            }
+        }
+        Ok(evidence)
+    }
+}
+
+fn desired_reference(
+    data: &Data,
+    selections: &BTreeMap<String, VersionReference>,
+    id: &str,
+    entry: &RuntimeEntry,
+) -> VersionReference {
+    if let Some(desired) = selections.get(id) {
+        return desired.clone();
+    }
+    if let Some(crate::dependency_graph::ReadinessProbe::Remote { endpoint_id }) = data
+        .definitions
+        .definitions
+        .readiness
+        .get(id)
+        .and_then(|policy| policy.probe.as_ref())
+    {
+        return VersionReference::RemoteEndpoint {
+            endpoint_id: endpoint_id.clone(),
+        };
+    }
+    if let Some(binding) = data.definitions.local.containers.get(id) {
+        return match &binding.artifact {
+            ImageArtifactRef::Published {
+                repository,
+                digest,
+                platform,
+            } => VersionReference::PublishedImage {
+                repository: repository.clone(),
+                digest: digest.clone(),
+                platform: platform.clone(),
+            },
+            ImageArtifactRef::Local {
+                image_id,
+                platform,
+                exact_build,
+            } => VersionReference::LocalImage {
+                image_id: image_id.clone(),
+                platform: platform.clone(),
+                recipe_digest: exact_build
+                    .as_ref()
+                    .map(|record| record.recipe_digest.clone()),
+                build_revision: exact_build.as_ref().map(|record| record.revision.clone()),
+            },
+        };
+    }
+    if let Some(worktree) = &entry.worktree {
+        return VersionReference::Worktree {
+            binding_id: worktree.binding_id.clone(),
+            revision: worktree.revision.clone(),
+            dirty: worktree.dirty,
+        };
+    }
+    if let Some(binding) = data
+        .definitions
+        .local
+        .bindings
+        .services
+        .get(id)
+        .and_then(|id| data.definitions.local.bindings.worktrees.get(id))
+    {
+        if let Some(revision) = &binding.expected_head {
+            return VersionReference::Worktree {
+                binding_id: binding.id.clone(),
+                revision: revision.clone(),
+                dirty: false,
+            };
+        }
+    }
+    VersionReference::Unresolved {
+        binding_id: data.definitions.definitions.services[id].root_slot.clone(),
+    }
+}
+
+pub(super) fn snapshot_artifact(version: &VersionReference) -> Option<ImageArtifactRef> {
+    match version {
+        VersionReference::PublishedImage {
+            repository,
+            digest,
+            platform,
+        } => Some(ImageArtifactRef::Published {
+            repository: repository.clone(),
+            digest: digest.clone(),
+            platform: platform.clone(),
+        }),
+        VersionReference::LocalImage {
+            image_id,
+            platform,
+            recipe_digest,
+            build_revision,
+        } => Some(ImageArtifactRef::Local {
+            image_id: image_id.clone(),
+            platform: platform.clone(),
+            exact_build: recipe_digest.as_ref().zip(build_revision.as_ref()).map(
+                |(recipe_digest, revision)| ExactBuildInputs {
+                    recipe_digest: recipe_digest.clone(),
+                    revision: revision.clone(),
+                },
+            ),
+        }),
+        _ => None,
+    }
+}
+
+fn snapshot_error(error: SnapshotError) -> AppError {
+    use SnapshotError::*;
+    let (code, message) = match error {
+        InvalidSnapshot | InvalidSelection => (
+            "INVALID_LAB_SNAPSHOT",
+            "Select services from a valid versioned lab snapshot",
+        ),
+        PreviewChanged => (
+            "LAB_REVIEW_CHANGED",
+            "Preview the restore again before applying",
+        ),
+        Blocked => (
+            "LAB_RESTORE_BLOCKED",
+            "Resolve missing exact inputs or competing owners before restoring",
+        ),
+    };
+    AppError::new(code, message)
+}
+
+use crate::lab_isolation::port_leases::{PortAllocator, PortLease};
+use crate::lab_isolation::process_settings::LabProcessBinding;
+use sha2::{Digest, Sha256};
+use std::ffi::OsString;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LabProcessBindingRequest {
+    pub lab_id: String,
+    pub service_id: String,
+    pub expected_session_id: String,
+    pub expected_manifest_revision: u64,
+    pub binding: LabProcessBinding,
+}
+
+pub(super) struct IsolatedAllocation {
+    generation: String,
+    values: BTreeMap<OsString, OsString>,
+    _leases: Vec<PortLease>,
+}
+
+impl Data {
+    pub(super) fn is_isolated_lab(&self, lab_id: &str) -> bool {
+        if lab_id == DEFAULT_LAB_ID {
+            return false;
+        }
+        #[cfg(test)]
+        if self.fixture_labs.contains(lab_id) {
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn isolated_process_binding(
+        &self,
+        lab_id: &str,
+        service_id: &str,
+    ) -> Result<Option<LabProcessBinding>, AppError> {
+        if !self.is_isolated_lab(lab_id) {
+            return Ok(None);
+        }
+        let bindings = self
+            .lab_records
+            .process_bindings(lab_id)
+            .map_err(lab_error)?;
+        let binding = bindings.get(service_id).cloned().ok_or_else(|| {
+            AppError::new(
+                "LAB_BINDING_REQUIRED",
+                "Configure a dedicated worktree, writable data path and ports for this lab service",
+            )
+        })?;
+        let service = self
+            .definitions
+            .definitions
+            .services
+            .get(service_id)
+            .ok_or_else(|| AppError::new("TARGET_NOT_FOUND", "Unknown service definition"))?;
+        if !matches!(
+            &self.definitions.local.execution[service_id].execution,
+            LocalExecution::Process(_)
+        ) || !self
+            .definitions
+            .local
+            .bindings
+            .worktrees
+            .get(&binding.worktree_binding_id)
+            .is_some_and(|worktree| worktree.slot == service.root_slot)
+        {
+            return Err(AppError::new(
+                "LAB_BINDING_REQUIRED",
+                "Choose a compatible structured worktree for this lab service",
+            ));
+        }
+        Ok(Some(binding))
+    }
+}
+
+impl HandyApplication {
+    /// Desktop-only declaration of the private process data and host ports.
+    pub fn configure_lab_process(&self, request: LabProcessBindingRequest) -> Result<(), AppError> {
+        if request.expected_session_id != self.changes.session_id {
+            return Err(lab_error(LabError::SessionChanged));
+        }
+        let data = self.data.lock().unwrap();
+        data.require_known_lab(&request.lab_id)?;
+        if !data.is_isolated_lab(&request.lab_id)
+            || data.lab_in_use(&request.lab_id)
+            || !request.binding.valid()
+        {
+            return Err(lab_error(LabError::ManifestConflict));
+        }
+        let service = data
+            .definitions
+            .definitions
+            .services
+            .get(&request.service_id)
+            .ok_or_else(|| AppError::new("TARGET_NOT_FOUND", "Unknown service definition"))?;
+        let selected = data
+            .definitions
+            .local
+            .bindings
+            .worktrees
+            .get(&request.binding.worktree_binding_id)
+            .filter(|worktree| worktree.slot == service.root_slot)
+            .ok_or_else(|| {
+                AppError::new(
+                    "LAB_BINDING_REQUIRED",
+                    "Choose a compatible worktree binding",
+                )
+            })?;
+        if !matches!(
+            &data.definitions.local.execution[&request.service_id].execution,
+            LocalExecution::Process(_)
+        ) {
+            return Err(AppError::new(
+                "LAB_BINDING_REQUIRED",
+                "Legacy shell commands are available only in the default lab",
+            ));
+        }
+        let root = selected
+            .root
+            .canonicalize()
+            .map_err(|_| lab_error(LabError::ReadFailed))?;
+        for lab in data.lab_records.list().map_err(lab_error)? {
+            if lab.lab_id == request.lab_id {
+                continue;
+            }
+            for binding in data
+                .lab_records
+                .process_bindings(&lab.lab_id)
+                .map_err(lab_error)?
+                .values()
+            {
+                if let Some(other) = data
+                    .definitions
+                    .local
+                    .bindings
+                    .worktrees
+                    .get(&binding.worktree_binding_id)
+                {
+                    if other
+                        .root
+                        .canonicalize()
+                        .is_ok_and(|other| root.starts_with(&other) || other.starts_with(&root))
+                    {
+                        return Err(AppError::new(
+                            "LAB_RESOURCE_CONFLICT",
+                            "Another lab already declares this worktree root",
+                        ));
+                    }
+                }
+            }
+        }
+        data.lab_records
+            .configure_process(
+                &request.lab_id,
+                &request.service_id,
+                request.expected_manifest_revision,
+                request.binding,
+            )
+            .map_err(lab_error)?;
+        self.changes.notify();
+        Ok(())
+    }
+
+    pub(super) async fn start_isolated_worktree(
+        &self,
+        key: &InstanceKey,
+        settings: LaunchSettings,
+        revision: u64,
+        declaration: &LabProcessBinding,
+        request_id: &str,
+    ) -> Result<StartDisposition, String> {
+        use crate::lab_isolation::lab_resources::{
+            resolve_private_resource_directory, CleanupBackend, Observation, ResourceKind,
+            ResourceLifetime, ResourceState,
+        };
+        use crate::lab_isolation::private_directories::create_private_directory;
+        let previous = self.runtime.entry_instance(key);
+        let (values, mut leases) = {
+            let mut data = self.data.lock().unwrap();
+            data.isolated_allocations.retain(|instance, stored| {
+                let entry = self.runtime.entry_instance(instance);
+                entry.managed && entry.generation_id.as_ref() == Some(&stored.generation)
+            });
+            if let Some(existing) = data.isolated_allocations.get(key) {
+                (existing.values.clone(), Vec::new())
+            } else {
+                if previous.managed || previous.status == ProcessStatus::Running {
+                    return Err("LAB_RESOURCE_CONFLICT: an unverified process already occupies this instance".into());
+                }
+                let mut leases = Vec::new();
+                let mut values = BTreeMap::new();
+                for port in &declaration.ports {
+                    let lease = self
+                        .port_allocator
+                        .reserve(key.lab_id(), &key.encoded(), &port.request)
+                        .map_err(|error| {
+                            format!("PORT_UNAVAILABLE: {} ({error:?})", port.request.name)
+                        })?;
+                    values.insert(
+                        OsString::from(port.variable.as_str()),
+                        OsString::from(lease.allocation().host_port.to_string()),
+                    );
+                    leases.push(lease);
+                }
+                let slot = format!(
+                    "service-data-{:x}",
+                    Sha256::digest(key.command_id().as_bytes())
+                );
+                let manifest = data
+                    .lab_records
+                    .manifest(key.lab_id())
+                    .map_err(|error| format!("LAB_RESOURCE_CONFLICT: {error:?}"))?;
+                let existing = manifest.resources.values().find(|resource| {
+                    resource.logical_slot.as_deref() == Some(slot.as_str())
+                        && resource.state != ResourceState::Removed
+                });
+                let path = if let Some(record) = existing {
+                    let ResourceState::Owned { identity } = &record.state else {
+                        return Err("LAB_RESOURCE_CONFLICT: the service's existing writable data could not be verified".into());
+                    };
+                    if !matches!(
+                        PrivateDirectoryBackend::new(&self.profile_directory).inspect(identity),
+                        Observation::Exact(_)
+                    ) {
+                        return Err("LAB_RESOURCE_CONFLICT: the service's writable data was replaced or could not be verified".into());
+                    }
+                    resolve_private_resource_directory(
+                        &self.profile_directory,
+                        key.lab_id(),
+                        &record.id,
+                    )
+                    .map_err(|error| format!("LAB_RESOURCE_CONFLICT: {error:?}"))?
+                } else {
+                    create_private_directory(
+                        &data.lab_records,
+                        &self.profile_directory,
+                        key.lab_id(),
+                        manifest.revision,
+                        ResourceKind::FixtureDirectory,
+                        ResourceLifetime::Durable,
+                        request_id,
+                        Some(&slot),
+                    )
+                    .map_err(|error| format!("LAB_RESOURCE_CONFLICT: {error:?}"))?
+                    .1
+                };
+                values.insert(
+                    OsString::from(declaration.data_variable.as_str()),
+                    path.into_os_string(),
+                );
+                (values, leases)
+            }
+        };
+        let settings = settings.with_lab_resources(&values)?;
+        for lease in &mut leases {
+            lease.handoff();
+        }
+        let result = self
+            .runtime
+            .start_with_settings(key, settings, revision, false)
+            .await;
+        let current = self.runtime.entry_instance(key);
+        if current.managed && previous.generation_id != current.generation_id {
+            if let Some(generation) = current.generation_id {
+                self.data.lock().unwrap().isolated_allocations.insert(
+                    key.clone(),
+                    IsolatedAllocation {
+                        generation,
+                        values,
+                        _leases: leases,
+                    },
+                );
+            }
+        }
+        result
+    }
+}

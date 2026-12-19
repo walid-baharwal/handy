@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Modal } from "../../components/ui";
-import { DEFAULT_LAB_ID, formatError } from "../../lib/runtime";
+import { formatError } from "../../lib/runtime";
 import type { HandyCommand, Operation, RuntimeEntry } from "../../types";
 import { LocalBuild } from "../execution/build";
 import { ContainerSetup } from "../execution/container";
@@ -51,18 +51,19 @@ function imageList(request: ImageCatalogRequest) {
 
 export function VersionPicker({
   command,
+  labId,
   runtime,
   sessionId,
   configRevision,
   onClose,
 }: {
   command: HandyCommand;
+  labId: string;
   runtime?: RuntimeEntry;
   sessionId: string;
   configRevision: number;
   onClose: () => void;
 }) {
-  const labId = runtime?.labId ?? DEFAULT_LAB_ID;
   const serviceId = command.id;
   const scope: ImageScope = { labId, serviceId };
   const [page, setPage] = useState<ImagePage>();

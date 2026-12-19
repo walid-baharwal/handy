@@ -61,9 +61,9 @@ After the user starts implementation, continue from the first incomplete item th
 | Field | Value |
 | --- | --- |
 | Last verified feature commit | `467de6b` (Fedora 45 packaged smoke); later Phase 2 changes adjusted test fixtures. |
-| Active work | Phase 5 dependency graph and readiness on `feature/readiness-graph`. Worktree bindings, image controls and source setup reached main. |
-| Next proof | Implement dependency ordering and readiness in manageable increments; track ongoing main CI separately. |
-| PR / CI / merge | [PR #7](https://github.com/walid-baharwal/handy/pull/7) merged `72ec2bf`; [PR #8](https://github.com/walid-baharwal/handy/pull/8) merged `74919f6`; [PR #9](https://github.com/walid-baharwal/handy/pull/9) merged `2186892`; [PR #11](https://github.com/walid-baharwal/handy/pull/11) merged `a301d0b`; [PR #13](https://github.com/walid-baharwal/handy/pull/13) merged `3bf4390`; [PR #15](https://github.com/walid-baharwal/handy/pull/15) merged `eeb7d0e`. PRs #9, #11, #13 and #15 were merged while CI was running at the user’s request. |
+| Active work | Phase 6 lab isolation on `feature/lab-isolation`. Dependency graph and initial readiness scheduling reached main; readiness CLI, continuous probes and Docker one-shot support remain follow-ups. |
+| Next proof | Implement isolated lab resources and ownership in manageable increments; track ongoing main CI separately. |
+| PR / CI / merge | [PR #7](https://github.com/walid-baharwal/handy/pull/7) merged `72ec2bf`; [PR #8](https://github.com/walid-baharwal/handy/pull/8) merged `74919f6`; [PR #9](https://github.com/walid-baharwal/handy/pull/9) merged `2186892`; [PR #11](https://github.com/walid-baharwal/handy/pull/11) merged `a301d0b`; [PR #13](https://github.com/walid-baharwal/handy/pull/13) merged `3bf4390`; [PR #15](https://github.com/walid-baharwal/handy/pull/15) merged `eeb7d0e`. [PR #18](https://github.com/walid-baharwal/handy/pull/18) merged `5942ce1`. PRs #9, #11, #13, #15 and #18 were merged while CI was running at the user’s request. |
 | Environment | [19 December packaged Linux evidence](evidence/2026-12-19-phase1/README.md); see also [local prerequisites](plan/verification.md#local-prerequisites). |
 
 **Finish line.** All seven checklists pass, the product changes reach `main`, and the final handoff links the PRs, merge commits, CI and packaged evidence. Signing, auto-update distribution, release publication, connecting a real agent account and changes to cloud infrastructure are separate work.

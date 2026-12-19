@@ -10,6 +10,8 @@ import { ProjectEditor, ProjectsView } from "./features/projects";
 import { LaunchPlan, ReadinessResults } from "./features/readiness/plan";
 import { ReadinessSettings } from "./features/readiness/settings";
 import { RunningView } from "./features/running";
+import { LabSettings } from "./features/labs/settings";
+import type { LabRecord } from "./features/labs/types";
 import {
   appendBoundedLogs,
   DEFAULT_LAB_ID,
@@ -48,6 +50,10 @@ function operationInProgress(operation: Operation) {
 
 export default function App() {
   const [view, setView] = useState<View>("projects");
+  const [labId, setLabId] = useState(DEFAULT_LAB_ID);
+  const labRef = useRef(DEFAULT_LAB_ID);
+  const [labs, setLabs] = useState<LabRecord[]>([]);
+  const [labSettings, setLabSettings] = useState(false);
   const [storedConfig, setConfig] = useState<Config>(emptyConfig);
   const [desktopExecutions, setDesktopExecutions] = useState<Record<string, StructuredExecution>>(
     {},
@@ -78,6 +84,19 @@ export default function App() {
   });
   const [mcpBusy, setMcpBusy] = useState(false);
 
+  function selectLab(id: string) {
+    if (id === labRef.current) return;
+    labRef.current = id;
+    setLoading(true);
+    setError("");
+    setLogs([]);
+    setRuntime([]);
+    setOperations([]);
+    setActivations([]);
+    setSelectedLog(null);
+    setLabId(id);
+  }
+
   useEffect(() => {
     let disposed = false;
     let inFlight = false;
@@ -102,8 +121,8 @@ export default function App() {
       }
       inFlight = true;
       try {
-        const snapshot = await api.compactSnapshot();
-        if (disposed) return;
+        const snapshot = await api.compactSnapshot(labId);
+        if (disposed || labRef.current !== labId) return;
         if (knownSession !== snapshot.sessionId) {
           knownSession = snapshot.sessionId;
           cursor = undefined;
@@ -112,21 +131,24 @@ export default function App() {
         }
         setSessionId(snapshot.sessionId);
         setConfigRevision(snapshot.configRevision);
+        if (snapshot.labs) setLabs(snapshot.labs);
         setConfig(snapshot.config);
         setDesktopExecutions(snapshot.desktopExecutions ?? {});
         setPendingTrust(new Set(snapshot.pendingTrustServiceIds));
         setRuntime(snapshot.runtime);
-        setActivations(snapshot.activations);
-        setOperations(
-          snapshot.operations.filter(
-            (operation) => (operation.labId ?? DEFAULT_LAB_ID) === DEFAULT_LAB_ID,
+        setActivations(
+          snapshot.activations.filter(
+            (activation) => (activation.labId ?? DEFAULT_LAB_ID) === labId,
           ),
+        );
+        setOperations(
+          snapshot.operations.filter((operation) => (operation.labId ?? DEFAULT_LAB_ID) === labId),
         );
         setMcp(snapshot.mcp);
         if (snapshot.startupWarning) setError(snapshot.startupWarning);
         for (let pageNumber = 0; pageNumber < 8; pageNumber += 1) {
-          const page = await api.logs(cursor);
-          if (disposed) return;
+          const page = await api.logs(labId, cursor);
+          if (disposed || labRef.current !== labId) return;
           cursor = page.cursor;
           setLogs((current) => {
             const initial =
@@ -135,7 +157,7 @@ export default function App() {
                 : current.filter((entry) => entry.sequence >= page.earliestSequence);
             const merged = mergeLogs(
               initial,
-              page.entries.filter((entry) => entry.labId === DEFAULT_LAB_ID),
+              page.entries.filter((entry) => entry.labId === labId),
             );
             const [next, bytes] = appendBoundedLogs([], 0, merged);
             logBytes.current = bytes;
@@ -145,10 +167,10 @@ export default function App() {
           if (pageNumber === 7) schedule();
         }
       } catch (cause) {
-        if (!disposed) setError(formatError(cause));
+        if (!disposed && labRef.current === labId) setError(formatError(cause));
       } finally {
         inFlight = false;
-        if (!disposed) setLoading(false);
+        if (!disposed && labRef.current === labId) setLoading(false);
       }
     }
 
@@ -179,7 +201,7 @@ export default function App() {
       window.removeEventListener("online", schedule);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, []);
+  }, [labId]);
 
   const config = useMemo(() => {
     const commands = { ...storedConfig.commands };
@@ -195,7 +217,7 @@ export default function App() {
     [runtime],
   );
   const runningCount = runtime.filter(
-    (entry) => entry.labId === DEFAULT_LAB_ID && liveStatuses.includes(entry.status),
+    (entry) => entry.labId === labId && liveStatuses.includes(entry.status),
   ).length;
   const inProgress = operations.filter(operationInProgress);
 
@@ -206,7 +228,7 @@ export default function App() {
   async function run(target: TargetRef) {
     setError("");
     try {
-      await api.start(target, sessionId);
+      await api.start(target, sessionId, labId);
     } catch (cause) {
       showError(cause);
     }
@@ -215,7 +237,7 @@ export default function App() {
   async function stop(target: TargetRef) {
     setError("");
     try {
-      await api.stop(target, sessionId);
+      await api.stop(target, sessionId, labId);
     } catch (cause) {
       showError(cause);
     }
@@ -250,6 +272,20 @@ export default function App() {
           </div>
         </div>
         <nav>
+          <label>
+            Lab
+            <select value={labId} onChange={(event) => selectLab(event.target.value)}>
+              {labs.length === 0 && <option value={DEFAULT_LAB_ID}>Default lab</option>}
+              {labs.map((lab) => (
+                <option key={lab.labId} value={lab.labId}>
+                  {lab.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button type="button" disabled={!sessionId} onClick={() => setLabSettings(true)}>
+            Manage labs
+          </button>
           <NavButton
             active={view === "projects"}
             onClick={() => setView("projects")}
@@ -387,13 +423,13 @@ export default function App() {
                         {activation.actor.kind === "ui"
                           ? "Desktop"
                           : `Agent ${activation.actor.sessionId.slice(0, 8)}`}{" "}
-                        · activation {activation.id}
+                        · lab {labId} · activation {activation.id}
                       </small>
                     </div>
                     <button
                       disabled={busy}
                       onClick={() => {
-                        void api.stopActivation(activation.id, sessionId).catch(showError);
+                        void api.stopActivation(activation.id, sessionId, labId).catch(showError);
                       }}
                     >
                       {busy
@@ -426,7 +462,9 @@ export default function App() {
                         · {operation.actor.kind === "ui" ? "Desktop" : "Agent"} ·{" "}
                         {operation.results.length}/{operation.serviceIds.length} services
                       </span>
-                      <code>{operation.id}</code>
+                      <code>
+                        Lab {labId} · {operation.id}
+                      </code>
                       {operation.durableState && (
                         <small>
                           Last saved checkpoint · {operation.durableState} ·{" "}
@@ -472,6 +510,7 @@ export default function App() {
           <div className="loading">Loading Handy…</div>
         ) : view === "projects" ? (
           <ProjectsView
+            labId={labId}
             config={config}
             runtime={runtimeByInstance}
             activations={activations}
@@ -498,6 +537,7 @@ export default function App() {
           />
         ) : view === "groups" ? (
           <GroupsView
+            labId={labId}
             config={config}
             runtime={runtimeByInstance}
             activations={activations}
@@ -516,6 +556,7 @@ export default function App() {
           />
         ) : (
           <RunningView
+            labId={labId}
             config={config}
             runtime={runtimeByInstance}
             activations={activations}
@@ -526,8 +567,9 @@ export default function App() {
             onStop={stop}
             onClear={() => {
               void api
-                .clearLogs()
+                .clearLogs(labId)
                 .then((boundary) => {
+                  if (labRef.current !== labId) return;
                   setLogs((current) => {
                     const [logs, bytes] = appendBoundedLogs(
                       [],
@@ -578,9 +620,10 @@ export default function App() {
       )}
       {bindingServiceId && config.commands[bindingServiceId] && (
         <BindingPicker
+          labId={labId}
           key={bindingServiceId}
           command={config.commands[bindingServiceId]}
-          runtime={runtimeByInstance.get(instanceId(DEFAULT_LAB_ID, bindingServiceId))}
+          runtime={runtimeByInstance.get(instanceId(labId, bindingServiceId))}
           recipes={Object.values(config.groups)}
           configRevision={configRevision}
           sessionId={sessionId}
@@ -589,9 +632,10 @@ export default function App() {
       )}
       {versionServiceId && config.commands[versionServiceId] && (
         <VersionPicker
+          labId={labId}
           key={versionServiceId}
           command={config.commands[versionServiceId]}
-          runtime={runtimeByInstance.get(instanceId(DEFAULT_LAB_ID, versionServiceId))}
+          runtime={runtimeByInstance.get(instanceId(labId, versionServiceId))}
           sessionId={sessionId}
           configRevision={configRevision}
           onClose={() => setVersionServiceId(null)}
@@ -607,7 +651,7 @@ export default function App() {
         <LaunchPlan
           recipe={plannedRecipe}
           config={config}
-          labId={DEFAULT_LAB_ID}
+          labId={labId}
           onClose={() => setPlannedRecipe(null)}
         />
       )}
@@ -619,6 +663,18 @@ export default function App() {
           configRevision={configRevision}
           sessionId={sessionId}
           onClose={() => setReadinessServiceId(null)}
+        />
+      )}
+      {labSettings && (
+        <LabSettings
+          labs={labs}
+          labId={labId}
+          sessionId={sessionId}
+          onSelect={selectLab}
+          onCreated={(lab) =>
+            setLabs((current) => [...current.filter((item) => item.labId !== lab.labId), lab])
+          }
+          onClose={() => setLabSettings(false)}
         />
       )}
     </div>

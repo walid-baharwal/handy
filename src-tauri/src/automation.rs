@@ -542,7 +542,7 @@ fn logs(app: &HandyApplication, arguments: Value) -> Result<Value, AppError> {
         return Err(cursor_error());
     }
     let lab = query.lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID);
-    validate_lab(lab)?;
+    app.validate_runtime_lab(lab)?;
     let (mut matching, earliest, end) = app.runtime.log_read_snapshot_lab(lab, after);
     matching.retain(|entry| matches_log(entry, &query, since));
     let snapshot = (matching, earliest, end);

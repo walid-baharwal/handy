@@ -4,7 +4,7 @@ import { Empty, Glyph, Modal, PageHeader, Status } from "../../components/ui";
 import {
   aggregateStatus,
   canStop,
-  defaultRuntimeEntry,
+  scopedRuntimeEntry,
   hasDesktopActivation,
   describeTargets,
   isLive,
@@ -61,9 +61,11 @@ export function GroupsView(
             <tbody>
               {groups.map((group) => {
                 const ids = resolveGroup(group.id, props.config);
-                const states = ids.map((id) => defaultRuntimeEntry(props.runtime, id)?.status);
+                const states = ids.map(
+                  (id) => scopedRuntimeEntry(props.runtime, props.labId, id)?.status,
+                );
                 const active = ids.some((id) => {
-                  const entry = defaultRuntimeEntry(props.runtime, id);
+                  const entry = scopedRuntimeEntry(props.runtime, props.labId, id);
                   return canStop(
                     entry?.status,
                     props.config.commands[id]?.stopCommand,
@@ -74,6 +76,7 @@ export function GroupsView(
                 const owned = hasDesktopActivation(
                   { kind: "group", id: group.id },
                   props.activations,
+                  props.labId,
                 );
                 return (
                   <Fragment key={group.id}>
