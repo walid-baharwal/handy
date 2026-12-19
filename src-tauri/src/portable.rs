@@ -568,14 +568,6 @@ impl<'a> Records<'a> {
                 return Err(PortableError::InvalidReference);
             }
         }
-        if service.one_shot
-            && matches!(
-                &service.launch,
-                LaunchSpec::PublishedContainer { .. } | LaunchSpec::BoundContainer { .. }
-            )
-        {
-            return Err(PortableError::InvalidReference);
-        }
         match &service.launch {
             LaunchSpec::Local { launch_slot } => {
                 self.require_slot(launch_slot, SlotKind::LocalLaunch)?
@@ -615,7 +607,12 @@ impl<'a> Records<'a> {
             Some(ProbeSpec::Http { slot }) => {
                 self.require_slot(slot, SlotKind::ApprovedEndpoint)?
             }
-            Some(ProbeSpec::Local { slot }) => self.require_slot(slot, SlotKind::LocalProbe)?,
+            Some(ProbeSpec::Local { slot })
+                if matches!(&service.launch, LaunchSpec::Local { .. }) =>
+            {
+                self.require_slot(slot, SlotKind::LocalProbe)?;
+            }
+            Some(ProbeSpec::Local { .. }) => return Err(PortableError::InvalidReference),
             None => {}
         }
         Ok(())
