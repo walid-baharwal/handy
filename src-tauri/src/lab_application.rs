@@ -433,7 +433,15 @@ impl HandyApplication {
                     .resources
                     .iter()
                     .filter(|(_, resource)| {
-                        entry.generation_id.as_deref() == Some(resource.created_by.as_str())
+                        resource.lifetime
+                            == crate::lab_isolation::lab_resources::ResourceLifetime::Durable
+                            && (entry.generation_id.as_deref()
+                                == Some(resource.created_by.as_str())
+                                || resource.logical_slot.as_deref()
+                                    == Some(
+                                        format!("service-data-{:x}", Sha256::digest(id.as_bytes()))
+                                            .as_str(),
+                                    ))
                             && !matches!(
                                 resource.state,
                                 crate::lab_isolation::lab_resources::ResourceState::Removed
@@ -542,7 +550,7 @@ impl HandyApplication {
         let evidence = self
             .local_snapshot_evidence(&request.lab_id, &pending.snapshot, &pending.selected)
             .await?;
-        let data = self.data.lock().unwrap();
+        let mut data = self.data.lock().unwrap();
         let (services, resources, config, manifest) =
             self.restore_target(&data, &request.lab_id)?;
         if data.operations.values().any(|operation| {
@@ -566,6 +574,15 @@ impl HandyApplication {
         )
         .map_err(snapshot_error)?;
         commit(&data.lab_records, &intent)?;
+        for change in &intent.changes {
+            data.binding_overrides
+                .remove(&InstanceKey::new(&intent.lab_id, &change.service_id));
+            super::image_catalog_bridge::clear_scoped_image_override(
+                &mut data,
+                &intent.lab_id,
+                &change.service_id,
+            );
+        }
         self.changes.notify();
         Ok(intent)
     }
@@ -741,6 +758,27 @@ fn desired_reference(
     id: &str,
     entry: &RuntimeEntry,
 ) -> VersionReference {
+    if let Some(artifact) =
+        super::image_catalog_bridge::scoped_image_override(data, &entry.lab_id, id)
+    {
+        return image_reference(&artifact);
+    }
+    if let Some(binding_id) = data
+        .binding_overrides
+        .get(&InstanceKey::new(&entry.lab_id, id))
+    {
+        if let Some(worktree) = entry
+            .worktree
+            .as_ref()
+            .filter(|worktree| &worktree.binding_id == binding_id)
+        {
+            return VersionReference::Worktree {
+                binding_id: worktree.binding_id.clone(),
+                revision: worktree.revision.clone(),
+                dirty: worktree.dirty,
+            };
+        }
+    }
     if let Some(desired) = selections.get(id) {
         return desired.clone();
     }
@@ -756,29 +794,7 @@ fn desired_reference(
         };
     }
     if let Some(binding) = data.definitions.local.containers.get(id) {
-        return match &binding.artifact {
-            ImageArtifactRef::Published {
-                repository,
-                digest,
-                platform,
-            } => VersionReference::PublishedImage {
-                repository: repository.clone(),
-                digest: digest.clone(),
-                platform: platform.clone(),
-            },
-            ImageArtifactRef::Local {
-                image_id,
-                platform,
-                exact_build,
-            } => VersionReference::LocalImage {
-                image_id: image_id.clone(),
-                platform: platform.clone(),
-                recipe_digest: exact_build
-                    .as_ref()
-                    .map(|record| record.recipe_digest.clone()),
-                build_revision: exact_build.as_ref().map(|record| record.revision.clone()),
-            },
-        };
+        return image_reference(&binding.artifact);
     }
     if let Some(worktree) = &entry.worktree {
         return VersionReference::Worktree {
@@ -805,6 +821,32 @@ fn desired_reference(
     }
     VersionReference::Unresolved {
         binding_id: data.definitions.definitions.services[id].root_slot.clone(),
+    }
+}
+
+fn image_reference(artifact: &ImageArtifactRef) -> VersionReference {
+    match artifact {
+        ImageArtifactRef::Published {
+            repository,
+            digest,
+            platform,
+        } => VersionReference::PublishedImage {
+            repository: repository.clone(),
+            digest: digest.clone(),
+            platform: platform.clone(),
+        },
+        ImageArtifactRef::Local {
+            image_id,
+            platform,
+            exact_build,
+        } => VersionReference::LocalImage {
+            image_id: image_id.clone(),
+            platform: platform.clone(),
+            recipe_digest: exact_build
+                .as_ref()
+                .map(|build| build.recipe_digest.clone()),
+            build_revision: exact_build.as_ref().map(|build| build.revision.clone()),
+        },
     }
 }
 
@@ -888,6 +930,44 @@ impl Data {
             return false;
         }
         true
+    }
+
+    pub(super) fn transfer_isolated_allocation(
+        &mut self,
+        key: &InstanceKey,
+        generation: Option<&str>,
+    ) {
+        if let Some(generation) = generation {
+            if let Some(allocation) = self.isolated_allocations.get_mut(key) {
+                allocation.generation = generation.into();
+            }
+        } else {
+            self.isolated_allocations.remove(key);
+        }
+    }
+
+    pub(super) fn isolated_replacement_settings(
+        &self,
+        key: &InstanceKey,
+        generation: &str,
+        settings: LaunchSettings,
+    ) -> Result<LaunchSettings, AppError> {
+        if !self.is_isolated_lab(key.lab_id()) {
+            return Ok(settings);
+        }
+        let allocation = self
+            .isolated_allocations
+            .get(key)
+            .filter(|allocation| allocation.generation == generation)
+            .ok_or_else(|| {
+                AppError::new(
+                    "LAB_RESOURCE_CONFLICT",
+                    "The current generation has no verified lab allocation",
+                )
+            })?;
+        settings
+            .with_lab_resources(&allocation.values)
+            .map_err(|message| AppError::new("LAB_RESOURCE_CONFLICT", message))
     }
 
     pub(super) fn isolated_process_binding(
@@ -1253,5 +1333,67 @@ impl HandyApplication {
             .map(|lease| lease.allocation().clone())
             .collect();
         crate::lab_isolation::dependency_ports::tcp_probe_endpoint(&allocations, port)
+    }
+}
+
+impl HandyApplication {
+    pub(super) fn ensure_replacement_worktree_root(
+        &self,
+        data: &Data,
+        key: &InstanceKey,
+        binding: &WorktreeBinding,
+    ) -> Result<(), AppError> {
+        if !data.is_isolated_lab(key.lab_id()) {
+            return Ok(());
+        }
+        let root = binding
+            .root
+            .canonicalize()
+            .map_err(|_| lab_error(LabError::ReadFailed))?;
+        for lab in data.lab_records.list().map_err(lab_error)? {
+            if lab.lab_id == key.lab_id() {
+                continue;
+            }
+            let configured = data
+                .lab_records
+                .process_bindings(&lab.lab_id)
+                .map_err(lab_error)?;
+            let mut worktrees = configured
+                .values()
+                .map(|binding| binding.worktree_binding_id.clone())
+                .collect::<BTreeSet<_>>();
+            worktrees.extend(
+                data.binding_overrides
+                    .iter()
+                    .filter(|(instance, _)| instance.lab_id() == lab.lab_id)
+                    .map(|(_, binding_id)| binding_id.clone()),
+            );
+            for id in data.config.commands.keys() {
+                let entry = self
+                    .runtime
+                    .entry_instance(&InstanceKey::new(&lab.lab_id, id));
+                if entry.managed {
+                    if let Some(evidence) = entry.worktree {
+                        worktrees.insert(evidence.binding_id);
+                    }
+                }
+            }
+            if worktrees
+                .iter()
+                .filter_map(|id| data.definitions.local.bindings.worktrees.get(id))
+                .any(|other| {
+                    other
+                        .root
+                        .canonicalize()
+                        .is_ok_and(|other| root.starts_with(&other) || other.starts_with(&root))
+                })
+            {
+                return Err(AppError::new(
+                    "LAB_RESOURCE_CONFLICT",
+                    "Another lab already declares this worktree root",
+                ));
+            }
+        }
+        Ok(())
     }
 }

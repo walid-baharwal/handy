@@ -963,32 +963,39 @@ impl HandyApplication {
                         .unwrap()
                         .isolated_process_binding(&operation.lab_id, id)?;
                     if let Some(declaration) = isolated {
-                        let desired = self
-                            .data
-                            .lock()
-                            .unwrap()
-                            .lab_records
-                            .desired_selections(&operation.lab_id)
-                            .map_err(super::lab_application::lab_error)?;
-                        let frozen = match desired.get(id) {
-                            Some(
-                                crate::lab_isolation::lab_snapshots::VersionReference::Worktree {
-                                    binding_id,
-                                    revision,
-                                    dirty,
-                                },
-                            ) => Some(WorktreeEvidence {
-                                binding_id: binding_id.clone(),
-                                revision: revision.clone(),
-                                dirty: *dirty,
-                            }),
-                            _ => None,
+                        let key = InstanceKey::new(&operation.lab_id, id);
+                        let (selected_override, desired) = {
+                            let data = self.data.lock().unwrap();
+                            (
+                                data.binding_overrides.get(&key).cloned(),
+                                data.lab_records
+                                    .desired_selections(&operation.lab_id)
+                                    .map_err(super::lab_application::lab_error)?,
+                            )
+                        };
+                        let current = self.runtime.entry_instance(&key);
+                        let frozen = if current.managed {
+                            current.worktree
+                        } else if selected_override.is_none() {
+                            match desired.get(id) {
+                                Some(crate::lab_isolation::lab_snapshots::VersionReference::Worktree { binding_id, revision, dirty }) => {
+                                    Some(WorktreeEvidence { binding_id: binding_id.clone(), revision: revision.clone(), dirty: *dirty })
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
                         };
                         let binding = frozen
                             .as_ref()
-                            .map_or(declaration.worktree_binding_id.as_str(), |evidence| {
-                                &evidence.binding_id
-                            });
+                            .map(|evidence| evidence.binding_id.as_str())
+                            .or(selected_override.as_deref())
+                            .unwrap_or(&declaration.worktree_binding_id);
+                        {
+                            let data = self.data.lock().unwrap();
+                            let (worktree, _, _) = Self::worktree_inputs(&data, id, binding)?;
+                            self.ensure_replacement_worktree_root(&data, &key, &worktree)?;
+                        }
                         PreparedNode::IsolatedWorktree(
                             self.prepare_binding(
                                 id,

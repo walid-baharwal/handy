@@ -76,7 +76,10 @@ export function VersionPicker({
   const [review, setReview] = useState<SwitchReview>();
   const [setup, setSetup] = useState<"container" | "registries" | "build">();
   const canSwitch =
-    runtime?.managed && runtime.status === "running" && Boolean(runtime.generationId);
+    runtime?.managed &&
+    runtime.status === "running" &&
+    Boolean(runtime.generationId) &&
+    runtime.container?.verified === true;
   const stale =
     review &&
     (review.request.expectedSessionId !== sessionId ||
@@ -129,7 +132,7 @@ export function VersionPicker({
     }
   }
 
-  async function preview(candidate?: ImageCandidate) {
+  async function preview(candidate?: ImageCandidate, fromDiscovery = false) {
     if (!canSwitch || busy || (candidate && candidate.availability !== "selectable")) return;
     setBusy(true);
     setError("");
@@ -154,7 +157,9 @@ export function VersionPicker({
         attempted: false,
         pullAccepted: false,
       });
+      if (fromDiscovery) setSetup(undefined);
     } catch (cause) {
+      if (fromDiscovery) throw cause;
       setError(formatError(cause));
     } finally {
       setBusy(false);
@@ -258,6 +263,7 @@ export function VersionPicker({
         serviceName={command.name}
         configRevision={configRevision}
         onClose={backToVersions}
+        onPreviewCandidate={canSwitch ? (candidate) => preview(candidate, true) : undefined}
       />
     );
   }
@@ -372,7 +378,7 @@ export function VersionPicker({
               disabled={busy}
               onClick={() => void load(appliedFilter, undefined, true)}
             >
-              Refresh registries
+              Refresh local images
             </button>
           </div>
           <div className="manage-actions">

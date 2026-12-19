@@ -49,6 +49,7 @@ pub(super) struct ImageOperations {
     catalog: ImageCatalogApp,
     engines: std::collections::HashMap<ContainerBindingKey, Arc<LocalDockerImages>>,
     versions: BTreeMap<ImageCatalogScope, ImageVersionRecord>,
+    overrides: BTreeMap<ImageCatalogScope, ImageArtifactRef>,
     trusted_builds: BTreeMap<ImageCatalogScope, Vec<ImageArtifactRef>>,
     build_previews: BTreeMap<String, PendingBuild>,
     approved_builds: BTreeMap<String, ApprovedBuildOperation>,
@@ -155,6 +156,27 @@ fn versions(data: &Data, scope: &ImageCatalogScope) -> ImageVersionRecord {
         .get(scope)
         .cloned()
         .unwrap_or_default()
+}
+
+pub(super) fn scoped_image_override(
+    data: &Data,
+    lab_id: &str,
+    service_id: &str,
+) -> Option<ImageArtifactRef> {
+    data.image_operations
+        .overrides
+        .get(&ImageCatalogScope {
+            lab_id: lab_id.into(),
+            service_id: service_id.into(),
+        })
+        .cloned()
+}
+
+pub(super) fn clear_scoped_image_override(data: &mut Data, lab_id: &str, service_id: &str) {
+    data.image_operations.overrides.remove(&ImageCatalogScope {
+        lab_id: lab_id.into(),
+        service_id: service_id.into(),
+    });
 }
 
 fn instance(scope: &ImageCatalogScope) -> InstanceKey {
@@ -312,6 +334,16 @@ impl HandyApplication {
         self.list_images(request)
     }
 
+    fn require_verified_image_instance(&self, key: &InstanceKey) -> Result<(), AppError> {
+        if self.runtime.frozen_container(key).is_none() {
+            return Err(AppError::new(
+                "INSTANCE_NOT_RUNNING",
+                "Start a verified container generation before choosing an image",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn preview_image_switch(
         &self,
         request: ImagePreviewRequest,
@@ -320,7 +352,9 @@ impl HandyApplication {
         let (binding, artifact) = {
             let data = self.data.lock().unwrap();
             let binding = scope_binding(&data, &request.scope)?;
-            self.sole_binding_owner(&data, &instance(&request.scope))?;
+            let key = instance(&request.scope);
+            self.sole_binding_owner(&data, &key)?;
+            self.require_verified_image_instance(&key)?;
             cache_catalog_configuration(&data.image_operations, &request.scope, &binding)?;
             let artifact = data
                 .image_operations
@@ -336,7 +370,9 @@ impl HandyApplication {
         if scope_binding(&data, &request.scope)? != binding {
             return Err(image_error(ImageCatalogError::StalePreview));
         }
-        let (owner, entry) = self.sole_binding_owner(&data, &instance(&request.scope))?;
+        let key = instance(&request.scope);
+        let (owner, entry) = self.sole_binding_owner(&data, &key)?;
+        self.require_verified_image_instance(&key)?;
         let scope = request.scope.clone();
         let owners = [owner];
         let versions = versions(&data, &scope);
@@ -414,7 +450,9 @@ impl HandyApplication {
             .scope_for_preview(&request, &actor.kind)
             .map_err(image_error)?;
         scope_binding(&data, &scope)?;
-        let (owner, entry) = self.sole_binding_owner(&data, &instance(&scope))?;
+        let key = instance(&scope);
+        let (owner, entry) = self.sole_binding_owner(&data, &key)?;
+        self.require_verified_image_instance(&key)?;
         let owners = [owner.clone()];
         let intent = data
             .image_operations
@@ -486,17 +524,35 @@ impl HandyApplication {
         let (binding, selected) = {
             let data = self.data.lock().unwrap();
             let binding = data.definitions.local.containers.get(service_id)?.clone();
-            let selected = versions(&data, &scope)
-                .current
+            if let Some(frozen) = self.runtime.frozen_container(&instance(&scope)) {
+                if let Some(current) = versions(&data, &scope).current {
+                    return Some(Ok((frozen.docker, frozen.prepared, current)));
+                }
+                return Some(Err(AppError::new(
+                    "DOCKER_IDENTITY_UNVERIFIED",
+                    "The managed image selection could not be verified",
+                )));
+            }
+            let desired = match data.lab_records.desired_selections(lab_id) {
+                Ok(desired) => desired,
+                #[cfg(test)]
+                Err(crate::lab_isolation::lab_records::LabError::UnknownLab)
+                    if data.fixture_labs.contains(lab_id) =>
+                {
+                    BTreeMap::new()
+                }
+                Err(_) => {
+                    return Some(Err(AppError::new(
+                        "LAB_READ_FAILED",
+                        "The lab image selection could not be read",
+                    )))
+                }
+            };
+            let selected = scoped_image_override(&data, lab_id, service_id)
                 .or_else(|| {
-                    data.lab_records
-                        .desired_selections(lab_id)
-                        .ok()
-                        .and_then(|desired| {
-                            desired
-                                .get(service_id)
-                                .and_then(super::lab_application::snapshot_artifact)
-                        })
+                    desired
+                        .get(service_id)
+                        .and_then(super::lab_application::snapshot_artifact)
                 })
                 .unwrap_or_else(|| binding.artifact.clone());
             (binding, selected)
@@ -670,6 +726,9 @@ impl HandyApplication {
         self.commit_definitions(&mut data, next, None)?;
         data.image_operations.catalog.remove_service(service_id);
         data.image_operations
+            .overrides
+            .retain(|scope, _| scope.service_id != service_id);
+        data.image_operations
             .versions
             .retain(|scope, _| scope.service_id != service_id);
         Ok(())
@@ -714,7 +773,10 @@ impl HandyApplication {
                 .versions
                 .entry(intent.scope.clone())
                 .or_default();
-            *record = record.switched(intent.artifact);
+            *record = record.switched(intent.artifact.clone());
+            data.image_operations
+                .overrides
+                .insert(intent.scope.clone(), intent.artifact);
         }
         if let Some(activation) = data.activations.get_mut(&intent.expected_owner) {
             if let Some(generation) = entry.generation_id.filter(|_| entry.managed) {

@@ -17,11 +17,13 @@ export function RegistrySettings({
   serviceName,
   configRevision,
   onClose,
+  onPreviewCandidate,
 }: {
   scope: ImageScope;
   serviceName: string;
   configRevision: number;
   onClose: () => void;
+  onPreviewCandidate?: (candidate: ImageCandidate) => Promise<void>;
 }) {
   const { labId, serviceId } = scope;
   const [sources, setSources] = useState<RegistrySource[]>([]);
@@ -107,6 +109,19 @@ export function RegistrySettings({
               )
             : result.page.candidates,
       }));
+    } catch (cause) {
+      setError(formatError(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function previewCandidate(candidate: ImageCandidate) {
+    if (!onPreviewCandidate || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await onPreviewCandidate(candidate);
     } catch (cause) {
       setError(formatError(cause));
     } finally {
@@ -316,16 +331,33 @@ export function RegistrySettings({
             <div>
               {discovery.candidates.length === 0 && <p>No matching immutable images were found.</p>}
               {discovery.candidates.map((candidate) => (
-                <div className="operation-row" key={candidate.candidateId}>
-                  <strong>{candidate.candidateId}</strong>
-                  <small>
-                    {candidate.sourceId} ·{" "}
-                    {candidate.commit ?? candidate.tag ?? "No version association"}
-                  </small>
-                  {candidate.artifact && (
-                    <code className="connection-path">
-                      {candidate.artifact.identity} · {candidate.artifact.platform}
-                    </code>
+                <div className="activation-row" key={candidate.candidateId}>
+                  <div>
+                    <strong>{candidate.candidateId}</strong>
+                    <small>
+                      {[
+                        candidate.sourceId,
+                        candidate.pullRequest && `PR #${candidate.pullRequest}`,
+                        candidate.commit,
+                        candidate.tag,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </small>
+                    {candidate.artifact && (
+                      <code className="connection-path">
+                        {candidate.artifact.identity} · {candidate.artifact.platform}
+                      </code>
+                    )}
+                  </div>
+                  {candidate.availability === "selectable" && (
+                    <button
+                      type="button"
+                      disabled={busy || !onPreviewCandidate}
+                      onClick={() => void previewCandidate(candidate)}
+                    >
+                      Preview switch
+                    </button>
                   )}
                 </div>
               ))}

@@ -355,12 +355,9 @@ impl LabRecords {
         }
         let selections = next.selections.entry(intent.lab_id.clone()).or_default();
         for change in &intent.changes {
-            if selections
-                .get(&change.service_id)
-                .is_some_and(|current| Some(current) != change.current.as_ref())
-            {
-                return Err(LabError::ManifestConflict);
-            }
+            // The manifest CAS covers persisted selections. The application
+            // independently revalidates the effective selection, including
+            // any temporary override, against the approved preview.
             selections.insert(change.service_id.clone(), change.selected.clone());
         }
         manifest.revision = manifest.revision.checked_add(1).ok_or(LabError::Capacity)?;

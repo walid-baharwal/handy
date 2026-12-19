@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+import fcntl
 import json
 import sys
 from pathlib import Path
@@ -6,6 +7,8 @@ from pathlib import Path
 prefix, directory, *args = sys.argv[1:]
 assert prefix == "--config"
 root = Path(directory)
+lock = (root / "fixture-lock").open("a")
+fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
 with (root / "calls").open("a") as calls:
     calls.write(json.dumps(args[2:] if args[0] == "--host" else args) + "\n")
 
