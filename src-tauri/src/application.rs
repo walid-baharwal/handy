@@ -306,6 +306,7 @@ struct Data {
     readiness_probe_slots: Arc<tokio::sync::Semaphore>,
     readiness_launch_slots: Arc<tokio::sync::Semaphore>,
     readiness_turns: std::collections::HashMap<InstanceKey, std::collections::VecDeque<String>>,
+    readiness_probe_epoch: u64,
     readiness_monitors:
         std::collections::HashMap<(InstanceKey, String), readiness_application::ProbeWatch>,
     config: Config,
@@ -515,6 +516,7 @@ impl HandyApplication {
                 readiness_probe_slots: Arc::new(tokio::sync::Semaphore::new(16)),
                 readiness_launch_slots: Arc::new(tokio::sync::Semaphore::new(8)),
                 readiness_turns: std::collections::HashMap::new(),
+                readiness_probe_epoch: 0,
                 readiness_monitors: std::collections::HashMap::new(),
                 config: loaded.document.compatibility_view(),
                 config_revision: revision,
@@ -1820,6 +1822,7 @@ impl HandyApplication {
         let lifecycle_locks = {
             let mut data = self.data.lock().unwrap();
             data.closing = true;
+            data.readiness_probe_epoch = data.readiness_probe_epoch.wrapping_add(1);
             let queued = data
                 .operations
                 .values()
@@ -1859,14 +1862,19 @@ impl HandyApplication {
                         && activation.acquired_generations.get(id) == entry.generation_id.as_ref())
                     .then_some(key)
                 };
-                for edge in &graph.edges {
-                    if let (Some(service), Some(prerequisite)) =
-                        (owned(&edge.service_id), owned(&edge.prerequisite))
+                for id in activation.acquired_generations.keys() {
+                    let Some(service) = owned(id) else { continue };
+                    for prerequisite in graph.protected_prerequisites(&BTreeSet::from([id.clone()]))
                     {
-                        prerequisites
-                            .entry(service)
-                            .or_default()
-                            .insert(prerequisite);
+                        if prerequisite == *id {
+                            continue;
+                        }
+                        if let Some(prerequisite) = owned(&prerequisite) {
+                            prerequisites
+                                .entry(service.clone())
+                                .or_default()
+                                .insert(prerequisite);
+                        }
                     }
                 }
             }
@@ -1891,7 +1899,13 @@ impl HandyApplication {
                 let entry = self
                     .runtime
                     .entry_instance(&InstanceKey::new(&activation.lab_id, id));
-                entry.managed && entry.generation_id.as_deref() == Some(generation.as_str())
+                let retained =
+                    entry.managed && entry.generation_id.as_deref() == Some(generation.as_str());
+                if retained {
+                    self.runtime
+                        .reset_probe_health(&InstanceKey::new(&activation.lab_id, id), generation);
+                }
+                retained
             });
             activation.service_ids.retain(|id| {
                 activation.acquired_generations.contains_key(id)

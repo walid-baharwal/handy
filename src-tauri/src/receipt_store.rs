@@ -887,7 +887,7 @@ mod tests {
         use crate::execution_bindings::local_build::BuildArtifact;
 
         let profile = Profile::new();
-        let store = profile.open();
+        let mut store = profile.open();
         let exact = BuildArtifact {
             image_id: format!("sha256:{}", "1".repeat(64)),
             revision: "2".repeat(40),

@@ -2352,6 +2352,22 @@ async fn graph_dry_run_and_launch_share_dependencies_with_reverse_release() {
             .iter()
             .all(|result| result.outcome == expected));
     }
+    let fresh = fixture
+        .app
+        .submit(start_request(&fixture.app, target), Actor::desktop())
+        .unwrap();
+    assert_eq!(finished(&fixture.app, &fresh).await.state, "succeeded");
+    assert!(fixture.app.runtime.entry("api").managed);
+    assert!(fixture.app.runtime.entry("db").managed);
+    assert!(fixture.app.shutdown().await);
+    assert_eq!(
+        fixture.app.runtime.entry("api").status,
+        ProcessStatus::Stopped
+    );
+    assert_eq!(
+        fixture.app.runtime.entry("db").status,
+        ProcessStatus::Stopped
+    );
     fixture.close().await;
 }
 
@@ -2891,10 +2907,51 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
 }
 
 #[tokio::test]
-async fn failed_shutdown_cleanup_preserves_running_prerequisites_for_retry() {
-    use crate::dependency_graph::{DependencyCondition, DependencyEdge, ReadinessPolicy};
+async fn failed_shutdown_cleanup_preserves_transitive_prerequisites_and_resumes_monitoring() {
+    use crate::dependency_graph::{
+        DependencyCondition, DependencyEdge, ReadinessPolicy, ReadinessProbe, ReadinessTiming,
+    };
 
     let fixture = Fixture::new();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let accepts = tokio::spawn(async move {
+        while let Ok((connection, _)) = listener.accept().await {
+            drop(connection);
+        }
+    });
+    edit_command(&fixture, "worker", |command| {
+        command.status_command = Some("exit 0".into());
+    });
+    apply_readiness_policy(
+        &fixture,
+        "db",
+        ReadinessPolicy {
+            probe: Some(ReadinessProbe::Tcp {
+                host: address.ip(),
+                port: address.port(),
+            }),
+            timing: ReadinessTiming {
+                deadline_ms: 15_000,
+                attempt_ms: 500,
+                interval_ms: 50,
+            },
+            ..ReadinessPolicy::default()
+        },
+    );
+    apply_readiness_policy(
+        &fixture,
+        "worker",
+        ReadinessPolicy {
+            dependencies: vec![DependencyEdge {
+                service_id: "db".into(),
+                condition: DependencyCondition::Ready,
+            }],
+            ..ReadinessPolicy::default()
+        },
+    );
     edit_command(&fixture, "api", |command| {
         #[cfg(unix)]
         {
@@ -2911,7 +2968,7 @@ async fn failed_shutdown_cleanup_preserves_running_prerequisites_for_retry() {
         "api",
         ReadinessPolicy {
             dependencies: vec![DependencyEdge {
-                service_id: "db".into(),
+                service_id: "worker".into(),
                 condition: DependencyCondition::Started,
             }],
             ..ReadinessPolicy::default()
@@ -2925,12 +2982,26 @@ async fn failed_shutdown_cleanup_preserves_running_prerequisites_for_retry() {
         )
         .unwrap();
     assert_eq!(finished(&fixture.app, &operation).await.state, "succeeded");
+    assert!(!fixture.app.runtime.entry("worker").managed);
+    assert_eq!(fixture.app.runtime.entry("db").health, "healthy");
     assert!(!fixture.app.shutdown().await);
     assert_eq!(
         fixture.app.runtime.entry("db").status,
         ProcessStatus::Running
     );
     assert!(fixture.app.runtime.entry("api").cleanup_pending);
+    accepts.abort();
+    let _ = accepts.await;
+    timeout(Duration::from_secs(15), async {
+        loop {
+            if fixture.app.runtime.entry("db").health == "unhealthy" {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the retained prerequisite should resume monitoring after a failed quit");
     std::fs::write(fixture.directory.join("allow-shutdown"), "").unwrap();
     assert!(fixture.app.shutdown().await);
     assert_eq!(
