@@ -2565,3 +2565,287 @@ async fn completed_one_shot_generation_is_shared_until_final_release() {
     }
     fixture.close().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselects_next_launch() {
+    use crate::application::{ContainerBinding, LabRestoreApply, LabRestoreRequest};
+    use crate::execution_bindings::image_catalog_app::{
+        ImageArtifactRef, ImageCandidateRecord, ImageCatalogScope, ImageEvidence,
+        ImagePreviewRequest, ImageSwitchRequest,
+    };
+    use crate::instance::InstanceKey;
+    use crate::lab_isolation::lab_records::LabCreateRequest;
+    use crate::lab_isolation::lab_snapshots::VersionReference;
+    use std::os::unix::fs::PermissionsExt;
+
+    const OLD: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const NEW: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+    fn image(id: &str) -> ImageArtifactRef {
+        ImageArtifactRef::Local {
+            image_id: id.into(),
+            platform: "linux/amd64".into(),
+            exact_build: None,
+        }
+    }
+
+    let fixture = Fixture::new();
+    let app = &fixture.app;
+    let fake_config = fixture.directory.join("fake-docker-config");
+    std::fs::create_dir(&fake_config).unwrap();
+    std::fs::write(fake_config.join("mode"), "ok").unwrap();
+    let fake_docker = fixture.directory.join("docker-fixture");
+    std::fs::write(
+        &fake_docker,
+        include_str!("execution_bindings/docker_lifecycle_fixture.py"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let candidate = ImageCandidateRecord {
+        candidate_id: "new-api".into(),
+        source_id: "fixtures".into(),
+        pull_request: Some(17),
+        commit: None,
+        tag: None,
+        recorded_at: 1,
+        evidence: ImageEvidence::InspectedLocalImage,
+        artifact: Some(image(NEW)),
+    };
+    for service in ["api", "db"] {
+        app.save_container_binding(
+            service,
+            Some(ContainerBinding {
+                docker_executable: fake_docker.clone(),
+                docker_config: fake_config.clone(),
+                docker_context: "fixture".into(),
+                artifact: image(OLD),
+                candidates: if service == "api" {
+                    vec![candidate.clone()]
+                } else {
+                    Vec::new()
+                },
+                list_local_images: false,
+            }),
+            app.snapshot().config_revision,
+        )
+        .await
+        .unwrap();
+    }
+    let session = app.changes.session_id.clone();
+    let create = || {
+        app.create_lab(LabCreateRequest {
+            name: "Mixed use".into(),
+            expected_session_id: session.clone(),
+            request_id: Uuid::new_v4().to_string(),
+        })
+        .unwrap()
+    };
+    let lab = create();
+    let neighbor_lab = create();
+    let first = app
+        .submit_in_lab(
+            start_request(app, group_target("first")),
+            Actor::desktop(),
+            &lab.lab_id,
+        )
+        .unwrap();
+    assert_eq!(finished(app, &first).await.state, "succeeded");
+    let second = app
+        .submit_in_lab(
+            start_request(app, group_target("first")),
+            Actor::desktop(),
+            &neighbor_lab.lab_id,
+        )
+        .unwrap();
+    assert_eq!(finished(app, &second).await.state, "succeeded");
+    let key = InstanceKey::new(&lab.lab_id, "api");
+    let db = InstanceKey::new(&lab.lab_id, "db");
+    let neighbor = InstanceKey::new(&neighbor_lab.lab_id, "api");
+    let observed = |key: &InstanceKey| {
+        let entry = app.runtime.entry_instance(key);
+        let container = entry.container.unwrap();
+        (
+            entry.generation_id.unwrap(),
+            container.runtime_id.unwrap(),
+            container.image_id,
+        )
+    };
+    let original_api = observed(&key);
+    let original_db = observed(&db);
+    let original_neighbor = observed(&neighbor);
+    let saved = app.snapshot_lab(&lab.lab_id).unwrap();
+    let scope = ImageCatalogScope {
+        lab_id: lab.lab_id.clone(),
+        service_id: "api".into(),
+    };
+    let pick = || ImagePreviewRequest {
+        scope: scope.clone(),
+        candidate_id: Some("new-api".into()),
+        restore: false,
+        pull_requested: false,
+        expected_session_id: session.clone(),
+    };
+
+    let shared = app
+        .submit_in_lab(
+            start_request(app, command_target("api")),
+            Actor::agent(),
+            &lab.lab_id,
+        )
+        .unwrap();
+    assert_eq!(finished(app, &shared).await.state, "succeeded");
+    let blocked = app
+        .preview_image_switch(pick(), Actor::desktop())
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.code, "INSTANCE_SHARED");
+    assert_eq!(
+        release(
+            app,
+            shared.activation_id.as_deref().unwrap(),
+            Actor::agent()
+        )
+        .await
+        .state,
+        "succeeded"
+    );
+    assert_eq!(observed(&key), original_api);
+
+    let preview = app
+        .preview_image_switch(pick(), Actor::desktop())
+        .await
+        .unwrap();
+    let switched = app
+        .admit_image_operation(
+            ImageSwitchRequest {
+                preview_id: preview.preview_id,
+                expected_session_id: session.clone(),
+                request_id: Uuid::new_v4().to_string(),
+            },
+            Actor::desktop(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(finished(app, &switched).await.state, "succeeded");
+    let replacement = observed(&key);
+    assert_ne!(replacement.0, original_api.0);
+    assert_eq!(replacement.2, NEW);
+    let switched_snapshot = app.snapshot_lab(&lab.lab_id).unwrap();
+    assert!(
+        matches!(&switched_snapshot.services["api"].desired, VersionReference::LocalImage { image_id, .. } if image_id == NEW)
+    );
+    assert_eq!(observed(&db), original_db);
+    assert_eq!(observed(&neighbor), original_neighbor);
+
+    let previous = app
+        .preview_image_switch(
+            ImagePreviewRequest {
+                candidate_id: None,
+                restore: true,
+                ..pick()
+            },
+            Actor::desktop(),
+        )
+        .await
+        .unwrap();
+    let restored = app
+        .admit_image_operation(
+            ImageSwitchRequest {
+                preview_id: previous.preview_id,
+                expected_session_id: session.clone(),
+                request_id: Uuid::new_v4().to_string(),
+            },
+            Actor::desktop(),
+            true,
+        )
+        .unwrap();
+    assert_eq!(finished(app, &restored).await.state, "succeeded");
+    assert_eq!(observed(&key).2, OLD);
+    assert_eq!(observed(&db), original_db);
+
+    let preview = app
+        .preview_image_switch(pick(), Actor::desktop())
+        .await
+        .unwrap();
+    let switched = app
+        .admit_image_operation(
+            ImageSwitchRequest {
+                preview_id: preview.preview_id,
+                expected_session_id: session.clone(),
+                request_id: Uuid::new_v4().to_string(),
+            },
+            Actor::desktop(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(finished(app, &switched).await.state, "succeeded");
+    let replacement = observed(&key);
+    let review = app
+        .preview_lab_restore(LabRestoreRequest {
+            lab_id: lab.lab_id.clone(),
+            expected_session_id: session.clone(),
+            snapshot: saved,
+            selected_service_ids: ["api".into()].into_iter().collect(),
+        })
+        .await
+        .unwrap();
+    assert!(review.blockers.is_empty());
+    app.apply_lab_restore(LabRestoreApply {
+        lab_id: lab.lab_id.clone(),
+        expected_session_id: session,
+        preview_id: review.preview_id,
+    })
+    .await
+    .unwrap();
+    assert_eq!(observed(&key), replacement);
+    assert_eq!(observed(&db), original_db);
+    assert_eq!(observed(&neighbor), original_neighbor);
+    let restored_snapshot = app.snapshot_lab(&lab.lab_id).unwrap();
+    assert!(
+        matches!(&restored_snapshot.services["api"].desired, VersionReference::LocalImage { image_id, .. } if image_id == OLD)
+    );
+    assert!(
+        matches!(&restored_snapshot.services["api"].observed, Some(VersionReference::LocalImage { image_id, .. }) if image_id == NEW)
+    );
+
+    let temporary_share = app
+        .submit_in_lab(
+            start_request(app, command_target("api")),
+            Actor::agent(),
+            &lab.lab_id,
+        )
+        .unwrap();
+    assert_eq!(finished(app, &temporary_share).await.state, "succeeded");
+    assert_eq!(observed(&key), replacement);
+    assert_eq!(
+        release(
+            app,
+            temporary_share.activation_id.as_deref().unwrap(),
+            Actor::agent()
+        )
+        .await
+        .state,
+        "succeeded"
+    );
+    assert_eq!(
+        release(
+            app,
+            first.activation_id.as_deref().unwrap(),
+            Actor::desktop()
+        )
+        .await
+        .state,
+        "succeeded"
+    );
+    let relaunched = app
+        .submit_in_lab(
+            start_request(app, group_target("first")),
+            Actor::desktop(),
+            &lab.lab_id,
+        )
+        .unwrap();
+    assert_eq!(finished(app, &relaunched).await.state, "succeeded");
+    assert_eq!(observed(&key).2, OLD);
+    assert_eq!(observed(&neighbor), original_neighbor);
+    fixture.close().await;
+}

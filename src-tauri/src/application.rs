@@ -2164,7 +2164,11 @@ impl HandyApplication {
                 })
                 .map(|binding| binding.view(false));
             let desired = binding_id
-                .map(|id| Self::worktree_inputs(&data, key.command_id(), id))
+                .map(|id| {
+                    let resolved = Self::worktree_inputs(&data, key.command_id(), id)?;
+                    self.ensure_replacement_worktree_root(&data, &key, &resolved.0)?;
+                    Ok::<_, AppError>(resolved)
+                })
                 .transpose()?;
             (activation, entry, data.config_revision, current, desired)
         };
@@ -2432,6 +2436,10 @@ impl HandyApplication {
         }
         .into();
         let mut data = self.data.lock().unwrap();
+        data.transfer_isolated_allocation(
+            &plan.key,
+            entry.generation_id.as_deref().filter(|_| entry.managed),
+        );
         if let Some(activation) = data.activations.get_mut(&plan.activation) {
             if let Some(generation) = entry.generation_id.filter(|_| entry.managed) {
                 activation.acquired_generations.insert(id, generation);
@@ -2479,18 +2487,30 @@ impl HandyApplication {
         });
         let next = match effective {
             Some(binding_id) => {
-                self.prepare_binding(
-                    plan.key.command_id(),
-                    binding_id,
-                    plan.revision,
+                {
+                    let data = self.data.lock().unwrap();
+                    let (binding, _, _) =
+                        Self::worktree_inputs(&data, plan.key.command_id(), binding_id)?;
+                    self.ensure_replacement_worktree_root(&data, &plan.key, &binding)?;
+                }
+                let prepared = self
+                    .prepare_binding(
+                        plan.key.command_id(),
+                        binding_id,
+                        plan.revision,
+                        &plan.generation,
+                        plan.evidence.as_ref(),
+                    )
+                    .await?;
+                self.data.lock().unwrap().isolated_replacement_settings(
+                    &plan.key,
                     &plan.generation,
-                    plan.evidence.as_ref(),
-                )
-                .await?
+                    prepared,
+                )?
             }
             None => previous.clone(),
-        };
-        let next = next.with_one_shot(previous.one_shot());
+        }
+        .with_one_shot(previous.one_shot());
         next.preflight_existing()
             .map_err(|error| AppError::new("BINDING_INVALID", error))?;
         {
@@ -2543,6 +2563,13 @@ impl HandyApplication {
             )
             .await
             .ok()
+            .and_then(|candidate| {
+                self.data
+                    .lock()
+                    .unwrap()
+                    .isolated_replacement_settings(&plan.key, &plan.generation, candidate)
+                    .ok()
+            })
             .filter(|candidate| candidate.same_environment(&previous))
             .map(|candidate| candidate.with_one_shot(previous.one_shot()))
         } else {
