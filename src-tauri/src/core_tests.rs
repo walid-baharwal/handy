@@ -11,7 +11,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::time::{sleep, timeout, Duration, Instant};
+use tokio::time::{sleep, timeout, Duration};
 use uuid::Uuid;
 
 struct Fixture {
@@ -756,22 +756,13 @@ async fn pending_start_limit_keeps_release_admission_and_fifo_order() {
 #[tokio::test]
 async fn start_returns_before_slow_checks_and_stop_is_ordered_after_start() {
     let fixture = Fixture::new();
-    let snapshot = fixture.app.snapshot();
-    let mut commands: Vec<_> = snapshot.config.commands.values().cloned().collect();
-    commands
-        .iter_mut()
-        .find(|command| command.id == "api")
-        .unwrap()
-        .status_command = Some(slow_status());
-    fixture
-        .app
-        .save_project(
-            snapshot.config.projects["p"].clone(),
-            commands,
-            snapshot.config_revision,
-        )
-        .unwrap();
-    let before = Instant::now();
+    edit_command(&fixture, "api", |command| {
+        #[cfg(unix)]
+        let probe = "printf started > ordered-probe.starts; while [ ! -f ordered-probe.finish ]; do sleep 0.05; done; exit 1";
+        #[cfg(windows)]
+        let probe = "Set-Content ordered-probe.starts started; while (!(Test-Path ordered-probe.finish)) { Start-Sleep -Milliseconds 50 }; exit 1";
+        command.status_command = Some(probe.into());
+    });
     let receipt = fixture
         .app
         .submit(
@@ -779,32 +770,35 @@ async fn start_returns_before_slow_checks_and_stop_is_ordered_after_start() {
             Actor::agent(),
         )
         .unwrap();
-    assert!(before.elapsed() < Duration::from_millis(500));
+    assert_eq!(receipt.state, "queued");
     assert_eq!(
         fixture.app.operation(&receipt.request_id).unwrap().id,
         receipt.id
     );
-    let stopped = release(
-        &fixture.app,
-        receipt.activation_id.as_ref().unwrap(),
-        Actor::agent(),
-    )
-    .await;
+    let stop = fixture
+        .app
+        .submit(
+            OperationRequest {
+                request_id: Uuid::new_v4().to_string(),
+                expected_session_id: fixture.app.changes.session_id.clone(),
+                action: Action::Stop,
+                target: None,
+                activation_id: receipt.activation_id.clone(),
+            },
+            Actor::agent(),
+        )
+        .unwrap();
+    assert_eq!(stop.state, "queued");
+    wait_started(&fixture.directory, "ordered-probe").await;
+    std::fs::write(fixture.directory.join("ordered-probe.finish"), "allow exit").unwrap();
+    assert_eq!(finished(&fixture.app, &receipt).await.state, "succeeded");
+    let stopped = finished(&fixture.app, &stop).await;
     assert_eq!(stopped.state, "succeeded");
     assert_eq!(
         fixture.app.runtime.entry("api").status,
         ProcessStatus::Stopped
     );
     fixture.close().await;
-}
-
-#[cfg(unix)]
-fn slow_status() -> String {
-    "sleep 1; exit 1".into()
-}
-#[cfg(windows)]
-fn slow_status() -> String {
-    "Start-Sleep -Seconds 1; exit 1".into()
 }
 
 #[tokio::test]
