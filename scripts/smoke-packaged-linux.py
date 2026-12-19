@@ -232,6 +232,7 @@ def run(args):
     processes = []
     client = None
     app = None
+    connection_file = root / "data/app.handy.desktop/ipc/connection.json"
     secret = "handy-smoke-secret-" + uuid.uuid4().hex
     report = {"binarySha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(), "checks": []}
     try:
@@ -256,7 +257,6 @@ def run(args):
                                 if node.get_role_name() == "application" and node.get_name() == "handy"), None))
         ui = NativeUI(application, args.xdotool)
         ui.click("Enable local automation")
-        connection_file = root / "data/app.handy.desktop/ipc/connection.json"
         wait_for("MCP enabled through UI", connection_file.exists)
         client = McpClient(args.binary, connection_file, native_log)
         tools = {tool["name"]: tool for tool in client.rpc("tools/list", {})["tools"]}
@@ -350,13 +350,27 @@ def run(args):
                            check=True, stderr=native_log)
             return snapshot
 
-        def cli(*arguments):
+        def cli(*arguments, expected=0):
             result = subprocess.run([str(args.binary), "--connection", str(connection_file), *arguments, "--json"],
                                     capture_output=True, text=True, timeout=45)
-            assert result.returncode == 0, (arguments, result.returncode, result.stderr, result.stdout)
+            assert result.returncode == expected, (arguments, result.returncode, result.stderr, result.stdout)
             envelope = json.loads(result.stdout)
-            assert envelope["ok"], envelope
+            assert envelope["ok"] == (expected == 0), envelope
             return envelope
+
+        # A standalone bundle is the only file supplied to the recipient runtime.
+        exported = cli("recipes", "export", "--recipe", groups["Agent recipe"])["data"]
+        bundle = exported["bundle"]
+        bundle_text = json.dumps(bundle, separators=(",", ":"), ensure_ascii=False)
+        assert sorted(service["name"] for service in bundle["services"]) == sorted(services[1:])
+        assert bundle["entry"]["id"] != groups["Agent recipe"]
+        assert exported["missingBindings"]
+        for local_value in [str(lab), str(service), "/usr/bin/python3", secret, *ids.values()]:
+            assert local_value not in bundle_text, "Portable export retained source-only data"
+        bundle_path = root / "recipe-transfer.json"
+        bundle_path.write_text(bundle_text, encoding="utf-8")
+        report["portableTransfer"] = {"bundleBytes": len(bundle_text.encode("utf-8")),
+                                      "services": len(bundle["services"])}
 
         status = cli("status")
         assert status["sessionId"] == snapshot["sessionId"]
@@ -431,6 +445,71 @@ def run(args):
         client = None
         tray.quit()
         assert app.wait(timeout=15) == 0
+        # Launch the same packaged binary against fresh data/config/cache directories.
+        recipient = root / "recipient"
+        recipient.mkdir()
+        recipient_env = os.environ.copy()
+        recipient_env.update(XDG_DATA_HOME=str(recipient / "data"),
+                             XDG_CONFIG_HOME=str(recipient / "config"),
+                             XDG_CACHE_HOME=str(recipient / "cache"))
+        recipient_env.pop("HANDY_SMOKE_SECRET")
+        connection_file = recipient / "data/app.handy.desktop/ipc/connection.json"
+        app = subprocess.Popen([str(args.binary)], env=recipient_env, stdout=native_log, stderr=native_log)
+
+        def recipient_application():
+            return next((node for node in descendants(desktop)
+                         if node.get_role_name() == "application" and node.get_name() == "handy"
+                         and any(child.get_name() == "Enable local automation" for child in descendants(node))), None)
+
+        application = wait_for("fresh recipient packaged UI", recipient_application)
+        ui = NativeUI(application, args.xdotool)
+        ui.click("Enable local automation")
+        wait_for("recipient automation enabled", connection_file.exists)
+        client = McpClient(args.binary, connection_file, native_log)
+        clean = client.tool("handy_snapshot")
+        assert not clean["config"]["projects"] and not clean["config"]["commands"]
+        assert clean["sessionId"] != reopened["sessionId"]
+
+        input_args = ("recipes", "import", "preview", "--input", str(bundle_path))
+        denied = cli(*input_args, expected=3)
+        assert denied["error"]["code"] == "DEFINITION_EDITS_DISABLED", denied
+        allow_edits = wait_for("recipient edit access", lambda: next(
+            (node for node in descendants(application) if node.get_name() == "Allow definition edits"), None))
+        assert allow_edits.get_action_iface().do_action(0)
+        wait_for("recipient edit access enabled", lambda: "Allowed until restart" in text(application))
+        preview = cli(*input_args)
+        review = preview["data"]
+        assert review["additions"] and not review["reused"] and review["missingBindings"]
+        assert not client.tool("handy_snapshot")["config"]["commands"]
+        apply_args = ("recipes", "import", "apply", "--preview", review["previewId"],
+                      "--session", preview["sessionId"], "--config-revision", str(review["configRevision"]),
+                      "--request-id", str(uuid.uuid4()))
+        applied = cli(*apply_args)
+        assert cli(*apply_args) == applied, "Portable retry returned a different mapping"
+        mapping = applied["data"]["mapping"]
+        local_recipe = mapping[bundle["entry"]["id"]]
+        imported = client.tool("handy_snapshot")
+        assert set(imported["config"]["commands"]) == {mapping[item["id"]] for item in bundle["services"]}
+        assert not imported["activations"]
+        assert all(entry["status"] == "stopped" for entry in imported["runtime"])
+        ui.click("02 Recipes")
+        imported_row = wait_for("imported recipe on the recipient desktop",
+                                lambda: ui.containing("Agent recipe", "Run"))
+        run_button = ui.find("button", "Run", imported_row)
+        assert not run_button.get_state_set().contains(Atspi.StateType.SENSITIVE)
+        blocked = cli("start", "--recipe", local_recipe, "--session", preview["sessionId"],
+                      "--request-id", str(uuid.uuid4()), expected=4)
+        assert blocked["error"]["code"] == "BINDING_UNRESOLVED", blocked
+        assert not client.tool("handy_snapshot")["activations"]
+        for index in range(3):
+            assert len((lab / (str(index) + ".starts")).read_text().splitlines()) == 1
+
+        report["portableTransfer"].update(importedReusedReceipt=True, startBlockedForBindings=True)
+        report["checks"].append("Packaged CLI moved a sanitized recipe to a fresh profile, required edit access, replayed its exact ID mapping and blocked execution with unresolved bindings")
+        client.close()
+        client = None
+        tray.quit()
+        assert app.wait(timeout=15) == 0
         report["passed"] = True
     except Exception:
         if "application" in locals():
@@ -442,7 +521,7 @@ def run(args):
         if app and app.poll() is None:
             try:
                 if client is None:
-                    client = McpClient(args.binary, root / "data/app.handy.desktop/ipc/connection.json", native_log)
+                    client = McpClient(args.binary, connection_file, native_log)
                 for activation in client.tool("handy_snapshot")["activations"]:
                     if activation["state"] not in ["stopped", "interrupted"]:
                         client.operation(client.tool("handy_stop", {"requestId": str(uuid.uuid4()),
