@@ -1,7 +1,10 @@
+use crate::dependency_graph::{ExecutionGraph, ReadinessPolicy};
 #[path = "endpoint_bridge.rs"]
 mod endpoint_bridge;
 #[path = "image_catalog_bridge.rs"]
 mod image_catalog_bridge;
+#[path = "readiness_application.rs"]
+mod readiness_application;
 use crate::bindings::{
     binding_error, BindingChangeRequest, BindingOperationRequest, BindingSwitchPreview,
     BindingView, WorktreeBinding, WorktreeEvidence,
@@ -165,6 +168,8 @@ pub struct Operation {
     pub created_at: u64,
     pub service_ids: Vec<String>,
     pub results: Vec<ServiceResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readiness: Vec<crate::readiness_scheduler::NodeResult>,
     pub error: Option<AppError>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     original_intent: Option<OriginalIntent>,
@@ -218,6 +223,8 @@ pub struct Activation {
     observed_service_ids: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     acquired_generations: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    readiness_graph: Option<ExecutionGraph>,
 }
 
 impl Activation {
@@ -268,6 +275,9 @@ struct PendingBinding {
 
 struct Data {
     image_operations: ImageOperations,
+    readiness_locks: std::collections::HashMap<InstanceKey, std::sync::Weak<AsyncMutex<()>>>,
+    readiness_cancellations: BTreeMap<String, tokio::sync::watch::Sender<bool>>,
+    readiness_probe_slots: Arc<tokio::sync::Semaphore>,
     config: Config,
     config_revision: u64,
     definitions: DefinitionDocument,
@@ -432,6 +442,9 @@ impl HandyApplication {
         let app = Arc::new(Self {
             data: Mutex::new(Data {
                 image_operations: ImageOperations::default(),
+                readiness_locks: std::collections::HashMap::new(),
+                readiness_cancellations: BTreeMap::new(),
+                readiness_probe_slots: Arc::new(tokio::sync::Semaphore::new(16)),
                 config: loaded.document.compatibility_view(),
                 config_revision: revision,
                 definitions: loaded.document,
@@ -468,7 +481,11 @@ impl HandyApplication {
         tokio::spawn(async move {
             while let Some(operation) = receiver.recv().await {
                 let Some(app) = weak.upgrade() else { break };
-                app.execute(operation).await;
+                if let Some(graph) = app.graph_for_start(&operation) {
+                    tokio::spawn(app.execute_readiness(operation, graph));
+                } else {
+                    app.execute(operation).await;
+                }
             }
         });
         Ok(app)
@@ -998,6 +1015,10 @@ impl HandyApplication {
                     .ok_or_else(|| AppError::new("INVALID_ARGUMENTS", "Start requires target"))?;
                 let mut ids: Vec<_> = resolve_operation_target(&data.config, target)?;
                 ids.sort();
+                let graph = self.plan_readiness(&data, &data.definitions, target, lab_id, true)?;
+                if let Some(graph) = &graph {
+                    ids = graph.start_order.clone();
+                }
                 if ids.is_empty() {
                     return Err(AppError::new(
                         "EMPTY_TARGET",
@@ -1005,6 +1026,11 @@ impl HandyApplication {
                     ));
                 }
                 for id in &ids {
+                    if graph.as_ref().is_some_and(|graph| {
+                        graph.nodes[id].kind == crate::dependency_graph::NodeKind::Remote
+                    }) {
+                        continue;
+                    }
                     let record = &data.definitions.local.execution[id];
                     if !record.approved() {
                         return Err(AppError::new(
@@ -1036,6 +1062,7 @@ impl HandyApplication {
                     retry_cleanup: false,
                     observed_service_ids: BTreeSet::new(),
                     acquired_generations: BTreeMap::new(),
+                    readiness_graph: graph.clone(),
                 });
                 (ids, Some(id))
             }
@@ -1081,7 +1108,17 @@ impl HandyApplication {
                         return Err(AppError::new("OWNERSHIP_LOST", "This activation predates the current runtime; inspect external services"));
                     }
                     // An earlier queued start can acquire additional members before this release runs.
-                    let ids = if activation.state == "starting" {
+                    let ids = if let Some(graph) = &activation.readiness_graph {
+                        graph
+                            .release_order
+                            .iter()
+                            .filter(|id| {
+                                activation.state == "starting"
+                                    || activation.service_ids.contains(id)
+                            })
+                            .cloned()
+                            .collect()
+                    } else if activation.state == "starting" {
                         data.operations
                             .values()
                             .find(|operation| {
@@ -1134,6 +1171,7 @@ impl HandyApplication {
                 .as_millis() as u64,
             service_ids,
             results: Vec::new(),
+            readiness: Vec::new(),
             error: None,
             original_intent: Some(intent),
             durable_state: None,
@@ -1195,7 +1233,20 @@ impl HandyApplication {
             return Err(error);
         }
         if let Some(activation) = new_activation {
+            if activation.readiness_graph.is_some() {
+                data.readiness_cancellations
+                    .insert(activation.id.clone(), tokio::sync::watch::channel(false).0);
+            }
             data.activations.insert(activation.id.clone(), activation);
+        }
+        if operation.action == Action::Stop {
+            if let Some(sender) = operation
+                .activation_id
+                .as_ref()
+                .and_then(|id| data.readiness_cancellations.get(id))
+            {
+                sender.send_replace(true);
+            }
         }
         data.operations
             .insert(operation.request_id.clone(), operation.clone());
@@ -1309,8 +1360,23 @@ impl HandyApplication {
                 }
             }
         }
+        let release_graph = if operation.action == Action::Stop {
+            operation.activation_id.as_ref().and_then(|id| {
+                self.data
+                    .lock()
+                    .unwrap()
+                    .activations
+                    .get(id)
+                    .and_then(|activation| activation.readiness_graph.clone())
+            })
+        } else {
+            None
+        };
+        let mut protected_prerequisites = BTreeSet::new();
         for id in &operation.service_ids {
             let instance = InstanceKey::new(&operation.lab_id, id);
+            let lifecycle = self.instance_lifecycle_lock(&instance);
+            let _lifecycle = lifecycle.lock().await;
             let command = &config.commands[id];
             let project = &config.projects[&command.project_id];
             let mut acquisition = None;
@@ -1377,12 +1443,20 @@ impl HandyApplication {
                         }
                     }
                 }
+            } else if protected_prerequisites.contains(id) {
+                Err("DEPENDENT_CLEANUP_PENDING: a dependent still requires cleanup".into())
             } else {
                 self.release_service(&operation, &instance, command, project)
                     .await
             };
 
             let succeeded = outcome.is_ok();
+            if !succeeded {
+                if let Some(graph) = &release_graph {
+                    protected_prerequisites
+                        .extend(graph.protected_prerequisites(&BTreeSet::from([id.clone()])));
+                }
+            }
             let (outcome, message) = match outcome {
                 Ok(outcome) => (outcome.into(), None),
                 Err(error) => (
@@ -1570,8 +1644,22 @@ impl HandyApplication {
     }
 
     pub async fn shutdown(&self) {
-        self.data.lock().unwrap().closing = true;
+        let lifecycle_locks = {
+            let mut data = self.data.lock().unwrap();
+            data.closing = true;
+            for sender in data.readiness_cancellations.values() {
+                sender.send_replace(true);
+            }
+            data.readiness_locks
+                .values()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect::<Vec<_>>()
+        };
         let _guard = self.gate.lock().await;
+        let mut lifecycle_guards = Vec::with_capacity(lifecycle_locks.len());
+        for lock in lifecycle_locks {
+            lifecycle_guards.push(lock.lock_owned().await);
+        }
         let config = self.data.lock().unwrap().config.clone();
         self.runtime.shutdown(config).await;
     }
@@ -2088,6 +2176,7 @@ impl HandyApplication {
             created_at: timestamp_millis(),
             service_ids: vec![key.command_id().into()],
             results: Vec::new(),
+            readiness: Vec::new(),
             error: None,
             durable_state: None,
             durable_result_count: None,
@@ -2146,6 +2235,8 @@ impl HandyApplication {
         operation: &mut Operation,
         plan: PendingBinding,
     ) {
+        let lifecycle = self.instance_lifecycle_lock(&plan.key);
+        let _lifecycle = lifecycle.lock().await;
         let id = plan.key.command_id().to_owned();
         let replacement = self.replace_binding_generation(&plan).await;
         let entry = self.runtime.entry_instance(&plan.key);
@@ -3039,7 +3130,8 @@ fn execution_changed(old: &DefinitionDocument, next: &DefinitionDocument, id: &s
     }
     let old_service = old.definitions.services.get(id);
     let next_service = next.definitions.services.get(id);
-    old.local.execution.get(id) != next.local.execution.get(id)
+    old.definitions.readiness.get(id) != next.definitions.readiness.get(id)
+        || old.local.execution.get(id) != next.local.execution.get(id)
         || old_service
             .zip(next_service)
             .is_some_and(|(old_service, next_service)| {

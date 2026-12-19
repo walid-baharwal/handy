@@ -1,0 +1,141 @@
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { Modal } from "../../components/ui";
+import { formatError } from "../../lib/runtime";
+import type { Config, Group } from "../../types";
+import type { GraphPlan, ReadinessNodeResult } from "./types";
+
+export function LaunchPlan({
+  recipe,
+  config,
+  labId,
+  onClose,
+}: {
+  recipe: Group;
+  config: Config;
+  labId: string;
+  onClose: () => void;
+}) {
+  const [plan, setPlan] = useState<GraphPlan>();
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let disposed = false;
+    void invoke<GraphPlan>("preview_launch_plan", {
+      labId,
+      target: { kind: "group", id: recipe.id },
+    }).then(
+      (result) => {
+        if (!disposed) setPlan(result);
+      },
+      (cause: unknown) => {
+        if (!disposed) setError(formatError(cause));
+      },
+    );
+    return () => {
+      disposed = true;
+    };
+  }, [recipe.id, labId]);
+
+  const serviceName = (id: string) => config.commands[id]?.name ?? id;
+  return (
+    <Modal title="Recipe launch plan" subtitle={recipe.name} onClose={onClose} wide>
+      <form onSubmit={(event) => event.preventDefault()}>
+        {error && (
+          <div className="error-banner" role="alert">
+            <span>{error}</span>
+          </div>
+        )}
+        {!plan && !error && <p role="status">Resolving dependencies…</p>}
+        {plan && (
+          <>
+            <div>
+              <strong>Acquisition order · Lab {labId}</strong>
+              <ol>
+                {plan.startOrder.map((id) => {
+                  const node = plan.nodes[id];
+                  return (
+                    <li key={id} className="operation-row">
+                      <strong>{serviceName(id)}</strong>
+                      {node && (
+                        <small>
+                          {node.kind} · instance {node.instanceId}
+                        </small>
+                      )}
+                      {plan.edges
+                        .filter((edge) => edge.serviceId === id)
+                        .map((edge) => (
+                          <small key={edge.prerequisite}>
+                            Waits for {serviceName(edge.prerequisite)} · {edge.condition}
+                          </small>
+                        ))}
+                    </li>
+                  );
+                })}
+              </ol>
+            </div>
+            <div>
+              <strong>Release order</strong>
+              <ol>
+                {plan.releaseOrder.map((id) => (
+                  <li key={id}>{serviceName(id)}</li>
+                ))}
+              </ol>
+            </div>
+          </>
+        )}
+        <div className="modal-actions">
+          <button type="button" onClick={onClose}>
+            Close
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+export function ReadinessResults({
+  results,
+  config,
+}: {
+  results: ReadinessNodeResult[];
+  config: Config;
+}) {
+  const firstFailed = results.find((result) => result.phase === "failed");
+  const name = (id: string) => config.commands[id]?.name ?? id;
+  return (
+    <details className="operation-history" open={Boolean(firstFailed)}>
+      <summary>
+        {firstFailed
+          ? `First failed dependency · ${name(firstFailed.serviceId)}`
+          : "Dependency readiness"}
+      </summary>
+      {results.map((result) => (
+        <div className="operation-row" key={result.instanceId}>
+          <strong>
+            {name(result.serviceId)} · {result.phase}
+          </strong>
+          <small>
+            {result.elapsedMs} ms · instance {result.instanceId}
+          </small>
+          {result.cause && (
+            <small>
+              {result.cause.code}
+              {result.cause.prerequisite
+                ? ` · prerequisite ${name(result.cause.prerequisite)}`
+                : ""}
+            </small>
+          )}
+          {result.evidence && (
+            <>
+              <small>Generation {result.evidence.generationId}</small>
+              {result.evidence.worktreeRevision && (
+                <small>Worktree revision {result.evidence.worktreeRevision}</small>
+              )}
+              {result.evidence.imageId && <small>Image {result.evidence.imageId}</small>}
+            </>
+          )}
+        </div>
+      ))}
+    </details>
+  );
+}

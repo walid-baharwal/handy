@@ -25,6 +25,7 @@ export function GroupsView(
     onAdd: () => void;
     onEdit: (group: Group) => void;
     onDelete: (group: Group) => void;
+    onPlan: (group: Group) => void;
   },
 ) {
   const groups = Object.values(props.config.groups);
@@ -98,6 +99,7 @@ export function GroupsView(
                       <td className="table-actions">
                         <div className="manage-actions">
                           <button onClick={() => props.onEdit(group)}>Configure</button>
+                          <button onClick={() => props.onPlan(group)}>Preview launch</button>
                           <button
                             className="danger-text"
                             disabled={active}
