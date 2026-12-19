@@ -908,6 +908,27 @@ impl Data {
 }
 
 impl HandyApplication {
+    pub fn lab_process_settings(
+        &self,
+        lab_id: &str,
+        service_id: &str,
+    ) -> Result<(Option<LabProcessBinding>, u64), AppError> {
+        let data = self.data.lock().unwrap();
+        data.require_known_lab(lab_id)?;
+        if !data.config.commands.contains_key(service_id) {
+            return Err(AppError::new(
+                "TARGET_NOT_FOUND",
+                "Unknown service definition",
+            ));
+        }
+        let manifest = data.lab_records.manifest(lab_id).map_err(lab_error)?;
+        let mut bindings = data
+            .lab_records
+            .process_bindings(lab_id)
+            .map_err(lab_error)?;
+        Ok((bindings.remove(service_id), manifest.revision))
+    }
+
     /// Desktop-only declaration of the private process data and host ports.
     pub fn configure_lab_process(&self, request: LabProcessBindingRequest) -> Result<(), AppError> {
         if request.expected_session_id != self.changes.session_id {

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../../api";
 import { Modal } from "../../components/ui";
-import { formatError } from "../../lib/runtime";
+import { DEFAULT_LAB_ID, formatError } from "../../lib/runtime";
 import type {
   BindingDraft,
   BindingSwitchPreview,
@@ -11,6 +11,7 @@ import type {
   RuntimeEntry,
 } from "../../types";
 import { DefinitionReview, EditConflict, useDefinitionReview } from "../definitions/review";
+import { LabProcessSettings } from "../labs/process";
 
 interface SwitchRequest {
   preview: BindingSwitchPreview;
@@ -39,6 +40,7 @@ export function BindingPicker({
   const [bindings, setBindings] = useState<ExecutionBinding[]>();
   const [error, setError] = useState("");
   const [editing, setEditing] = useState(false);
+  const [labProcess, setLabProcess] = useState(false);
   const [busy, setBusy] = useState(false);
   const [switchRequest, setSwitchRequest] = useState<SwitchRequest>();
   const canSwitch =
@@ -98,6 +100,18 @@ export function BindingPicker({
     }
   }
 
+  if (labProcess) {
+    return (
+      <LabProcessSettings
+        labId={labId}
+        serviceId={command.id}
+        serviceName={command.name}
+        sessionId={sessionId}
+        worktrees={bindings ?? []}
+        onClose={() => setLabProcess(false)}
+      />
+    );
+  }
   if (editing) {
     return (
       <BindingEditor
@@ -217,6 +231,15 @@ export function BindingPicker({
             </div>
             {!bindings && !error && <p role="status">Loading bindings…</p>}
             {bindings?.length === 0 && <p>No worktree bindings are available for this service.</p>}
+            {labId !== DEFAULT_LAB_ID && (
+              <button
+                type="button"
+                disabled={busy || !bindings}
+                onClick={() => setLabProcess(true)}
+              >
+                Configure lab process
+              </button>
+            )}
             {bindings?.map((binding) => (
               <div className="activation-row" key={binding.id}>
                 <div>
