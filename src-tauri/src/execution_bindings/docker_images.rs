@@ -613,7 +613,7 @@ mod tests {
                 Err(DockerReadError::OutputLimit)
             );
 
-            let fixture = Fixture::new(SOCKET, "exec /usr/bin/sleep 5");
+            let fixture = Fixture::new(SOCKET, "PATH=/usr/bin:/bin; export PATH; exec sleep 5");
             let docker = LocalDockerImages::open_with_deadline(
                 fixture.executable.clone(),
                 fixture.directory.clone(),
