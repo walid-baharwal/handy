@@ -551,6 +551,7 @@ mod tests {
         calls: Mutex<Vec<String>>,
         db_ready_at: Option<Instant>,
         db_probe_entered: Option<Arc<tokio::sync::Notify>>,
+        db_generation_current: Option<Arc<std::sync::atomic::AtomicBool>>,
     }
 
     impl ReadinessBackend for FixtureBackend {
@@ -581,7 +582,14 @@ mod tests {
             _generation: &'a str,
         ) -> ReadinessTask<'a, LifecycleObservation> {
             Box::pin(async move {
-                if node.policy.one_shot {
+                if node.service_id == "db"
+                    && self
+                        .db_generation_current
+                        .as_ref()
+                        .is_some_and(|current| !current.load(std::sync::atomic::Ordering::SeqCst))
+                {
+                    LifecycleObservation::Superseded
+                } else if node.policy.one_shot {
                     LifecycleObservation::ExitedSuccessfully
                 } else {
                     LifecycleObservation::Running
@@ -789,6 +797,58 @@ mod tests {
             "READINESS_CANCELLED"
         );
         assert_eq!(run.acquired, BTreeSet::from(["db".into()]));
+        assert_eq!(*backend.calls.lock().unwrap(), ["start:db"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_successful_probe_cannot_certify_a_replaced_generation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let inventory = BTreeMap::from([
+            (
+                "db".into(),
+                node("db", Vec::new(), Some(ReadinessProbe::Command), false),
+            ),
+            (
+                "api".into(),
+                node(
+                    "api",
+                    vec![DependencyEdge {
+                        service_id: "db".into(),
+                        condition: DependencyCondition::Ready,
+                    }],
+                    None,
+                    false,
+                ),
+            ),
+        ]);
+        let graph = plan_graph(["api".into()], &inventory, &[]).unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let current = Arc::new(AtomicBool::new(true));
+        let backend = Arc::new(FixtureBackend {
+            db_ready_at: Some(Instant::now() + Duration::from_millis(100)),
+            db_probe_entered: Some(entered.clone()),
+            db_generation_current: Some(current.clone()),
+            ..FixtureBackend::default()
+        });
+        let (_sender, cancelled) = watch::channel(false);
+        tokio::spawn(async move {
+            entered.notified().await;
+            current.store(false, Ordering::SeqCst);
+        });
+        let run = execute(
+            &graph,
+            backend.clone(),
+            cancelled,
+            Instant::now() + Duration::from_secs(10),
+            |_| {},
+        )
+        .await;
+        assert_eq!(
+            run.results[0].cause.as_ref().unwrap().code,
+            "GENERATION_SUPERSEDED"
+        );
+        assert_eq!(run.results[1].phase, NodePhase::Blocked);
         assert_eq!(*backend.calls.lock().unwrap(), ["start:db"]);
     }
 
