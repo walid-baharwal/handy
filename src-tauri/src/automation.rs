@@ -7,7 +7,7 @@ use crate::receipt_store::{HistoryCursor, HistoryFilter};
 use crate::runtime::{LogEntry, RuntimeManager};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{hash_map::DefaultHasher, BTreeMap};
+use std::collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -626,4 +626,52 @@ mod tests {
         };
         assert_eq!(status(&snapshot)["data"]["activeAcquisitions"], 1);
     }
+}
+
+pub(super) fn validate_resource_fields(fields: Option<&[String]>) -> Result<(), AppError> {
+    if let Some(fields) = fields {
+        let unique: BTreeSet<_> = fields.iter().collect();
+        if fields.is_empty()
+            || fields.len() > 24
+            || fields.len() != unique.len()
+            || fields
+                .iter()
+                .any(|field| field.is_empty() || field.len() > 64)
+        {
+            return Err(invalid(
+                "Provide up to 24 distinct top-level resource fields",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn resource_reply(
+    app: &HandyApplication,
+    mut payload: Value,
+    fields: Option<&[String]>,
+) -> Result<Value, AppError> {
+    let session = payload
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or(&app.changes.session_id)
+        .to_owned();
+    if let Some(fields) = fields {
+        let object = payload
+            .as_object_mut()
+            .ok_or_else(|| invalid("This resource view does not expose selectable fields"))?;
+        if fields.iter().any(|field| !object.contains_key(field)) {
+            return Err(invalid("Unsupported top-level resource field"));
+        }
+        object.retain(|field, _| {
+            fields.contains(field)
+                || matches!(
+                    field.as_str(),
+                    "labId" | "sessionId" | "configRevision" | "policyRevision" | "runtimeRevision"
+                )
+        });
+    }
+    let mut result = json!({"sessionId": session, "data": payload});
+    app.runtime.environment.project_agent(&mut result);
+    Ok(result)
 }

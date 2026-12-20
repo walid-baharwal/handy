@@ -131,7 +131,16 @@ impl HandyApplication {
         validate_lab(lab_id)?;
         let data = self.data.lock().unwrap();
         data.require_known_lab(lab_id)?;
-        let graph = self.plan_graph_inner(&data, &data.definitions, target, lab_id, true)?;
+        self.launch_plan_details(&data, target, lab_id)
+    }
+
+    pub(super) fn launch_plan_details(
+        &self,
+        data: &Data,
+        target: &TargetRef,
+        lab_id: &str,
+    ) -> Result<LaunchPlanView, AppError> {
+        let graph = self.plan_graph_inner(data, &data.definitions, target, lab_id, true)?;
         let (runtime, change) = self.runtime.view_lab(lab_id, graph.start_order.iter());
         let acquisitions = runtime
             .into_iter()
@@ -381,13 +390,21 @@ impl HandyApplication {
         strict: bool,
     ) -> Result<Option<ExecutionGraph>, AppError> {
         let isolated = data.is_isolated_lab(lab_id);
-        if definitions.definitions.readiness.is_empty() && !isolated {
+        if definitions.definitions.readiness.is_empty()
+            && !isolated
+            && !data.resource_policy.has_limits()
+        {
             return Ok(None);
         }
         let graph = self.plan_graph_inner(data, definitions, target, lab_id, strict)?;
         Ok((isolated
             || graph.nodes.values().any(|node| {
-                node.policy != ReadinessPolicy::default()
+                data.resource_policy
+                    .effective(&InstanceKey::new(lab_id, &node.service_id))
+                    .1
+                    .limits
+                    .is_some()
+                    || node.policy != ReadinessPolicy::default()
                     || data
                         .readiness_turns
                         .contains_key(&InstanceKey::new(lab_id, &node.service_id))

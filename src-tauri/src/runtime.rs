@@ -1,3 +1,7 @@
+#[path = "managed_usage.rs"]
+mod managed_usage;
+pub use managed_usage::ManagedUsage;
+
 #[path = "tcp_owner.rs"]
 mod tcp_owner;
 pub(crate) use tcp_owner::{LISTENER_PROOF_SUPPORTED, LISTENER_PROOF_UNSUPPORTED_MESSAGE};
@@ -54,6 +58,8 @@ pub struct RuntimeEntry {
     pub worktree: Option<WorktreeEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container: Option<ContainerEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied_limits: Option<crate::execution_bindings::docker_lifecycle::DockerLimits>,
     pub status: ProcessStatus,
     pub managed: bool,
     pub cleanup_pending: bool,
@@ -335,6 +341,7 @@ pub struct RuntimeManager {
     pub environment: Arc<Environment>,
     state: Mutex<RuntimeState>,
     logs: Mutex<LogBuffer>,
+    usage: tokio::sync::Mutex<managed_usage::UsageState>,
 }
 
 pub(crate) struct WorktreeReplacementClaim<'a> {
@@ -402,6 +409,7 @@ impl RuntimeManager {
                 config_revision: 1,
                 definitions: BTreeMap::new(),
             }),
+            usage: tokio::sync::Mutex::new(managed_usage::UsageState::default()),
             logs: Mutex::new(LogBuffer {
                 lab_floor: HashMap::new(),
                 entries: VecDeque::new(),
@@ -1504,6 +1512,10 @@ impl RuntimeManager {
         exit_code: Option<i32>,
     ) {
         let container = state.containers.get(key).map(ContainerRuntime::evidence);
+        let applied_limits = state
+            .containers
+            .get(key)
+            .and_then(ContainerRuntime::applied_limits);
         let cleanup = state.cleanup.get(key);
         let running = state.controls.contains_key(key);
         let worktree = state
@@ -1536,6 +1548,7 @@ impl RuntimeManager {
             running || container.is_some() || cleanup.is_some_and(|cleanup| cleanup.owned);
         entry.cleanup_pending = container.is_some() || cleanup.is_some();
         entry.container = container;
+        entry.applied_limits = applied_limits;
         self.changes.notify();
     }
 
@@ -1718,6 +1731,7 @@ fn stopped_entry(key: &InstanceKey) -> RuntimeEntry {
         generation_id: None,
         worktree: None,
         container: None,
+        applied_limits: None,
         health: "unknown".into(),
         status: ProcessStatus::Stopped,
         managed: false,

@@ -3,8 +3,8 @@ use super::{
 };
 use crate::execution_bindings::docker_images::LocalDockerImages;
 use crate::execution_bindings::docker_lifecycle::{
-    ContainerClaim, DockerLifecycle, DockerObservation, LaunchFailure, PendingContainerClaim,
-    PreparedImage,
+    ContainerClaim, DockerLifecycle, DockerLimits, DockerObservation, LaunchFailure,
+    LifecycleError, PendingContainerClaim, PreparedImage,
 };
 use crate::lab_isolation::lab_records::{LabError, LabRecords, DEFAULT_LAB};
 use crate::lab_isolation::lab_resources::{
@@ -59,6 +59,25 @@ struct ContainerTails {
 }
 
 impl ContainerRuntime {
+    pub(super) fn applied_limits(&self) -> Option<DockerLimits> {
+        let limits = self.settings.prepared.limits();
+        (self.verified && !limits.is_empty()).then_some(limits)
+    }
+
+    pub(super) async fn sample_stats(&self) -> Option<(String, Vec<u8>)> {
+        let Authority::Verified(claim) = &self.authority else {
+            return None;
+        };
+        if !self.verified {
+            return None;
+        }
+        let stats = DockerLifecycle::new(&self.settings.docker)
+            .stats(claim)
+            .await
+            .ok()?;
+        Some((claim.runtime_id().to_owned(), stats))
+    }
+
     pub(super) fn evidence(&self) -> ContainerEvidence {
         let runtime_id = match &self.authority {
             Authority::Verified(claim) => Some(claim.runtime_id().to_owned()),
@@ -283,8 +302,11 @@ impl RuntimeManager {
                     Err("DOCKER_RESOURCE_UNCONFIRMED: the live container claim could not be checkpointed durably".into())
                 }
             }
-            Err(LaunchFailure::Safe(_)) => {
+            Err(LaunchFailure::Safe(error)) => {
                 self.set_status(&mut state, key, None, ProcessStatus::Failed, None);
+                if error == LifecycleError::LimitsUnsupported {
+                    return Err("RESOURCE_LIMIT_UNSUPPORTED: Docker could not apply and verify the requested hard limits".into());
+                }
                 Err("DOCKER_START_FAILED: the verified container could not be started".into())
             }
             Err(LaunchFailure::Unconfirmed { pending, .. }) => {

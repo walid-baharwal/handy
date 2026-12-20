@@ -18,6 +18,7 @@ const PULL_DEADLINE: Duration = Duration::from_secs(45);
 pub enum LifecycleError {
     InvalidIdentity,
     InvalidLogLimit,
+    LimitsUnsupported,
     StaleGeneration,
     IdentityMismatch,
     ExitedBeforeAcknowledgement,
@@ -38,6 +39,19 @@ impl From<DockerReadError> for LifecycleError {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DockerLimits {
+    pub(crate) cpu_millicores: Option<u64>,
+    pub(crate) memory_bytes: Option<u64>,
+}
+
+impl DockerLimits {
+    pub(crate) fn is_empty(self) -> bool {
+        self.cpu_millicores.is_none() && self.memory_bytes.is_none()
+    }
+}
+
 /// Produced only by preflight against the caller's explicitly selected image.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedImage {
@@ -45,6 +59,7 @@ pub struct PreparedImage {
     platform: String,
     backend_session_id: u64,
     compose: Option<ComposeIdentity>,
+    limits: DockerLimits,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,6 +75,24 @@ impl PreparedImage {
 
     pub fn platform(&self) -> &str {
         &self.platform
+    }
+
+    pub(crate) fn limits(&self) -> DockerLimits {
+        self.limits
+    }
+
+    pub(crate) fn with_limits(mut self, limits: DockerLimits) -> Result<Self, LifecycleError> {
+        if limits
+            .cpu_millicores
+            .is_some_and(|cpu| cpu < 10 || cpu > i64::MAX as u64 / 1_000_000)
+            || limits
+                .memory_bytes
+                .is_some_and(|memory| !(6 * 1024 * 1024..=i64::MAX as u64).contains(&memory))
+        {
+            return Err(LifecycleError::LimitsUnsupported);
+        }
+        self.limits = limits;
+        Ok(self)
     }
 }
 
@@ -217,6 +250,7 @@ impl<'a> DockerLifecycle<'a> {
             platform: image.platform,
             backend_session_id: self.docker.session_id(),
             compose: None,
+            limits: DockerLimits::default(),
         })
     }
 
@@ -281,6 +315,14 @@ impl<'a> DockerLifecycle<'a> {
         self.check_image(&image)
             .await
             .map_err(LaunchFailure::Safe)?;
+        self.require_limit_support(image.limits)
+            .await
+            .map_err(LaunchFailure::Safe)?;
+        let cpu_arg = image
+            .limits
+            .cpu_millicores
+            .map(|cpu| format!("{}.{:03}", cpu / 1000, cpu % 1000));
+        let memory_arg = image.limits.memory_bytes.map(|bytes| bytes.to_string());
         let name = format!("handy-{generation}");
         let instance_label = format!("{INSTANCE_LABEL}={instance}");
         let generation_label = format!("{GENERATION_LABEL}={generation}");
@@ -306,12 +348,22 @@ impl<'a> DockerLifecycle<'a> {
         if let Some(labels) = &compose_labels {
             args.extend(["--label", labels[0].as_str(), "--label", labels[1].as_str()]);
         }
+        if let Some(cpu) = &cpu_arg {
+            args.extend(["--cpus", cpu]);
+        }
+        if let Some(memory) = &memory_arg {
+            args.extend(["--memory", memory]);
+        }
         args.extend(["--", image.id.as_str()]);
         let output = self.docker.run(&args).await;
         let output = match output {
             Ok(output) => output,
             Err(DockerReadError::LaunchFailed) => {
-                return Err(LaunchFailure::Safe(DockerReadError::LaunchFailed.into()))
+                return Err(LaunchFailure::Safe(if image.limits.is_empty() {
+                    DockerReadError::LaunchFailed.into()
+                } else {
+                    LifecycleError::LimitsUnsupported
+                }))
             }
             Err(error) => return Err(unconfirmed(error.into(), generation, None)),
         };
@@ -332,10 +384,17 @@ impl<'a> DockerLifecycle<'a> {
             generation: generation.into(),
             image,
         };
-        let observed = match self.observe(&claim).await {
-            Ok(observed) => observed,
+        let inspected = match self.inspect_claim(&claim).await {
+            Ok(inspected) => inspected,
             Err(error) => return Err(unconfirmed(error, generation, Some(claim))),
         };
+        if !inspected.has_limits(claim.image.limits) {
+            if let Err(error) = self.stop(&claim).await {
+                return Err(unconfirmed(error, generation, Some(claim)));
+            }
+            return Err(LaunchFailure::Safe(LifecycleError::LimitsUnsupported));
+        }
+        let observed = observation(inspected.state);
         if matches!(observed, DockerObservation::Running)
             || (allow_exit && matches!(observed, DockerObservation::Exited(_)))
         {
@@ -358,14 +417,11 @@ impl<'a> DockerLifecycle<'a> {
         &self,
         claim: &ContainerClaim,
     ) -> Result<DockerObservation, LifecycleError> {
-        let state = self.inspect_claim(claim).await?.state;
-        Ok(
-            match (state.running, state.status.as_deref(), state.exit_code) {
-                (true, _, _) => DockerObservation::Running,
-                (false, Some("exited"), Some(code)) => DockerObservation::Exited(code),
-                _ => DockerObservation::NotRunning,
-            },
-        )
+        let inspected = self.inspect_claim(claim).await?;
+        if !inspected.has_limits(claim.image.limits) {
+            return Err(LifecycleError::LimitsUnsupported);
+        }
+        Ok(observation(inspected.state))
     }
 
     /// Private output. The caller must redact it before publishing or storing it.
@@ -434,8 +490,13 @@ impl<'a> DockerLifecycle<'a> {
             }
             self.inspect_claim(&previous).await?;
             self.check_image(&previous.image).await?;
-            self.prepare(inputs.selection, inputs.cache, inputs.local_builds)
-                .await
+            let mut selected = self
+                .prepare(inputs.selection, inputs.cache, inputs.local_builds)
+                .await?
+                .with_limits(previous.image.limits)?;
+            selected.compose = previous.image.compose.clone();
+            self.require_limit_support(selected.limits).await?;
+            Ok(selected)
         }
         .await;
         let replacement = match preparation {
@@ -471,6 +532,52 @@ impl<'a> DockerLifecycle<'a> {
                 }),
             },
         }
+    }
+
+    pub(crate) async fn require_limit_support(
+        &self,
+        limits: DockerLimits,
+    ) -> Result<(), LifecycleError> {
+        if limits.is_empty() {
+            return Ok(());
+        }
+        let output = self
+            .docker
+            .run(&["info", "--format", "{{json .}}"])
+            .await
+            .map_err(|_| LifecycleError::LimitsUnsupported)?;
+        let info: LimitSupport =
+            serde_json::from_slice(&output).map_err(|_| LifecycleError::LimitsUnsupported)?;
+        if info.os_type == "linux"
+            && (limits.cpu_millicores.is_none() || info.cpu_cfs_quota)
+            && (limits.memory_bytes.is_none() || info.memory_limit)
+        {
+            Ok(())
+        } else {
+            Err(LifecycleError::LimitsUnsupported)
+        }
+    }
+
+    pub(crate) async fn stats(&self, claim: &ContainerClaim) -> Result<Vec<u8>, LifecycleError> {
+        if self.observe(claim).await? != DockerObservation::Running {
+            return Err(LifecycleError::StaleGeneration);
+        }
+        let data = self
+            .docker
+            .run(&[
+                "stats",
+                "--no-stream",
+                "--no-trunc",
+                "--format",
+                "{{json .}}",
+                "--",
+                &claim.id,
+            ])
+            .await?;
+        if self.observe(claim).await? != DockerObservation::Running {
+            return Err(LifecycleError::StaleGeneration);
+        }
+        Ok(data)
     }
 
     async fn check_image(&self, expected: &PreparedImage) -> Result<(), LifecycleError> {
@@ -566,6 +673,47 @@ struct ContainerInfo {
     image: String,
     config: ContainerConfig,
     state: ContainerState,
+    host_config: Option<ContainerHostConfig>,
+}
+
+impl ContainerInfo {
+    fn has_limits(&self, limits: DockerLimits) -> bool {
+        limits.is_empty()
+            || self.host_config.as_ref().is_some_and(|config| {
+                limits
+                    .cpu_millicores
+                    .is_none_or(|cpu| config.nano_cpus == Some(cpu * 1_000_000))
+                    && limits
+                        .memory_bytes
+                        .is_none_or(|memory| config.memory == Some(memory))
+            })
+    }
+}
+
+#[derive(Deserialize)]
+struct LimitSupport {
+    #[serde(rename = "OSType")]
+    os_type: String,
+    #[serde(rename = "CpuCfsQuota", alias = "CPUCfsQuota", default)]
+    cpu_cfs_quota: bool,
+    #[serde(rename = "MemoryLimit", default)]
+    memory_limit: bool,
+}
+
+#[derive(Deserialize)]
+struct ContainerHostConfig {
+    #[serde(rename = "NanoCpus")]
+    nano_cpus: Option<u64>,
+    #[serde(rename = "Memory")]
+    memory: Option<u64>,
+}
+
+fn observation(state: ContainerState) -> DockerObservation {
+    match (state.running, state.status.as_deref(), state.exit_code) {
+        (true, _, _) => DockerObservation::Running,
+        (false, Some("exited"), Some(code)) => DockerObservation::Exited(code),
+        _ => DockerObservation::NotRunning,
+    }
 }
 
 #[derive(Deserialize)]
@@ -741,6 +889,8 @@ mod tests {
         let prepared = lifecycle
             .prepare_compose(&plan, false, &SelectorCache::new(&images))
             .await
+            .unwrap()
+            .with_limits(fixture_limits())
             .unwrap();
         let claim = lifecycle
             .launch("compose-api", FIRST, prepared)
@@ -751,6 +901,7 @@ mod tests {
             call.starts_with(&["container".into(), "run".into()])
                 && call.contains(&"io.handy.compose-project=handy-fixture".into())
                 && call.contains(&"io.handy.compose-service=api".into())
+                && includes_fixture_limits(call)
         }));
         lifecycle.stop(&claim).await.unwrap();
     }
@@ -795,7 +946,20 @@ mod tests {
     async fn switch_rolls_back_only_confirmed_failed_launch_and_only_exact_target() {
         let (fixture, docker) = Fixture::new("exits").await;
         let lifecycle = DockerLifecycle::new(&docker);
-        let previous = launch_first(&lifecycle, &docker).await;
+        let original = [docker.inspect(OLD).await.unwrap()];
+        let previous = lifecycle
+            .launch(
+                "service",
+                FIRST,
+                lifecycle
+                    .prepare(local(OLD), &SelectorCache::new(&original), &[])
+                    .await
+                    .unwrap()
+                    .with_limits(fixture_limits())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         let old_id = previous.runtime_id().to_owned();
         let available = [docker.inspect(NEW).await.unwrap()];
         let cache = SelectorCache::new(&available);
@@ -826,6 +990,14 @@ mod tests {
         assert_eq!(restored.generation(), ROLLBACK);
         assert_eq!(restored.image_id(), OLD);
         let calls = fixture.calls();
+        let launches = calls
+            .iter()
+            .filter(|call| call.starts_with(&["container".into(), "run".into()]))
+            .collect::<Vec<_>>();
+        assert_eq!(launches.len(), 3);
+        assert!(launches
+            .into_iter()
+            .all(|call| includes_fixture_limits(call)));
         let stopped = calls
             .iter()
             .filter(|call| call.starts_with(&["container".into(), "stop".into()]))
@@ -839,6 +1011,77 @@ mod tests {
         assert!(calls[..first_stop]
             .iter()
             .any(|call| call == &["image", "inspect", "--", NEW]));
+    }
+
+    fn fixture_limits() -> DockerLimits {
+        DockerLimits {
+            cpu_millicores: Some(525),
+            memory_bytes: Some(64 * 1024 * 1024),
+        }
+    }
+
+    fn includes_fixture_limits(command: &[String]) -> bool {
+        command
+            .windows(2)
+            .any(|args| args[0] == "--cpus" && args[1] == "0.525")
+            && command
+                .windows(2)
+                .any(|args| args[0] == "--memory" && args[1] == "67108864")
+    }
+
+    #[tokio::test]
+    async fn unsupported_or_unapplied_limits_leave_no_running_claim() {
+        for mode in ["unsupported_limits", "unapplied_limits"] {
+            let (fixture, docker) = Fixture::new(mode).await;
+            let lifecycle = DockerLifecycle::new(&docker);
+            let images = [docker.inspect(OLD).await.unwrap()];
+            let selected = lifecycle
+                .prepare(local(OLD), &SelectorCache::new(&images), &[])
+                .await
+                .unwrap()
+                .with_limits(fixture_limits())
+                .unwrap();
+            let result = lifecycle.launch("limited", FIRST, selected).await;
+            assert_eq!(
+                result,
+                Err(LaunchFailure::Safe(LifecycleError::LimitsUnsupported))
+            );
+            let calls = fixture.calls();
+            assert_eq!(
+                calls
+                    .iter()
+                    .any(|call| call.starts_with(&["container".into(), "run".into()])),
+                mode == "unapplied_limits",
+            );
+            assert_eq!(
+                calls
+                    .iter()
+                    .any(|call| call.starts_with(&["container".into(), "rm".into()])),
+                mode == "unapplied_limits",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn one_shot_uses_the_selected_limits() {
+        let (fixture, docker) = Fixture::new("one_shot_success").await;
+        let lifecycle = DockerLifecycle::new(&docker);
+        let images = [docker.inspect(OLD).await.unwrap()];
+        let selected = lifecycle
+            .prepare(local(OLD), &SelectorCache::new(&images), &[])
+            .await
+            .unwrap()
+            .with_limits(fixture_limits())
+            .unwrap();
+        let (_, observation) = lifecycle
+            .launch_one_shot("limited", FIRST, selected)
+            .await
+            .unwrap();
+        assert_eq!(observation, DockerObservation::Exited(0));
+        assert!(fixture
+            .calls()
+            .iter()
+            .any(|call| includes_fixture_limits(call)));
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
-import { NavButton } from "./components/ui";
+import { Modal, NavButton } from "./components/ui";
 import { BindingPicker } from "./features/bindings";
 import { TrustReview } from "./features/definitions/trust";
 import { EndpointSettings } from "./features/execution/endpoints";
@@ -11,6 +11,10 @@ import { ProjectEditor, ProjectsView } from "./features/projects";
 import { LaunchPlan, ReadinessResults } from "./features/readiness/plan";
 import { ReadinessSettings } from "./features/readiness/settings";
 import { RunningView } from "./features/running";
+import { ResourcesView } from "./features/resources";
+import { resources } from "./features/resources/api";
+import { Estimate, LaunchEstimate } from "./features/resources/plan";
+import type { ResourcePlan } from "./features/resources/types";
 import { LabSettings } from "./features/labs/settings";
 import type { LabRecord } from "./features/labs/types";
 import { ExportPortable, ImportPortable } from "./features/portability";
@@ -38,7 +42,7 @@ import type {
   TargetRef,
 } from "./types";
 
-type View = "projects" | "groups" | "running";
+type View = "projects" | "groups" | "running" | "resources";
 
 const emptyConfig: Config = {
   schemaVersion: 1,
@@ -54,6 +58,16 @@ function operationInProgress(operation: Operation) {
 
 export default function App() {
   const [view, setView] = useState<View>("projects");
+  const [estimatedTarget, setEstimatedTarget] = useState<TargetRef | null>(null);
+  const [launchWarnings, setLaunchWarnings] = useState<{ target: TargetRef; plan: ResourcePlan }[]>(
+    [],
+  );
+  const launchWarning = launchWarnings[0];
+  function dismissLaunchWarning() {
+    setLaunchWarnings((warnings) => warnings.slice(1));
+  }
+  const pendingEstimates = useRef(new Set<string>());
+  const [runtimeRevision, setRuntimeRevision] = useState(0);
   const [labId, setLabId] = useState(DEFAULT_LAB_ID);
   const labRef = useRef(DEFAULT_LAB_ID);
   const [labs, setLabs] = useState<LabRecord[]>([]);
@@ -97,6 +111,8 @@ export default function App() {
     if (id === labRef.current) return;
     labRef.current = id;
     setLoading(true);
+    setEstimatedTarget(null);
+    setLaunchWarnings([]);
     setError("");
     setLogs([]);
     setRuntime([]);
@@ -140,6 +156,7 @@ export default function App() {
         }
         setSessionId(snapshot.sessionId);
         setConfigRevision(snapshot.configRevision);
+        setRuntimeRevision(snapshot.revision);
         if (snapshot.labs) setLabs(snapshot.labs);
         setConfig(snapshot.config);
         setDesktopExecutions(snapshot.desktopExecutions ?? {});
@@ -235,12 +252,36 @@ export default function App() {
     setError(formatError(value));
   }
 
-  async function run(target: TargetRef) {
+  async function start(target: TargetRef) {
     setError("");
     try {
       await api.start(target, sessionId, labId);
     } catch (cause) {
       showError(cause);
+    }
+  }
+
+  async function run(target: TargetRef) {
+    const key = JSON.stringify([labId, target.kind, target.id]);
+    if (pendingEstimates.current.has(key)) return;
+    pendingEstimates.current.add(key);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const estimate = await Promise.race([
+        resources.plan(labId, target).catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(resolve, 1200);
+        }),
+      ]);
+      if (labRef.current !== labId) return;
+      if (estimate?.status === "insufficient") {
+        setLaunchWarnings((warnings) => [...warnings, { target, plan: estimate }]);
+      } else {
+        await start(target);
+      }
+    } finally {
+      clearTimeout(timer);
+      pendingEstimates.current.delete(key);
     }
   }
 
@@ -314,6 +355,12 @@ export default function App() {
             icon="03"
             label="Console"
             badge={runningCount || undefined}
+          />
+          <NavButton
+            active={view === "resources"}
+            onClick={() => setView("resources")}
+            icon="04"
+            label="Resources"
           />
         </nav>
         <div className="sidebar-foot">
@@ -542,6 +589,7 @@ export default function App() {
             onDelete={removeProject}
             onExport={(project) => setExportTarget({ kind: "project", id: project.id })}
             onRun={run}
+            onEstimate={setEstimatedTarget}
             onStop={stop}
             pendingTrust={pendingTrust}
             unresolvedServices={unresolvedServices}
@@ -575,7 +623,17 @@ export default function App() {
             onImport={() => setImportingPortable(true)}
             onPlan={setPlannedRecipe}
             onRun={run}
+            onEstimate={setEstimatedTarget}
             onStop={stop}
+          />
+        ) : view === "resources" ? (
+          <ResourcesView
+            key={labId}
+            labId={labId}
+            config={config}
+            configRevision={configRevision}
+            runtimeRevision={runtimeRevision}
+            runtime={runtimeByInstance}
           />
         ) : (
           <RunningView
@@ -587,6 +645,7 @@ export default function App() {
             selected={selectedLog}
             onSelect={setSelectedLog}
             onRun={run}
+            onEstimate={setEstimatedTarget}
             onStop={stop}
             onClear={() => {
               void api
@@ -755,6 +814,51 @@ export default function App() {
           configRevision={configRevision}
           onClose={() => setIntegrationSettings(false)}
         />
+      )}
+      {estimatedTarget && (
+        <LaunchEstimate
+          target={estimatedTarget}
+          labId={labId}
+          config={config}
+          configRevision={configRevision}
+          runtimeRevision={runtimeRevision}
+          onClose={() => setEstimatedTarget(null)}
+        />
+      )}
+      {launchWarning && (
+        <Modal
+          title="Launch may exceed available resources"
+          subtitle={`Lab ${labId}`}
+          onClose={dismissLaunchWarning}
+        >
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              const { target } = launchWarning;
+              dismissLaunchWarning();
+              void start(target);
+            }}
+          >
+            <Estimate plan={launchWarning.plan} config={config} compact />
+            <div className="modal-actions">
+              <button type="button" onClick={dismissLaunchWarning}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  dismissLaunchWarning();
+                  setView("resources");
+                }}
+              >
+                Adjust settings
+              </button>
+              <button type="submit" className="primary">
+                Start anyway
+              </button>
+            </div>
+          </form>
+        </Modal>
       )}
     </div>
   );

@@ -90,9 +90,17 @@ class NativeUI:
 
     def fill(self, label, value, index=0, exact=True):
         def find_entry():
-            entries = [node for node in descendants(self.app)
-                       if node.get_role() == Atspi.Role.ENTRY
-                       and (node.get_name() == label if exact else label in node.get_name())]
+            entries = []
+            for node in descendants(self.app):
+                try:
+                    if (node.get_role() in (Atspi.Role.ENTRY, Atspi.Role.TEXT)
+                            and node.get_state_set().contains(Atspi.StateType.EDITABLE)):
+                        name = node.get_name() or ""
+                        matches = name == label if exact else label in name
+                        if matches:
+                            entries.append(node)
+                except GLib.Error:
+                    continue
             return entries[index] if len(entries) > index else None
         entry = wait_for(label, find_entry)
         entry.get_component_iface().scroll_to(Atspi.ScrollType.ANYWHERE)
@@ -283,7 +291,7 @@ def run(args):
                            "print(os.environ['HANDY_SMOKE_SECRET'], flush=True)\n"
                            "while True: time.sleep(1)\n")
         ui.click("Add a stack")
-        ui.fill("Project folder", str(lab), exact=False)
+        ui.fill("Project folder", str(lab))
         ui.fill("Project name", "Packaged smoke lab")
         services = ["API fixture", "Shared fixture", "Worker fixture"]
         for index, name in enumerate(services):

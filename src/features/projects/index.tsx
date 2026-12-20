@@ -119,6 +119,12 @@ export function ProjectsView(
                           <button onClick={() => props.onEdit(project)}>Configure</button>
                           <button onClick={() => props.onExport(project)}>Export project</button>
                           <button
+                            type="button"
+                            onClick={() => props.onEstimate({ kind: "project", id: project.id })}
+                          >
+                            Estimate
+                          </button>
+                          <button
                             className="danger-text"
                             disabled={canStopStack}
                             title={canStopStack ? "Stop this stack before removing it" : undefined}
@@ -197,6 +203,14 @@ export function ProjectsView(
                               </button>
                               <button onClick={() => props.onBindings(command.id)}>Bindings</button>
                               <button onClick={() => props.onVersions(command.id)}>Versions</button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  props.onEstimate({ kind: "command", id: command.id })
+                                }
+                              >
+                                Estimate
+                              </button>
                               <button onClick={() => props.onReadiness(command.id)}>
                                 Readiness
                               </button>
@@ -391,6 +405,7 @@ export function ProjectEditor({
           Project folder
           <div className="folder-field">
             <input
+              aria-label="Project folder"
               required
               value={baseDir}
               onChange={(event) => setBaseDir(event.target.value)}

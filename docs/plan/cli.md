@@ -137,3 +137,9 @@ saved integration receipt contains operation statuses, sanitized scope and versi
 evidence. Migrated scenarios also require evidence from an explicit successful
 rollback check of the previous fixture data and artifact. The check never migrates,
 restores, provisions or stops services.
+
+## Resource management
+
+`handy resources status|usage|policy|storage` selects one lab with `--lab ID`. Use `--engine-service ID` with storage to include an explicitly selected approved local Docker engine. Use `resources plan` with exactly one of `--project ID`, `--recipe ID` or `--service ID`. Resource reads accept `--fields FIELD,...` for top-level data fields and retain scope and revision metadata.
+
+`handy resources preview (--file PATH | --stdin)` reviews a local policy batch. `handy resources apply --preview ID --session ID --config-revision N --policy-revision N --request-id UUID` applies that review. Both commands require **Allow definition edits**. An exact retry returns the original result. The [agent guide](../agent-guide.md#inspect-and-review-resource-budgets) shows the batch schema, command examples and matching MCP tools.

@@ -16,6 +16,7 @@ use crate::execution_bindings::registry_discovery::ImageDiscoverRequest;
 use crate::instance::DEFAULT_LAB_ID;
 use crate::lab_isolation::lab_records::LabCreateRequest;
 use crate::portable::{PortableExportRequest, PortableImportRequest};
+use crate::resource_policy::{ResourceApplyRequest, ResourcePreviewRequest};
 use rmcp::{
     model::*,
     service::{RequestContext, RoleServer},
@@ -127,6 +128,29 @@ struct LaunchPlanArgs {
 struct ActivationReadinessArgs {
     activation_id: String,
     lab_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ResourceReadArgs {
+    lab_id: Option<String>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ResourcePlanArgs {
+    target: TargetRef,
+    lab_id: Option<String>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ResourceStorageArgs {
+    lab_id: Option<String>,
+    engine_service_id: Option<String>,
+    fields: Option<Vec<String>>,
 }
 
 impl HandyMcp {
@@ -333,6 +357,59 @@ impl HandyMcp {
                             })?;
                     self.app.runtime.environment.project_agent(&mut result);
                     result
+                }
+                "handy_resources_status" | "handy_resources_usage" | "handy_resources_policy" => {
+                    let query: ResourceReadArgs = typed_input(arguments)?;
+                    automation::validate_resource_fields(query.fields.as_deref())?;
+                    let lab = query.lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID);
+                    let payload = match name {
+                        "handy_resources_status" => {
+                            typed_result(self.app.resource_status(lab).await?)?
+                        }
+                        "handy_resources_usage" => {
+                            typed_result(self.app.resource_usage(lab).await?)?
+                        }
+                        "handy_resources_policy" => typed_result(self.app.resource_policy(lab)?)?,
+                        _ => unreachable!(),
+                    };
+                    self.access.with_authorized(&self.generation, || Ok(()))?;
+                    automation::resource_reply(&self.app, payload, query.fields.as_deref())?
+                }
+                "handy_resources_storage" => {
+                    let query: ResourceStorageArgs = typed_input(arguments)?;
+                    automation::validate_resource_fields(query.fields.as_deref())?;
+                    let lab = query.lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID);
+                    let mut payload = typed_result(
+                        self.app
+                            .resource_storage(lab, query.engine_service_id.as_deref())
+                            .await?,
+                    )?;
+                    payload["labId"] = json!(lab);
+                    self.access.with_authorized(&self.generation, || Ok(()))?;
+                    automation::resource_reply(&self.app, payload, query.fields.as_deref())?
+                }
+                "handy_resources_plan" => {
+                    let query: ResourcePlanArgs = typed_input(arguments)?;
+                    automation::validate_resource_fields(query.fields.as_deref())?;
+                    let lab = query.lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID);
+                    let payload = typed_result(self.app.resource_plan(lab, &query.target).await?)?;
+                    self.access.with_authorized(&self.generation, || Ok(()))?;
+                    automation::resource_reply(&self.app, payload, query.fields.as_deref())?
+                }
+                "handy_resources_preview" => {
+                    let preview = self.access.with_definition_edits(&self.generation, || {
+                        let request: ResourcePreviewRequest = typed_input(arguments)?;
+                        self.app
+                            .preview_resource_policy(request, self.actor.clone())
+                    })?;
+                    automation::resource_reply(&self.app, typed_result(preview)?, None)?
+                }
+                "handy_resources_apply" => {
+                    let applied = self.access.with_definition_edits(&self.generation, || {
+                        let request: ResourceApplyRequest = typed_input(arguments)?;
+                        self.app.apply_resource_policy(request, self.actor.clone())
+                    })?;
+                    automation::resource_reply(&self.app, typed_result(applied)?, None)?
                 }
                 "handy_launch_plan" => {
                     let options: LaunchPlanArgs = typed_input(arguments)?;
@@ -762,6 +839,49 @@ pub fn tools() -> Vec<Tool> {
             "credentialRefs":{"type":"array","maxItems":0}
         },"required":["commit","context","dockerfile","platform","network","memoryBytes","cpuCount","useCache"],"additionalProperties":false}
     },"required":["labId","serviceId","bindingId","expectedSessionId","recipe"],"additionalProperties":false});
+    let resource_fields = json!({"type":"array","items":{"type":"string","minLength":1,"maxLength":64},"minItems":1,"maxItems":24,"uniqueItems":true});
+    let resource_read = json!({"type":"object","properties":{"labId":{"type":"string"},"fields": resource_fields.clone()},"additionalProperties":false});
+    let resource_storage = json!({"type":"object","properties":{"labId":{"type":"string"},"engineServiceId":{"type":"string"},"fields":resource_fields.clone()},"additionalProperties":false});
+    let resource_plan = json!({"type":"object","properties":{"labId":{"type":"string"},"target":target.clone(),"fields":resource_fields},"required":["target"],"additionalProperties":false});
+    let resource_request = json!({
+        "type":["object","null"],"properties":{
+            "cpuMillis":{"type":"integer","minimum":0},
+            "memoryBytes":{"type":"integer","minimum":0},
+            "diskBytes":{"type":["integer","null"],"minimum":0},
+            "gpu":{"type":["object","null"],"properties":{
+                "deviceId":{"type":"string"},"vramBytes":{"type":"integer","minimum":1}
+            },"required":["deviceId","vramBytes"],"additionalProperties":false}
+        },"required":["cpuMillis","memoryBytes"],"additionalProperties":false
+    });
+    let resource_limits = json!({
+        "type":["object","null"],"properties":{
+            "cpuMillis":{"type":["integer","null"],"minimum":1},
+            "memoryBytes":{"type":["integer","null"],"minimum":6291456}
+        },"additionalProperties":false
+    });
+    let resource_preview = json!({"type":"object","properties":{
+        "labId":{"type":"string"},
+        "expectedConfigRevision":{"type":"integer","minimum":0},
+        "expectedPolicyRevision":{"type":"integer","minimum":0},
+        "changes":{"type":"array","maxItems":256,"items":{"type":"object","properties":{
+            "serviceId":{"type":"string"},
+            "scope":{"enum":["service","lab"]},
+            "request":resource_request,
+            "limits":resource_limits
+        },"required":["serviceId","scope"],"additionalProperties":false}},
+        "reserve":{"type":["object","null"],"properties":{
+            "cpuPercent":{"type":"integer","minimum":0,"maximum":100},
+            "memoryPercent":{"type":"integer","minimum":0,"maximum":100},
+            "diskBytes":{"type":"integer","minimum":0}
+        },"required":["cpuPercent","memoryPercent","diskBytes"],"additionalProperties":false}
+    },"required":["labId","expectedConfigRevision","expectedPolicyRevision","changes"],"additionalProperties":false});
+    let resource_apply = json!({"type":"object","properties":{
+        "previewId":{"type":"string","format":"uuid"},
+        "expectedSessionId":{"type":"string","format":"uuid"},
+        "expectedConfigRevision":{"type":"integer","minimum":0},
+        "expectedPolicyRevision":{"type":"integer","minimum":0},
+        "requestId":{"type":"string","format":"uuid"}
+    },"required":["previewId","expectedSessionId","expectedConfigRevision","expectedPolicyRevision","requestId"],"additionalProperties":false});
     let portable_export = json!({"type":"object","properties":{
         "target":{"type":"object","properties":{
             "kind":{"type":"string","enum":["recipe","project"]},"id":{"type":"string"}
@@ -795,6 +915,13 @@ pub fn tools() -> Vec<Tool> {
         ("handy_binding_preview", "Preview a worktree switch or restart and report ownership or preflight blockers. Does not stop or launch any service.", binding_preview, true),
         ("handy_restart", "Restart exactly one managed instance with its selected binding and return a durable receipt.", binding_mutation(false), false),
         ("handy_switch", "Apply a previewed worktree binding switch to one managed instance and return a durable receipt.", binding_mutation(true), false),
+        ("handy_resources_status", "Read timestamped host headroom and the local reserve for one lab.", resource_read.clone(), true),
+        ("handy_resources_usage", "Read bounded measurements for verified managed generations in one lab.", resource_read.clone(), true),
+        ("handy_resources_plan", "Forecast additional demand for one target in one lab without starting it.", resource_plan, true),
+        ("handy_resources_policy", "Read resource policy and revisions for one lab.", resource_read.clone(), true),
+        ("handy_resources_preview", "Review an exact batch of resource policy changes. Requires Allow definition edits.", resource_preview, true),
+        ("handy_resources_apply", "Apply a reviewed resource policy batch with the original revisions and request UUID. Requires Allow definition edits.", resource_apply, false),
+        ("handy_resources_storage", "Inspect profile storage and retention. Request an approved local engine for one service explicitly with engineServiceId.", resource_storage, true),
         ("handy_recipe_export", "Export the allowed fields of a recipe or project into a portable bundle. Returns omissions and binding requirements.", portable_export, true),
         ("handy_recipe_import_preview", "Validate a portable bundle and preview new identities or explicit compatible reuse. Requires Allow definition edits.", portable_import, true),
         ("handy_recipe_import_apply", "Apply a reviewed import with the original session, revision and request key. Imported execution requires local approval.", apply.clone(), false),
@@ -824,7 +951,7 @@ pub fn tools() -> Vec<Tool> {
         },"additionalProperties":false}), true),
     ].into_iter().map(|(name, description, schema, read_only)| {
         Tool::new(name, description, Arc::new(schema.as_object().unwrap().clone()))
-            .with_annotations(ToolAnnotations::new().read_only(read_only).idempotent(!matches!(name, "handy_definition_preview" | "handy_binding_preview" | "handy_image_preview" | "handy_image_build_preview" | "handy_recipe_import_preview")).destructive(!read_only).open_world(!read_only))
+            .with_annotations(ToolAnnotations::new().read_only(read_only).idempotent(!matches!(name, "handy_definition_preview" | "handy_binding_preview" | "handy_image_preview" | "handy_image_build_preview" | "handy_recipe_import_preview" | "handy_resources_preview")).destructive(!read_only).open_world(!read_only))
     }).collect()
 }
 

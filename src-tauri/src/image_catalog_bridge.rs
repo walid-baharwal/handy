@@ -753,11 +753,33 @@ impl HandyApplication {
                 .unwrap_or_else(|| binding.artifact.clone());
             (binding, selected)
         };
-        Some(
-            self.prepare_image_artifact(&scope, &binding, &selected, false)
-                .await
-                .map(|(engine, prepared)| (engine, prepared, selected)),
-        )
+        let launch = async {
+            use crate::execution_bindings::docker_lifecycle::DockerLimits;
+            let limits = self.resource_launch_limits(lab_id, service_id)?;
+            let (engine, mut prepared) = self
+                .prepare_image_artifact(&scope, &binding, &selected, false)
+                .await?;
+            if let Some(limits) = limits {
+                let explain = |_| {
+                    AppError::new(
+                    "RESOURCE_LIMIT_UNSUPPORTED",
+                    "The approved local Docker engine cannot enforce the selected resource limits",
+                )
+                };
+                let limits = DockerLimits {
+                    cpu_millicores: limits.cpu_millis,
+                    memory_bytes: limits.memory_bytes,
+                };
+                DockerLifecycle::new(&engine)
+                    .require_limit_support(limits)
+                    .await
+                    .map_err(explain)?;
+                prepared = prepared.with_limits(limits).map_err(explain)?;
+            }
+            Ok((engine, prepared, selected))
+        }
+        .await;
+        Some(launch)
     }
 
     pub(super) async fn prepare_image_artifact(
@@ -1059,6 +1081,14 @@ impl HandyApplication {
                 intent.pull_requested,
             )
             .await?;
+        let limits = previous.prepared.limits();
+        let prepared = prepared
+            .with_limits(limits)
+            .map_err(|_| image_limit_error())?;
+        DockerLifecycle::new(&engine)
+            .require_limit_support(limits)
+            .await
+            .map_err(|_| image_limit_error())?;
         if !self
             .runtime
             .release_managed_instance(key)
@@ -1112,6 +1142,13 @@ impl HandyApplication {
             "The replacement failed and the previous image could not be restored",
         ))
     }
+}
+
+fn image_limit_error() -> AppError {
+    AppError::new(
+        "RESOURCE_LIMIT_UNSUPPORTED",
+        "The replacement Docker backend cannot enforce the running generation's hard limits",
+    )
 }
 
 fn trusted_build_candidate(
