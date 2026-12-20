@@ -3021,6 +3021,40 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     let preview = app.preview_image_switch(pick(), Actor::desktop()).await;
     app.runtime.fixture_pause_container_observation(&db, false);
     let preview = preview.expect("the exact known database attachment can be freshly verified");
+
+    // The final selected image can expose mount requirements only at apply
+    // (for example, when an explicitly approved pull installs its metadata).
+    let declared_volume = fake_config.join("unapproved-image-volume");
+    std::fs::write(&declared_volume, NEW).unwrap();
+    let denied = app
+        .admit_image_operation(
+            ImageSwitchRequest {
+                preview_id: preview.preview_id,
+                expected_session_id: session.clone(),
+                request_id: Uuid::new_v4().to_string(),
+            },
+            Actor::desktop(),
+            false,
+        )
+        .unwrap();
+    let denied = finished(app, &denied).await;
+    let still_running = app.runtime.entry_instance(&key);
+    assert_eq!(
+        still_running.generation_id.as_deref(),
+        Some(original_api.0.as_str()),
+        "unapproved candidate mounts must fail before stopping the prior generation"
+    );
+    assert_eq!(still_running.status, ProcessStatus::Running);
+    assert_eq!(observed(&key), original_api);
+    assert_eq!(observed(&db), original_db);
+    assert_eq!(denied.state, "failed");
+    assert_eq!(denied.error.unwrap().code, "IMAGE_MOUNTS_UNAPPROVED");
+    std::fs::remove_file(declared_volume).unwrap();
+
+    let preview = app
+        .preview_image_switch(pick(), Actor::desktop())
+        .await
+        .unwrap();
     let switched = app
         .admit_image_operation(
             ImageSwitchRequest {
@@ -3168,6 +3202,23 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
         .state,
         "succeeded"
     );
+    let declared_volume = fake_config.join("unapproved-image-volume");
+    std::fs::write(&declared_volume, OLD).unwrap();
+    let blocked_start = app
+        .submit_in_lab(
+            start_request(app, group_target("first")),
+            Actor::desktop(),
+            &lab.lab_id,
+        )
+        .unwrap();
+    let blocked_start = finished(app, &blocked_start).await;
+    assert!(blocked_start.results.iter().any(|result| {
+        result.command_id == "db" && result.message.as_deref() == Some("IMAGE_MOUNTS_UNAPPROVED")
+    }));
+    assert!(!app.runtime.entry_instance(&db).managed);
+    assert!(!app.runtime.entry_instance(&key).managed);
+    std::fs::remove_file(declared_volume).unwrap();
+
     let relaunched = app
         .submit_in_lab(
             start_request(app, group_target("first")),

@@ -76,6 +76,164 @@ impl DockerFixture {
 }
 
 #[tokio::test]
+async fn default_container_retains_exact_failed_mount_claim_for_review() {
+    use crate::lab_isolation::lab_resources::ResourceState;
+
+    let (directory, app) = profile(AUTHOR_REF, AUTHOR_TOKEN);
+    let docker = DockerFixture::new(&directory, "retained-mount-engine", "portable_cached");
+    let service = "fixture-unapproved-mount";
+    let artifact = image_id("1");
+    app.save_project(
+        project("retained-mount-fixture", &directory),
+        vec![command(
+            "retained-mount-fixture",
+            service,
+            "Fixture container",
+        )],
+        app.snapshot().config_revision,
+    )
+    .unwrap();
+    docker
+        .bind(
+            &app,
+            service,
+            ImageArtifactRef::Local {
+                image_id: artifact.clone(),
+                platform: PLATFORM.into(),
+                exact_build: None,
+            },
+        )
+        .await;
+    std::fs::write(docker.root.join("unexpected-container-mount"), artifact).unwrap();
+
+    let start = app
+        .submit(
+            start_request(&app, command_target(service)),
+            Actor::desktop(),
+        )
+        .unwrap();
+    let rejected = finished(&app, &start).await;
+    assert_eq!(rejected.state, "failed");
+    assert!(rejected.results.iter().any(|result| {
+        result
+            .message
+            .as_deref()
+            .is_some_and(|message| message.starts_with("IMAGE_MOUNTS_RETAINED"))
+    }));
+    let entry = app.runtime.entry(service);
+    assert!(entry.managed && entry.cleanup_pending);
+    let retained = entry.container.unwrap();
+    assert!(!retained.verified);
+    let id = retained.runtime_id.unwrap();
+    let manifest = crate::lab_isolation::lab_records::LabRecords::open(&directory)
+        .unwrap()
+        .manifest("default")
+        .unwrap();
+    assert!(manifest.resources.values().any(|record| {
+        matches!(&record.state, ResourceState::Retained { identity: Some(identity), .. }
+            if identity.backend_id == id
+                && identity.docker.as_ref().is_some_and(|claim| claim.instance_id == "7:defaultfixture-unapproved-mount"))
+    }), "the exact Default-lab pending claim must survive reopening");
+    assert!(!docker
+        .calls()
+        .iter()
+        .any(|args| args.starts_with(&["container".into(), "rm".into()])));
+    close_profile(app, &directory).await;
+}
+
+#[tokio::test]
+async fn default_container_stop_retains_exact_claim_after_mount_observation_changes() {
+    use crate::lab_isolation::lab_resources::ResourceState;
+
+    let (directory, app) = profile(AUTHOR_REF, AUTHOR_TOKEN);
+    let docker = DockerFixture::new(&directory, "observed-mount-engine", "portable_cached");
+    let service = "fixture-drifted-mount";
+    app.save_project(
+        project("observed-mount-fixture", &directory),
+        vec![command(
+            "observed-mount-fixture",
+            service,
+            "Fixture container",
+        )],
+        app.snapshot().config_revision,
+    )
+    .unwrap();
+    docker
+        .bind(
+            &app,
+            service,
+            ImageArtifactRef::Local {
+                image_id: image_id("1"),
+                platform: PLATFORM.into(),
+                exact_build: None,
+            },
+        )
+        .await;
+
+    let started = app
+        .submit(
+            start_request(&app, command_target(service)),
+            Actor::desktop(),
+        )
+        .unwrap();
+    assert_eq!(finished(&app, &started).await.state, "succeeded");
+    let id = app
+        .runtime
+        .entry(service)
+        .container
+        .unwrap()
+        .runtime_id
+        .unwrap();
+    assert!(app
+        .lab_resource_manifest("default")
+        .unwrap()
+        .resources
+        .is_empty());
+
+    let state_file = docker.root.join("state");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+    state[&id]["Mounts"] = serde_json::json!([{
+        "Type":"volume", "Name":"fixture-anonymous", "Source":"/fixture/volume",
+        "Destination":"/image-cache", "RW":true
+    }]);
+    std::fs::write(&state_file, serde_json::to_vec(&state).unwrap()).unwrap();
+    let stopped = release(
+        &app,
+        started.activation_id.as_deref().unwrap(),
+        Actor::desktop(),
+    )
+    .await;
+    assert_eq!(stopped.state, "failed");
+    assert!(stopped.results.iter().any(|result| {
+        result
+            .message
+            .as_deref()
+            .is_some_and(|message| message.starts_with("IMAGE_MOUNTS_RETAINED"))
+    }));
+    let manifest = crate::lab_isolation::lab_records::LabRecords::open(&directory)
+        .unwrap()
+        .manifest("default")
+        .unwrap();
+    assert!(
+        manifest.resources.values().any(|record| {
+            matches!(&record.state, ResourceState::Retained { identity: Some(identity), .. }
+            if identity.backend_id == id)
+        }),
+        "retain the exact previously untracked container on disk"
+    );
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+    assert_eq!(state[&id]["State"]["Running"], false);
+    assert_eq!(state[&id]["Mounts"][0]["Name"], "fixture-anonymous");
+    assert!(!docker
+        .calls()
+        .iter()
+        .any(|args| args.starts_with(&["container".into(), "rm".into()])));
+    close_profile(app, &directory).await;
+}
+
+#[tokio::test]
 async fn portable_baseline_uses_saved_pin_across_switch_and_restore() {
     use crate::execution_bindings::image_catalog_app::{
         ImageCandidateRecord, ImageCatalogScope, ImageEvidence, ImagePreviewRequest,

@@ -26,6 +26,10 @@ old = "sha256:" + "1" * 64
 new = "sha256:" + "2" * 64
 repository = "ghcr.io/handy-fixtures/database" if mode.startswith("portable_") else "registry.example.test/handy/service"
 pin = repository + "@sha256:" + "3" * 64
+unapproved_volume_file = root / "unapproved-image-volume"
+declared_image_volume = unapproved_volume_file.read_text().strip() if unapproved_volume_file.is_file() else ""
+unexpected_mount_file = root / "unexpected-container-mount"
+unexpected_mount_image = unexpected_mount_file.read_text().strip() if unexpected_mount_file.is_file() else ""
 state_path = root / "state"
 containers = json.loads(state_path.read_text()) if state_path.exists() else {}
 network_path = root / "network-state"
@@ -115,6 +119,9 @@ elif args[:3] == ["compose", "--project-name", "handy-fixture"]:
     assert args[7:] == ["config", "--no-interpolate", "--no-env-resolution", "--format", "json"]
     print(json.dumps({"services": {"api": {"image": old, "network_mode": "none"},
                                     "neighbor": {"image": new, "network_mode": "none"}}}))
+elif args[:3] == ["image", "inspect", "--format"]:
+    assert args[3:5] == ["{{json .Config.Volumes}}", "--"] and args[5] in (old, new)
+    print(json.dumps({"/image-cache": {}} if args[5] == declared_image_volume else None))
 elif args[:3] == ["image", "inspect", "--"]:
     reference = args[3]
     assert reference in (old, new, pin)
@@ -198,6 +205,10 @@ elif args[:2] == ["container", "run"]:
         container_id = generation[0] * 64
     running = not ((mode == "exits" and generation[0] == "b")
                    or mode in ("one_shot_success", "one_shot_failure"))
+    if (args[marker + 1] in (declared_image_volume, unexpected_mount_image)
+            and not any(mount["Destination"] == "/image-cache" for mount in mounts)):
+        mounts.append({"Type": "volume", "Name": "anonymous-image-volume", "Source": "/opaque-anonymous",
+                       "Destination": "/image-cache", "RW": True})
     host_config = dict(limits, PortBindings=port_bindings) if mode != "unapplied_limits" else {}
     if mode != "relay_missing_publish_all":
         host_config["PublishAllPorts"] = mode == "relay_publish_all"
@@ -225,6 +236,13 @@ elif args[:3] == ["container", "inspect", "--format"]:
     if mode == "changed_identity":
         container["Config"]["Labels"]["io.handy.generation"] = "expired"
     evidence = dict(container, Config={"Labels": container["Config"]["Labels"]})
+    gateway_probe = root / "gateway-mount-inspected"
+    late_gateway_drift = mode == "gateway_mount_drift" and gateway_probe.exists()
+    if mode == "gateway_mount_drift":
+        gateway_probe.touch()
+    if (root / "unexpected-observed-volume").is_file() or late_gateway_drift:
+        evidence["Mounts"] = [*evidence["Mounts"], {"Type": "volume", "Name": "unknown-volume",
+                              "Source": "/opaque-unknown", "Destination": "/unreviewed", "RW": True}]
     print(json.dumps(evidence))
 elif args[:5] == ["container", "stop", "--time", "3", "--"]:
     if mode.startswith("stop_timeout"):
