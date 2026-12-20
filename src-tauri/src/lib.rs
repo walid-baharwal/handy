@@ -60,9 +60,9 @@ mod store;
 mod desktop {
     use crate::application::LabProcessBindingRequest;
     use crate::application::{
-        Action, Actor, AppError, ContainerBinding, HandyApplication, LabCleanupApply,
-        LabCleanupRequest, LabCleanupResult, LabRestoreApply, LabRestoreRequest, LogPage,
-        LogRequest, Operation, OperationRequest,
+        Action, Actor, AppError, ContainerBinding, DesktopLogHistoryPage, DesktopLogHistoryRequest,
+        HandyApplication, LabCleanupApply, LabCleanupRequest, LabCleanupResult, LabRestoreApply,
+        LabRestoreRequest, LogPage, LogRequest, Operation, OperationRequest,
     };
     use crate::application::{IntegrationApply, IntegrationPreview, IntegrationReceipt};
     use crate::approved_endpoints::{
@@ -148,6 +148,20 @@ mod desktop {
         state
             .core
             .logs_for_lab(lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID), request)
+    }
+
+    #[tauri::command]
+    async fn read_log_history(
+        request: DesktopLogHistoryRequest,
+        lab_id: Option<String>,
+        state: State<'_, AppState>,
+    ) -> Result<DesktopLogHistoryPage, AppError> {
+        let core = state.core.clone();
+        tokio::task::spawn_blocking(move || {
+            core.desktop_log_history(lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID), request)
+        })
+        .await
+        .map_err(|_| AppError::new("LOG_HISTORY_FAILED", "Could not read desktop log history"))?
     }
 
     #[tauri::command]
@@ -1041,6 +1055,7 @@ mod desktop {
                 get_lab_process_settings,
                 configure_lab_process,
                 read_logs,
+                read_log_history,
                 get_operation,
                 set_mcp_access,
                 set_definition_edits,

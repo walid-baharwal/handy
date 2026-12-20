@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { Modal } from "../../components/ui";
 import { formatError } from "../../lib/runtime";
+import "./portable.css";
 import type { Config } from "../../types";
 import type {
   ExportPreview,
@@ -101,7 +102,9 @@ export function ExportPortable({
             <BindingList items={preview.missingBindings} />
             <details className="operation-history">
               <summary>Portable JSON</summary>
-              <code className="connection-path">{JSON.stringify(preview.bundle)}</code>
+              <pre className="portable-json" role="region" tabIndex={0} aria-label="Portable JSON">
+                <code>{JSON.stringify(preview.bundle, null, 2)}</code>
+              </pre>
             </details>
           </>
         )}

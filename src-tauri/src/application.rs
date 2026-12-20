@@ -1,5 +1,8 @@
+#[path = "desktop_log_history.rs"]
+mod desktop_log_history;
 #[path = "lab_application.rs"]
 mod lab_application;
+pub use desktop_log_history::{DesktopLogHistoryPage, DesktopLogHistoryRequest};
 #[path = "reuse_catalog.rs"]
 mod reuse_catalog;
 use crate::dependency_graph::{ExecutionGraph, ReadinessPolicy};

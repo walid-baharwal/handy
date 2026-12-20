@@ -1,0 +1,173 @@
+// Serve the frontend locally with Vite and run node tests/shell-browser.cjs.
+// HANDY_PLAYWRIGHT and HANDY_CHROME may point to a local installation.
+const assert = require("node:assert/strict");
+const { mkdir } = require("node:fs/promises");
+const { join } = require("node:path");
+const { chromium } = require(process.env.HANDY_PLAYWRIGHT ?? "playwright");
+
+const url = process.env.HANDY_UI_URL ?? "http://127.0.0.1:4181/";
+const screenshots = process.env.HANDY_BROWSER_SCREENSHOTS;
+
+function installFixture() {
+  const serviceId = "api";
+  const sessionId = "fixture-shell";
+  const actor = { kind: "ui", sessionId };
+  const target = { kind: "command", id: serviceId };
+  window.shellFixtureRequests = [];
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+  window.__TAURI_INTERNALS__ = {
+    transformCallback() { return 1; },
+    async invoke(command, args) {
+      window.shellFixtureRequests.push({ command, labId: args?.labId });
+      switch (command) {
+        case "plugin:event|listen": return 1;
+        case "plugin:event|unlisten": return null;
+        case "get_snapshot": {
+          const labId = args.labId;
+          const instanceId = `${labId.length}:${labId}${serviceId}`;
+          return {
+            sessionId, revision: 1, configRevision: 7,
+            config: {
+              schemaVersion: 1,
+              projects: { stack: { id: "stack", name: "Fixture stack", baseDir: "/tmp/handy-fixture", commandIds: [serviceId] } },
+              commands: { api: { id: serviceId, projectId: "stack", name: "Fixture API", cwd: ".", command: "synthetic" } },
+              groups: { recipe: { id: "recipe", name: "Fixture launch recipe", targets: [target] } },
+            },
+            runtime: [{ commandId: serviceId, instanceId, labId, generationId: "fixture-generation", status: "running", managed: true, health: "healthy" }],
+            activations: [1, 2, 3].map((id) => ({ id: `fixture-${id}`, target, actor, state: "active", serviceIds: [serviceId], labId })),
+            operations: [],
+            mcp: { enabled: false, connectionFile: "" },
+            labs: [
+              { labId: "default", name: "Default lab", namespace: "fixture-default", createdAt: 0 },
+              { labId: "fixture", name: "Synthetic lab with a longer descriptive label", namespace: "fixture-other", createdAt: 1 },
+            ],
+          };
+        }
+        case "read_log_history":
+          return {
+            entries: [{ sequence: 1, timestamp: 1, commandId: serviceId, labId: args.labId, instanceId: `${args.labId.length}:${args.labId}${serviceId}`, stream: "stdout", text: "Synthetic service output" }],
+            watermark: { sessionId, labId: args.labId, sequence: 1 },
+            epoch: 0, earliestSequence: 1, hasOlder: false, reset: false, gap: false,
+          };
+        case "read_logs":
+          return {
+            entries: [], cursor: args.request.cursor, earliestSequence: 1, hasMore: false, reset: false, gap: false,
+          };
+        default:
+          throw Error(`Unhandled fixture command: ${command}`);
+      }
+    },
+  };
+}
+
+async function checkShell() {
+  if (screenshots) await mkdir(screenshots, { recursive: true });
+  const browser = await chromium.launch({ executablePath: process.env.HANDY_CHROME, headless: true });
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.addInitScript(installFixture);
+    const button = (name) => page.getByRole("button", { name, exact: true });
+    const tab = (name) => page.getByRole("navigation", { name: "Main navigation" }).getByRole("button", { name });
+    const capture = async (name, width) => {
+      if (screenshots) await page.screenshot({ path: join(screenshots, `${name}-${width}.png`), animations: "disabled" });
+    };
+
+    for (const [width, height] of [[880, 600], [1180, 760]]) {
+      await page.setViewportSize({ width, height });
+      await page.goto(url);
+      const environment = page.getByRole("group", { name: "Run environment controls" });
+      const lab = environment.getByRole("combobox", { name: "Run environment", exact: true });
+      await lab.selectOption("fixture");
+      await page.getByRole("table").getByText("Fixture API", { exact: true }).waitFor();
+      await page.waitForFunction(() => window.shellFixtureRequests.some(({ command, labId }) => command === "get_snapshot" && labId === "fixture"));
+      assert.ok(await page.evaluate(() => window.shellFixtureRequests.every(({ command }) => !["start_target", "stop_target", "stop_activation"].includes(command))));
+      await environment.getByRole("button", { name: "Manage run environments" }).click();
+      const manager = page.getByRole("dialog", { name: "Run environments", exact: true });
+      await manager.getByText("Stacks and recipes are shared across labs. Each lab has its own runs and logs. Switching labs leaves running services alone.").waitFor();
+      await capture("environment-manager", width);
+      await manager.getByRole("button", { name: "Close", exact: true }).click();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+      const resources = await tab(/Resources/).boundingBox();
+      assert.ok(resources.x + resources.width <= width, "Resources tab fits the viewport");
+      assert.ok(await lab.evaluate((element) => {
+        const rect = element.getBoundingClientRect();
+        return Math.abs(rect.y + rect.height / 2 - element.closest(".sidebar").getBoundingClientRect().height / 2) <= 10;
+      }), "lab picker is vertically centered");
+
+      await tab(/Stacks/).hover();
+      assert.deepEqual(await tab(/Stacks/).evaluate((element) => {
+        const style = getComputedStyle(element);
+        return [style.color, style.backgroundColor];
+      }), ["rgb(23, 33, 39)", "rgb(199, 242, 91)"], "selected navigation stays legible on hover");
+      const addStack = page.getByRole("button", { name: /Add a stack/ });
+      await addStack.hover();
+      assert.equal(await addStack.evaluate((element) => getComputedStyle(element).backgroundColor), "rgb(199, 242, 91)", "primary button contrasts immediately on hover");
+      const stop = button("Stop");
+      await stop.hover();
+      assert.deepEqual(
+        await stop.evaluate((element) => {
+          const style = getComputedStyle(element);
+          return [style.color, style.backgroundColor];
+        }),
+        ["rgb(246, 244, 236)", "rgb(157, 48, 38)"],
+        "destructive hover keeps readable paper text on deep red",
+      );
+      const activity = page.getByRole("region", { name: "Shared runtime activity" });
+      assert.equal(await activity.evaluate((element) => getComputedStyle(element).backgroundColor), "rgb(246, 244, 236)");
+      await button("Enable local automation").waitFor();
+      assert.equal(await activity.evaluate((element) => getComputedStyle(element).borderRadius), "0px");
+      assert.equal(await lab.getAttribute("title"), "Synthetic lab with a longer descriptive label");
+      await page.keyboard.press("Tab");
+      await lab.focus();
+      assert.equal(await lab.evaluate((element) => getComputedStyle(element).outlineColor), "rgb(91, 130, 255)");
+      await capture("stacks", width);
+
+      await page.getByText("Automation settings", { exact: true }).click();
+      await button("Integration verification").click();
+      const textarea = page.getByRole("dialog", { name: "Integration verification" }).locator("textarea");
+      await textarea.waitFor();
+      await page.keyboard.press("Tab");
+      await textarea.focus();
+      assert.equal(await textarea.evaluate((element) => getComputedStyle(element).outlineColor), "rgb(91, 130, 255)");
+      await page.keyboard.press("Escape");
+      await page.getByText("Automation settings", { exact: true }).click();
+
+      await tab(/Recipes/).click();
+      const recipeActions = page.locator(".recipe-parent-row .manage-actions button");
+      await recipeActions.first().waitFor();
+      const importBox = await button("Import recipe").boundingBox();
+      const newBox = await page.getByRole("button", { name: /New recipe/ }).boundingBox();
+      assert.ok(newBox.x - (importBox.x + importBox.width) >= 6, "separate recipe header actions");
+      assert.equal(importBox.height, newBox.height, "recipe header actions have the same height");
+      assert.deepEqual(await recipeActions.evaluateAll((buttons) => buttons.flatMap((element) => {
+        const text = document.createRange();
+        text.selectNodeContents(element);
+        return text.getBoundingClientRect().right > element.getBoundingClientRect().right - 2 ? [element.textContent.trim()] : [];
+      })), [], "recipe action labels fit their hit areas");
+      await capture("recipes", width);
+
+      await tab(/Console/).click();
+      const log = page.getByText("Synthetic service output", { exact: true });
+      await log.waitFor();
+      assert.ok((await log.boundingBox()).y < height - 20, "initial console output fits above the fold");
+      assert.equal(await page.locator(".console").evaluate((element) => getComputedStyle(element).scrollbarColor), "rgb(136, 168, 151) rgb(22, 32, 29)");
+      await capture("console", width);
+      await page.getByText(/Runtime activity.*3 activations/).click();
+      assert.equal(await button("Release activation").count(), 3);
+
+      await tab(/Resources/).waitFor();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+    }
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+}
+
+checkShell().then(() => console.log("Shell browser regressions passed at 880×600 and 1180×760")).catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

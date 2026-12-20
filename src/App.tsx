@@ -20,25 +20,18 @@ import type { LabRecord } from "./features/labs/types";
 import { ExportPortable, ImportPortable } from "./features/portability";
 import { PortableBindingSettings } from "./features/portability/bindings";
 import type { PortableTarget } from "./features/portability/types";
-import {
-  appendBoundedLogs,
-  DEFAULT_LAB_ID,
-  instanceId,
-  mergeLogs,
-  formatError,
-} from "./lib/runtime";
+import { DEFAULT_LAB_ID, instanceId, formatError } from "./lib/runtime";
+import { useConsoleLogs } from "./lib/use-console-logs";
 import type {
   Activation,
   Operation,
   ConnectionStatus,
   Config,
   Group,
-  LogEntry,
   ProcessStatus,
   Project,
   RuntimeEntry,
   StructuredExecution,
-  LogCursor,
   TargetRef,
 } from "./types";
 
@@ -77,7 +70,6 @@ export default function App() {
     {},
   );
   const [runtime, setRuntime] = useState<RuntimeEntry[]>([]);
-  const [logs, setLogs] = useState<LogEntry[]>([]);
   const [projectEditor, setProjectEditor] = useState<Project | "new" | null>(null);
   const [groupEditor, setGroupEditor] = useState<Group | "new" | null>(null);
   const [exportTarget, setExportTarget] = useState<PortableTarget | null>(null);
@@ -97,9 +89,9 @@ export default function App() {
   const [unresolvedServices, setUnresolvedServices] = useState<ReadonlySet<string>>(new Set());
   const [pendingTrust, setPendingTrust] = useState<ReadonlySet<string>>(new Set());
   const [selectedLog, setSelectedLog] = useState<string | null>(null);
+  const [logSearch, setLogSearch] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
-  const logBytes = useRef(0);
   const [sessionId, setSessionId] = useState("");
   const [configRevision, setConfigRevision] = useState(1);
   const [editorRevision, setEditorRevision] = useState(1);
@@ -110,6 +102,14 @@ export default function App() {
     connectionFile: "",
   });
   const [mcpBusy, setMcpBusy] = useState(false);
+  const selectedLogId = selectedLog && storedConfig.commands[selectedLog] ? selectedLog : undefined;
+  const consoleLogs = useConsoleLogs(
+    view === "running",
+    labId,
+    sessionId,
+    selectedLogId,
+    logSearch || undefined,
+  );
 
   function selectLab(id: string) {
     if (id === labRef.current) return;
@@ -118,11 +118,11 @@ export default function App() {
     setEstimatedTarget(null);
     setLaunchWarnings([]);
     setError("");
-    setLogs([]);
     setRuntime([]);
     setOperations([]);
     setActivations([]);
     setSelectedLog(null);
+    setLogSearch("");
     setLabId(id);
   }
 
@@ -130,8 +130,6 @@ export default function App() {
     let disposed = false;
     let inFlight = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let cursor: LogCursor | undefined;
-    let knownSession = "";
     let unlisten: (() => void) | undefined;
 
     function schedule() {
@@ -152,12 +150,6 @@ export default function App() {
       try {
         const snapshot = await api.compactSnapshot(labId);
         if (disposed || labRef.current !== labId) return;
-        if (knownSession !== snapshot.sessionId) {
-          knownSession = snapshot.sessionId;
-          cursor = undefined;
-          logBytes.current = 0;
-          setLogs([]);
-        }
         setSessionId(snapshot.sessionId);
         setConfigRevision(snapshot.configRevision);
         setRuntimeRevision(snapshot.revision);
@@ -177,26 +169,6 @@ export default function App() {
         );
         setMcp(snapshot.mcp);
         if (snapshot.startupWarning) setError(snapshot.startupWarning);
-        for (let pageNumber = 0; pageNumber < 8; pageNumber += 1) {
-          const page = await api.logs(labId, cursor);
-          if (disposed || labRef.current !== labId) return;
-          cursor = page.cursor;
-          setLogs((current) => {
-            const initial =
-              page.reset || page.gap
-                ? []
-                : current.filter((entry) => entry.sequence >= page.earliestSequence);
-            const merged = mergeLogs(
-              initial,
-              page.entries.filter((entry) => entry.labId === labId),
-            );
-            const [next, bytes] = appendBoundedLogs([], 0, merged);
-            logBytes.current = bytes;
-            return next;
-          });
-          if (!page.hasMore) break;
-          if (pageNumber === 7) schedule();
-        }
       } catch (cause) {
         if (!disposed && labRef.current === labId) setError(formatError(cause));
       } finally {
@@ -251,6 +223,14 @@ export default function App() {
     (entry) => entry.labId === labId && liveStatuses.includes(entry.status),
   ).length;
   const inProgress = operations.filter(operationInProgress);
+  const operationsNeedingAttention = operations.filter((operation) =>
+    ["failed", "partial", "interrupted"].includes(operation.state),
+  ).length;
+  const currentActivations = activations.filter(
+    (activation) =>
+      (activation.labId ?? DEFAULT_LAB_ID) === labId &&
+      !["stopped", "interrupted"].includes(activation.state),
+  );
 
   function showError(value: unknown) {
     setError(formatError(value));
@@ -326,10 +306,14 @@ export default function App() {
             <small>local service switchboard</small>
           </div>
         </div>
-        <nav>
-          <label>
-            Lab
-            <select value={labId} onChange={(event) => selectLab(event.target.value)}>
+        <div className="run-environment" role="group" aria-label="Run environment controls">
+          <label className="lab-picker">
+            Run environment
+            <select
+              title={labs.find((lab) => lab.labId === labId)?.name ?? "Default lab"}
+              value={labId}
+              onChange={(event) => selectLab(event.target.value)}
+            >
               {labs.length === 0 && <option value={DEFAULT_LAB_ID}>Default lab</option>}
               {labs.map((lab) => (
                 <option key={lab.labId} value={lab.labId}>
@@ -338,9 +322,17 @@ export default function App() {
               ))}
             </select>
           </label>
-          <button type="button" disabled={!sessionId} onClick={() => setLabSettings(true)}>
-            Manage labs
+          <button
+            className="lab-manage"
+            type="button"
+            aria-label="Manage run environments"
+            disabled={!sessionId}
+            onClick={() => setLabSettings(true)}
+          >
+            Manage
           </button>
+        </div>
+        <nav aria-label="Main navigation">
           <NavButton
             active={view === "projects"}
             onClick={() => setView("projects")}
@@ -372,7 +364,7 @@ export default function App() {
         </div>
       </aside>
 
-      <main>
+      <main className={view === "running" ? "console-workspace" : undefined}>
         {error && (
           <div className="error-banner">
             <span>{error}</span>
@@ -382,36 +374,23 @@ export default function App() {
           </div>
         )}
         {!loading && (
-          <section className="runtime-panel" aria-label="Shared runtime activity">
+          <section className="runtime-panel shell-activity" aria-label="Shared runtime activity">
             <div className="mcp-controls">
-              <strong>Local automation {mcp.enabled ? "enabled" : "disabled"}</strong>
-              <span>
-                {mcp.enabled
-                  ? "The Handy CLI and MCP can inspect and operate this runtime."
-                  : "Enable to allow access from the Handy CLI and MCP."}
-              </span>
-              <button
-                disabled={mcpBusy}
-                onClick={async () => {
-                  setMcpBusy(true);
-                  try {
-                    setMcp(await api.setMcpAccess(!mcp.enabled));
-                  } catch (cause) {
-                    showError(cause);
-                  } finally {
-                    setMcpBusy(false);
-                  }
-                }}
-              >
-                {mcp.enabled ? "Disable access" : "Enable local automation"}
-              </button>
-              {mcp.enabled && (
+              <div className="mcp-copy">
+                <strong>Local automation {mcp.enabled ? "enabled" : "disabled"}</strong>
+                <small>
+                  {mcp.enabled
+                    ? "The Handy CLI and MCP can inspect and operate this runtime."
+                    : "Enable to allow access from the Handy CLI and MCP."}
+                </small>
+              </div>
+              <div className="mcp-actions">
                 <button
                   disabled={mcpBusy}
                   onClick={async () => {
                     setMcpBusy(true);
                     try {
-                      setMcp(await api.setMcpAccess(true));
+                      setMcp(await api.setMcpAccess(!mcp.enabled));
                     } catch (cause) {
                       showError(cause);
                     } finally {
@@ -419,158 +398,192 @@ export default function App() {
                     }
                   }}
                 >
-                  Rotate access
+                  {mcp.enabled ? "Disable access" : "Enable local automation"}
                 </button>
-              )}
-              <button type="button" onClick={() => setEndpointSettings(true)}>
-                Remote dependencies
-              </button>
-              <button
-                type="button"
-                disabled={!sessionId}
-                onClick={() => setIntegrationSettings(true)}
-              >
-                Integration verification
-              </button>
+                {mcp.enabled && (
+                  <button
+                    disabled={mcpBusy}
+                    onClick={async () => {
+                      setMcpBusy(true);
+                      try {
+                        setMcp(await api.setMcpAccess(true));
+                      } catch (cause) {
+                        showError(cause);
+                      } finally {
+                        setMcpBusy(false);
+                      }
+                    }}
+                  >
+                    Rotate access
+                  </button>
+                )}
+              </div>
             </div>
-            {mcp.enabled && (
-              <div className="activation-row">
+            <details className="shell-disclosure">
+              <summary>Automation settings</summary>
+              <div className="mcp-actions">
+                <button type="button" onClick={() => setEndpointSettings(true)}>
+                  Remote dependencies
+                </button>
                 <button
                   type="button"
-                  role="switch"
-                  aria-checked={mcp.definitionEditsEnabled === true}
-                  disabled={mcpBusy}
-                  onClick={async () => {
-                    setMcpBusy(true);
-                    try {
-                      setMcp(await api.setDefinitionEdits(!mcp.definitionEditsEnabled));
-                    } catch (cause) {
-                      showError(cause);
-                    } finally {
-                      setMcpBusy(false);
-                    }
-                  }}
+                  disabled={!sessionId}
+                  onClick={() => setIntegrationSettings(true)}
                 >
-                  Allow definition edits
+                  Integration verification
                 </button>
-                <small>{mcp.definitionEditsEnabled ? "Allowed until restart" : "Off"}</small>
               </div>
-            )}
-            {mcp.enabled && (
-              <code className="connection-path">Connection file: {mcp.connectionFile}</code>
-            )}
-            {activations
-              .filter(
-                (activation) =>
-                  (activation.labId ?? DEFAULT_LAB_ID) === DEFAULT_LAB_ID &&
-                  !["stopped", "interrupted"].includes(activation.state),
-              )
-              .map((activation) => {
-                const busy = inProgress.some(
-                  (operation) => operation.activationId === activation.id,
-                );
-                const targetName =
-                  activation.target.kind === "group"
-                    ? config.groups[activation.target.id]?.name
-                    : activation.target.kind === "project"
-                      ? config.projects[activation.target.id]?.name
-                      : config.commands[activation.target.id]?.name;
-                return (
-                  <div className="activation-row" key={activation.id}>
-                    <div>
-                      <strong>{targetName ?? activation.target.id}</strong> · {activation.state} ·{" "}
-                      {activation.serviceIds.length} services
-                      {activation.serviceIds.length > 0 && (
-                        <small>
-                          {activation.serviceIds
-                            .map((id) => config.commands[id]?.name ?? id)
-                            .join(", ")}
-                        </small>
-                      )}
-                      <small>
-                        {activation.actor.kind === "ui"
-                          ? "Desktop"
-                          : `Agent ${activation.actor.sessionId.slice(0, 8)}`}{" "}
-                        · lab {labId} · activation {activation.id}
-                      </small>
-                    </div>
-                    <button
-                      disabled={busy}
-                      onClick={() => {
-                        void api.stopActivation(activation.id, sessionId, labId).catch(showError);
-                      }}
-                    >
-                      {busy
-                        ? "In progress…"
-                        : activation.retryCleanup
-                          ? "Retry cleanup"
-                          : "Release activation"}
-                    </button>
-                  </div>
-                );
-              })}
-            {operations.length > 0 && (
-              <details
-                className="operation-history"
-                open={operations.some((operation) =>
-                  ["queued", "running", "failed", "partial", "interrupted"].includes(
-                    operation.state,
-                  ),
-                )}
-              >
-                <summary>Operations · {inProgress.length} in progress</summary>
-                {[...operations]
-                  .sort((a, b) => b.createdAt - a.createdAt)
-                  .map((operation) => (
-                    <div className="operation-row" key={operation.id}>
-                      <span>
-                        <strong>
-                          {operation.action} · {operation.state}
-                        </strong>{" "}
-                        · {operation.actor.kind === "ui" ? "Desktop" : "Agent"} ·{" "}
-                        {operation.results.length}/{operation.serviceIds.length} services
-                      </span>
-                      <code>
-                        Lab {labId} · {operation.id}
-                      </code>
-                      {operation.durableState && (
-                        <small>
-                          Last saved checkpoint · {operation.durableState} ·{" "}
-                          {operation.durableResultCount} services
-                        </small>
-                      )}
-                      {operation.buildArtifact && (
-                        <>
+              {mcp.enabled && (
+                <div className="activation-row">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={mcp.definitionEditsEnabled === true}
+                    disabled={mcpBusy}
+                    onClick={async () => {
+                      setMcpBusy(true);
+                      try {
+                        setMcp(await api.setDefinitionEdits(!mcp.definitionEditsEnabled));
+                      } catch (cause) {
+                        showError(cause);
+                      } finally {
+                        setMcpBusy(false);
+                      }
+                    }}
+                  >
+                    Allow definition edits
+                  </button>
+                  <small>{mcp.definitionEditsEnabled ? "Allowed until restart" : "Off"}</small>
+                </div>
+              )}
+              {mcp.enabled && (
+                <code className="connection-path">Connection file: {mcp.connectionFile}</code>
+              )}
+            </details>
+            {(currentActivations.length > 0 || operations.length > 0) && (
+              <details className="shell-disclosure" key={labId}>
+                <summary>
+                  Runtime activity · {currentActivations.length}{" "}
+                  {currentActivations.length === 1 ? "activation" : "activations"} ·{" "}
+                  {inProgress.length} in progress
+                  <span aria-live="polite">
+                    {operationsNeedingAttention > 0 && (
+                      <strong>
+                        {" · "}
+                        {operationsNeedingAttention}{" "}
+                        {operationsNeedingAttention === 1 ? "needs" : "need"} attention
+                      </strong>
+                    )}
+                  </span>
+                </summary>
+                {currentActivations.map((activation) => {
+                  const busy = inProgress.some(
+                    (operation) => operation.activationId === activation.id,
+                  );
+                  const targetName =
+                    activation.target.kind === "group"
+                      ? config.groups[activation.target.id]?.name
+                      : activation.target.kind === "project"
+                        ? config.projects[activation.target.id]?.name
+                        : config.commands[activation.target.id]?.name;
+                  return (
+                    <div className="activation-row" key={activation.id}>
+                      <div>
+                        <strong>{targetName ?? activation.target.id}</strong> · {activation.state} ·{" "}
+                        {activation.serviceIds.length} services
+                        {activation.serviceIds.length > 0 && (
                           <small>
-                            Built {operation.buildArtifact.platform} ·{" "}
-                            {operation.buildArtifact.cacheAllowed
-                              ? "cache allowed"
-                              : "cache disabled"}
+                            {activation.serviceIds
+                              .map((id) => config.commands[id]?.name ?? id)
+                              .join(", ")}
                           </small>
-                          <code>{operation.buildArtifact.imageId}</code>
-                          <small>Commit {operation.buildArtifact.revision}</small>
-                          <small>Recipe {operation.buildArtifact.recipeDigest}</small>
-                          <small>Archive {operation.buildArtifact.archiveDigest}</small>
-                        </>
-                      )}
-                      {operation.results.map((result) => (
-                        <small key={result.instanceId ?? result.commandId}>
-                          {config.commands[result.commandId]?.name ?? result.commandId}:{" "}
-                          {result.outcome}
-                          {result.networkAlias && ` · DNS alias ${result.networkAlias}`}
-                          {result.message ? ` — ${result.message}` : ""}
+                        )}
+                        <small>
+                          {activation.actor.kind === "ui"
+                            ? "Desktop"
+                            : `Agent ${activation.actor.sessionId.slice(0, 8)}`}{" "}
+                          · lab {labId} · activation {activation.id}
                         </small>
-                      ))}
-                      {operation.readiness && operation.readiness.length > 0 && (
-                        <ReadinessResults results={operation.readiness} config={config} />
-                      )}
-                      {operation.error && (
-                        <small role="alert">
-                          {operation.error.code}: {operation.error.message}
-                        </small>
-                      )}
+                      </div>
+                      <button
+                        disabled={busy}
+                        onClick={() => {
+                          void api.stopActivation(activation.id, sessionId, labId).catch(showError);
+                        }}
+                      >
+                        {busy
+                          ? "In progress…"
+                          : activation.retryCleanup
+                            ? "Retry cleanup"
+                            : "Release activation"}
+                      </button>
                     </div>
-                  ))}
+                  );
+                })}
+                {operations.length > 0 && (
+                  <details
+                    className="operation-history"
+                    open={operations.some((operation) =>
+                      ["queued", "running", "failed", "partial", "interrupted"].includes(
+                        operation.state,
+                      ),
+                    )}
+                  >
+                    <summary>Operations · {inProgress.length} in progress</summary>
+                    {[...operations]
+                      .sort((a, b) => b.createdAt - a.createdAt)
+                      .map((operation) => (
+                        <div className="operation-row" key={operation.id}>
+                          <span>
+                            <strong>
+                              {operation.action} · {operation.state}
+                            </strong>{" "}
+                            · {operation.actor.kind === "ui" ? "Desktop" : "Agent"} ·{" "}
+                            {operation.results.length}/{operation.serviceIds.length} services
+                          </span>
+                          <code>
+                            Lab {labId} · {operation.id}
+                          </code>
+                          {operation.durableState && (
+                            <small>
+                              Last saved checkpoint · {operation.durableState} ·{" "}
+                              {operation.durableResultCount} services
+                            </small>
+                          )}
+                          {operation.buildArtifact && (
+                            <>
+                              <small>
+                                Built {operation.buildArtifact.platform} ·{" "}
+                                {operation.buildArtifact.cacheAllowed
+                                  ? "cache allowed"
+                                  : "cache disabled"}
+                              </small>
+                              <code>{operation.buildArtifact.imageId}</code>
+                              <small>Commit {operation.buildArtifact.revision}</small>
+                              <small>Recipe {operation.buildArtifact.recipeDigest}</small>
+                              <small>Archive {operation.buildArtifact.archiveDigest}</small>
+                            </>
+                          )}
+                          {operation.results.map((result) => (
+                            <small key={result.instanceId ?? result.commandId}>
+                              {config.commands[result.commandId]?.name ?? result.commandId}:{" "}
+                              {result.outcome}
+                              {result.networkAlias && ` · DNS alias ${result.networkAlias}`}
+                              {result.message ? ` — ${result.message}` : ""}
+                            </small>
+                          ))}
+                          {operation.readiness && operation.readiness.length > 0 && (
+                            <ReadinessResults results={operation.readiness} config={config} />
+                          )}
+                          {operation.error && (
+                            <small role="alert">
+                              {operation.error.code}: {operation.error.message}
+                            </small>
+                          )}
+                        </div>
+                      ))}
+                  </details>
+                )}
               </details>
             )}
           </section>
@@ -641,35 +654,33 @@ export default function App() {
             runtime={runtimeByInstance}
           />
         ) : (
-          <RunningView
-            labId={labId}
-            config={config}
-            runtime={runtimeByInstance}
-            activations={activations}
-            logs={logs}
-            selected={selectedLog}
-            onSelect={setSelectedLog}
-            onRun={run}
-            onEstimate={setEstimatedTarget}
-            onStop={stop}
-            onClear={() => {
-              void api
-                .clearLogs(labId)
-                .then((boundary) => {
-                  if (labRef.current !== labId) return;
-                  setLogs((current) => {
-                    const [logs, bytes] = appendBoundedLogs(
-                      [],
-                      0,
-                      current.filter((entry) => entry.sequence >= boundary),
-                    );
-                    logBytes.current = bytes;
-                    return logs;
-                  });
-                })
-                .catch(showError);
-            }}
-          />
+          <>
+            {consoleLogs.error && (
+              <div className="error-banner" role="alert">
+                {consoleLogs.error}
+              </div>
+            )}
+            <RunningView
+              key={`${sessionId}:${labId}`}
+              labId={labId}
+              config={config}
+              runtime={runtimeByInstance}
+              activations={activations}
+              logs={consoleLogs.entries}
+              hasOlder={consoleLogs.hasOlder}
+              loadingOlder={consoleLogs.loadingOlder}
+              onLoadOlder={consoleLogs.loadOlder}
+              olderError={consoleLogs.olderError}
+              search={logSearch}
+              onSearch={setLogSearch}
+              selected={selectedLog}
+              onSelect={setSelectedLog}
+              onRun={run}
+              onEstimate={setEstimatedTarget}
+              onStop={stop}
+              onClear={consoleLogs.clear}
+            />
+          </>
         )}
       </main>
 

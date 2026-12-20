@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { Modal } from "../../components/ui";
@@ -40,7 +40,7 @@ export function LabSettings({
     expectedSessionId: string;
   }>();
   const [review, setReview] = useState<Review>();
-  const [includeDurableData, setIncludeDurableData] = useState(false);
+  const [durableLabId, setDurableLabId] = useState<string>();
   const [restorePath, setRestorePath] = useState("");
   const [selectedServices, setSelectedServices] = useState<string[]>([]);
   const [selectionChanged, setSelectionChanged] = useState(false);
@@ -50,6 +50,12 @@ export function LabSettings({
   const [cleanup, setCleanup] = useState<LabCleanupResult>();
   const [error, setError] = useState("");
   const selected = labs.find((lab) => lab.labId === labId);
+  const includeDurableData = durableLabId === labId;
+  const reviewHeading = useRef<HTMLElement>(null);
+  const previewId = review?.preview.previewId;
+  useEffect(() => {
+    if (previewId) reviewHeading.current?.focus();
+  }, [previewId]);
 
   async function perform(action: () => Promise<void>) {
     if (busy) return;
@@ -80,6 +86,7 @@ export function LabSettings({
       });
       onCreated(lab);
       onSelect(lab.labId);
+      setDurableLabId(undefined);
       setCreateIntent(undefined);
       setName("");
       setDetail(undefined);
@@ -164,7 +171,7 @@ export function LabSettings({
 
   return (
     <Modal
-      title="Labs"
+      title="Run environments"
       subtitle={selected?.name ?? labId}
       onClose={() => {
         if (!busy) onClose();
@@ -180,7 +187,9 @@ export function LabSettings({
           )}
           {review.kind === "cleanup" ? (
             <>
-              <p>Review the exact resources and data before cleanup.</p>
+              <strong ref={reviewHeading} tabIndex={-1}>
+                Review lab cleanup
+              </strong>
               {review.preview.includesDurableData && (
                 <p role="alert">This cleanup permanently removes durable lab data.</p>
               )}
@@ -201,7 +210,9 @@ export function LabSettings({
             </>
           ) : (
             <>
-              <strong>Restore lab selections</strong>
+              <strong ref={reviewHeading} tabIndex={-1}>
+                Restore lab selections
+              </strong>
               <Messages
                 title="Restore blockers"
                 items={review.preview.blockers.map(
@@ -274,6 +285,10 @@ export function LabSettings({
         </form>
       ) : (
         <form onSubmit={create}>
+          <p className="lab-scope-help" id="lab-scope-help">
+            Stacks and recipes are shared across labs. Each lab has its own runs and logs. Switching
+            labs leaves running services alone.
+          </p>
           {error && (
             <div className="error-banner" role="alert">
               <span>{error}</span>
@@ -290,13 +305,17 @@ export function LabSettings({
             />
           )}
           <label>
-            Selected lab
+            Selected run environment
             <select
+              aria-describedby="lab-scope-help"
               value={labId}
               disabled={busy}
               onChange={(event) => {
                 onSelect(event.target.value);
+                setDurableLabId(undefined);
                 setDetail(undefined);
+                setError("");
+                setStatus("");
               }}
             >
               {labs.map((lab) => (
@@ -330,7 +349,7 @@ export function LabSettings({
             role="switch"
             aria-checked={includeDurableData}
             disabled={busy}
-            onClick={() => setIncludeDurableData(!includeDurableData)}
+            onClick={() => setDurableLabId(includeDurableData ? undefined : labId)}
           >
             Include durable data in cleanup preview · {includeDurableData ? "On" : "Off"}
           </button>

@@ -369,6 +369,7 @@ def run(args):
         first_service = next(iter(initial["config"]["commands"].values()))["id"]
         cli, change = definition_scenario.exercise(args.binary, connection_file, first_service,
                                                     lab / "0.starts", ui, application, text, wait_for)
+        ui.click("Automation settings")
         ui.click("Allow definition edits", role=Atspi.Role.TOGGLE_BUTTON)
         wait_for("definition edits enabled", lambda: "Allowed until restart" in text(application))
         ui.click("02 Recipes")
@@ -556,6 +557,7 @@ def run(args):
         input_args = ("recipes", "import", "preview", "--input", str(bundle_path))
         denied = cli(*input_args, expected=3)
         assert denied["error"]["code"] == "DEFINITION_EDITS_DISABLED", denied
+        ui.click("Automation settings")
         ui.click("Allow definition edits", role=Atspi.Role.TOGGLE_BUTTON)
         wait_for("recipient edit access enabled", lambda: "Allowed until restart" in text(application))
         preview = cli(*input_args)

@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useId, useRef } from "react";
+import { type ReactNode, useId, useLayoutEffect, useRef } from "react";
 
 export function NavButton({
   active,
@@ -60,7 +60,7 @@ export function Modal({
 }) {
   const headingId = useId();
   const dialog = useRef<HTMLDivElement>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const previouslyFocused = document.activeElement;
     if (!dialog.current?.contains(previouslyFocused)) dialog.current?.focus();
     return () => {
@@ -69,6 +69,17 @@ export function Modal({
       }
     };
   }, []);
+  useLayoutEffect(() => {
+    // Replacing an editor step can remove its focused control. Keep keyboard
+    // navigation in the active dialog when the browser falls back to the body.
+    const openDialogs = document.querySelectorAll("[data-handy-modal]");
+    if (
+      document.activeElement === document.body &&
+      openDialogs[openDialogs.length - 1] === dialog.current
+    ) {
+      dialog.current?.focus();
+    }
+  });
 
   return (
     <div
@@ -79,6 +90,7 @@ export function Modal({
         ref={dialog}
         className={`modal ${wide ? "modal-wide" : ""}`}
         role="dialog"
+        data-handy-modal
         aria-modal="true"
         aria-labelledby={headingId}
         tabIndex={-1}

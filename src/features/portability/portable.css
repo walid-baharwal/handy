@@ -1,0 +1,16 @@
+.portable-json {
+  max-height: 14rem;
+  margin: 8px 0 0;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--ink);
+  background: #fffef9;
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.portable-json:focus-visible {
+  outline: 3px solid var(--blue);
+  outline-offset: 3px;
+}

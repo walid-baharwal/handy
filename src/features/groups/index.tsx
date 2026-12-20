@@ -281,6 +281,11 @@ export function GroupEditor({
           />
         </label>
         <div className="target-picker">
+          {choices.length === 0 && (
+            <p className="selection-count">
+              {search.trim() ? "No targets match your search." : "No targets are available."}
+            </p>
+          )}
           {choices.map((choice) => {
             const checked = targets.some((item) => sameTarget(item, choice.target));
             return (
@@ -298,7 +303,7 @@ export function GroupEditor({
             );
           })}
         </div>
-        <p className="selection-count">
+        <p className="selection-count" role="status">
           {targets.length} target{targets.length === 1 ? "" : "s"} selected
         </p>
         <div className="modal-actions">

@@ -1,0 +1,78 @@
+.control-table.service-table {
+  min-width: 0;
+  table-layout: fixed;
+}
+
+.service-table .service-label-column {
+  width: 40%;
+}
+
+.service-table .service-state-column {
+  width: 100px;
+}
+
+.service-table th:last-child,
+.service-table td:last-child {
+  width: auto;
+}
+
+.service-table .table-stack {
+  min-width: 0;
+}
+
+.service-table .table-stack strong,
+.service-table .service-name strong {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.service-table .table-child-row > th,
+.service-table .service-table-empty {
+  padding-inline-start: clamp(16px, 3vw, 34px);
+}
+
+.service-table .table-child-row:hover > th {
+  background: #f0f3e8;
+}
+
+.service-table-controls,
+.stack-management {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.service-table-controls button {
+  min-height: 29px;
+  padding: 5px 8px;
+  font-family: ui-monospace, monospace;
+  font-size: 10px;
+}
+
+.service-table-controls > .stop,
+.service-table-controls > .primary {
+  margin-inline-start: auto;
+}
+
+@media (max-width: 660px) {
+  .service-table .service-label-column {
+    width: 34%;
+  }
+
+  .service-table .service-state-column {
+    width: 83px;
+  }
+
+  .service-table th,
+  .service-table td {
+    padding: 9px 6px;
+  }
+
+  .service-table .folder-icon {
+    display: none;
+  }
+}

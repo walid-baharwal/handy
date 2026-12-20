@@ -20,6 +20,7 @@ import type {
   StorageInventory,
   ScopedSetting,
 } from "./types";
+import "./resources.css";
 
 const dimensions = {
   cpu: "CPU",
@@ -230,7 +231,7 @@ export function ResourcesView({
   }
 
   return (
-    <section className="page">
+    <section className="page resources-page">
       <PageHeader
         eyebrow={`Control room / lab ${labId}`}
         title="Resources"
@@ -253,10 +254,10 @@ export function ResourcesView({
           <span>{error}</span>
         </div>
       )}
-      <section className="runtime-panel" aria-label="Host availability">
-        <div className="form-section-head">
+      <section className="resource-section" aria-label="Host availability">
+        <div className="resource-section-head">
           <div>
-            <strong>Host availability</strong>
+            <h2>Host availability</h2>
             {status && (
               <small>
                 Sampled {new Date(status.host.sampledAt).toLocaleTimeString()}
@@ -272,7 +273,7 @@ export function ResourcesView({
         {status?.dimensions.map((item) => {
           const metric = availableMetric(status.host, item);
           return (
-            <div key={`${item.dimension}:${item.deviceId ?? ""}`} className="operation-row">
+            <div key={`${item.dimension}:${item.deviceId ?? ""}`} className="resource-detail">
               <strong>
                 {dimensions[item.dimension]} {item.deviceId}
               </strong>
@@ -288,7 +289,7 @@ export function ResourcesView({
           );
         })}
         {status && (
-          <div className="operation-row">
+          <div className="resource-detail">
             <small>
               Processes: {status.host.processCount.value ?? "Unavailable"} ·{" "}
               {status.host.processCount.reason || status.host.processCount.source}
@@ -298,8 +299,11 @@ export function ResourcesView({
           </div>
         )}
       </section>
-      <section className="runtime-panel" aria-label="Estimate a launch">
-        <form onSubmit={estimate}>
+      <section className="resource-section" aria-label="Estimate a launch">
+        <div className="resource-section-head">
+          <h2>Estimate a launch</h2>
+        </div>
+        <form className="resource-control-row" onSubmit={estimate}>
           <label>
             Launch target
             <select
@@ -350,19 +354,22 @@ export function ResourcesView({
           />
         )}
       </section>
-      <section className="runtime-panel" aria-label="Service resource settings">
-        <div className="form-section-head">
+      <section className="resource-section" aria-label="Service resource settings">
+        <div className="resource-section-head">
           <div>
-            <strong>Service resources</strong>
+            <h2>Service resources</h2>
             <small>Usage and peaks are for the current generation.</small>
           </div>
         </div>
+        {policy?.services.length === 0 && (
+          <p className="resource-empty">No service resources to configure in this lab.</p>
+        )}
         {policy?.services.map((service) => {
           const observed = usage.find((item) => item.serviceId === service.serviceId);
           const current = observed && runtime.get(observed.instanceId);
           const measured = current?.generationId === observed?.generationId ? observed : undefined;
           return (
-            <div className="activation-row" key={service.serviceId}>
+            <div className="resource-detail resource-service" key={service.serviceId}>
               <div>
                 <strong>{name(service.serviceId)}</strong>
                 <small>
@@ -428,31 +435,33 @@ export function ResourcesView({
           </div>
         )}
       </section>
-      <section className="runtime-panel" aria-label="Storage inventory">
-        <div className="form-section-head">
-          <strong>Storage</strong>
+      <section className="resource-section" aria-label="Storage inventory">
+        <div className="resource-section-head">
+          <h2>Storage</h2>
+        </div>
+        <div className="resource-control-row">
+          <label>
+            Optional approved Docker engine
+            <select
+              value={engineServiceId}
+              disabled={storageBusy}
+              onChange={(event) => {
+                setEngineServiceId(event.target.value);
+                setStorage(undefined);
+              }}
+            >
+              <option value="">Profile filesystem only</option>
+              {Object.values(config.commands).map((command) => (
+                <option key={command.id} value={command.id}>
+                  {command.name}
+                </option>
+              ))}
+            </select>
+          </label>
           <button type="button" disabled={storageBusy} onClick={() => void loadStorage()}>
-            Inspect storage
+            {storageBusy ? "Inspecting…" : "Inspect storage"}
           </button>
         </div>
-        <label>
-          Optional approved Docker engine
-          <select
-            value={engineServiceId}
-            disabled={storageBusy}
-            onChange={(event) => {
-              setEngineServiceId(event.target.value);
-              setStorage(undefined);
-            }}
-          >
-            <option value="">Profile filesystem only</option>
-            {Object.values(config.commands).map((command) => (
-              <option key={command.id} value={command.id}>
-                {command.name}
-              </option>
-            ))}
-          </select>
-        </label>
         {storage && (
           <>
             <small>
@@ -464,7 +473,7 @@ export function ResourcesView({
               <small>Docker storage is a daemon-wide estimate for the approved local engine.</small>
             )}
             {storage.categories.map((item) => (
-              <div className="operation-row" key={item.id}>
+              <div className="resource-detail" key={item.id}>
                 <strong>
                   {item.id} · {formatBytes(item.bytes)}
                 </strong>
@@ -491,6 +500,7 @@ export function ResourcesView({
         ) : (
           <ServiceBudgetEditor
             service={edit}
+            staged={draft.filter((change) => change.serviceId === edit.serviceId).slice(-1)[0]}
             name={name(edit.serviceId)}
             devices={status?.host.gpus.map((gpu) => ({ id: gpu.deviceId, name: gpu.name })) ?? []}
             onClose={() => setEdit(undefined)}
@@ -518,7 +528,7 @@ export function ResourcesView({
             {error && <p role="alert">{error}</p>}
             {stale && <p role="status">The policy or definitions changed.</p>}
             {review.preview.changes.map((change) => (
-              <div className="operation-row" key={`${change.serviceId}:${change.scope}`}>
+              <div className="resource-detail" key={`${change.serviceId}:${change.scope}`}>
                 <strong>
                   {name(change.serviceId)} ·{" "}
                   {change.scope === "lab" ? "Lab override" : "Service default"}
@@ -528,7 +538,7 @@ export function ResourcesView({
               </div>
             ))}
             {reserve && (
-              <div className="operation-row">
+              <div className="resource-detail">
                 <strong>System reserve</strong>
                 <small>
                   Before: {review.preview.reserveBefore.cpuPercent}% CPU ·{" "}
