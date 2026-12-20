@@ -226,6 +226,11 @@ export function LocalBuild({
               <span>{error}</span>
             </div>
           )}
+          <small>
+            Use a clean worktree at the exact commit. Every Dockerfile stage must start with
+            <code> FROM scratch</code>. Build with files from the committed context or earlier
+            stages. Network access and build credentials are unavailable.
+          </small>
           <label>
             Approved worktree
             <select
@@ -241,11 +246,16 @@ export function LocalBuild({
               ))}
             </select>
           </label>
+          {bindings.length === 0 && (
+            <small>Add an approved worktree in Bindings to preview a build.</small>
+          )}
           <label>
             Exact Git commit
             <input
               required
               className="mono-input"
+              pattern="([0-9a-f]{40}|[0-9a-f]{64})"
+              title="Full lowercase Git commit ID"
               value={commit}
               onChange={(event) => setCommit(event.target.value)}
             />
@@ -290,7 +300,8 @@ export function LocalBuild({
               <input
                 required
                 type="number"
-                min="1"
+                min="16"
+                max="4096"
                 step="1"
                 value={memory}
                 onChange={(event) => setMemory(event.target.value)}
@@ -302,6 +313,7 @@ export function LocalBuild({
                 required
                 type="number"
                 min="1"
+                max="16"
                 step="1"
                 value={cpuCount}
                 onChange={(event) => setCpuCount(event.target.value)}

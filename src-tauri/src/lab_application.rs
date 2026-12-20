@@ -931,6 +931,7 @@ pub(super) struct IsolatedAllocation {
     generation: String,
     values: BTreeMap<OsString, OsString>,
     _leases: Vec<PortLease>,
+    port_requests: Vec<crate::lab_isolation::port_leases::PortRequest>,
 }
 
 impl Data {
@@ -1262,6 +1263,11 @@ impl HandyApplication {
                         generation,
                         values,
                         _leases: leases,
+                        port_requests: declaration
+                            .ports
+                            .iter()
+                            .map(|port| port.request.clone())
+                            .collect(),
                     },
                 );
             }
@@ -1282,6 +1288,12 @@ impl HandyApplication {
         };
         if declaration.dependency_ports.is_empty() {
             return Ok(BTreeMap::new());
+        }
+        if !crate::runtime::LISTENER_PROOF_SUPPORTED {
+            return Err(format!(
+                "LAB_PORT_PROOF_UNSUPPORTED: {}",
+                crate::runtime::LISTENER_PROOF_UNSUPPORTED_MESSAGE
+            ));
         }
         let providers = {
             let data = self.data.lock().unwrap();
@@ -1391,8 +1403,9 @@ impl HandyApplication {
             .iter()
             .map(|lease| lease.allocation().clone())
             .collect();
-        crate::lab_isolation::dependency_ports::tcp_probe_endpoint(&allocations, port)
-            .map(|endpoint| (endpoint.into(), true))
+        use crate::lab_isolation::dependency_ports::{tcp_probe_endpoint, tcp_probe_port};
+        let request = tcp_probe_port(stored.port_requests.iter(), host, port)?;
+        tcp_probe_endpoint(&allocations, request).map(|endpoint| (endpoint.into(), true))
     }
 
     pub(super) async fn owned_tcp_proof(
@@ -1642,6 +1655,40 @@ mod configuration_tests {
                 .unwrap(),
             Some(binding),
         );
+        {
+            use crate::dependency_graph::{ReadinessPolicy, ReadinessProbe};
+            app.data
+                .lock()
+                .unwrap()
+                .definitions
+                .definitions
+                .readiness
+                .insert(
+                    "service".into(),
+                    ReadinessPolicy {
+                        probe: Some(ReadinessProbe::Tcp {
+                            host: std::net::Ipv4Addr::LOCALHOST.into(),
+                            port: 54321,
+                        }),
+                        ..ReadinessPolicy::default()
+                    },
+                );
+        }
+        let target = TargetRef {
+            kind: TargetKind::Command,
+            id: "service".into(),
+        };
+        let error = app.preview_launch_plan(&target, &lab.lab_id).unwrap_err();
+        assert_eq!(
+            error.code,
+            if crate::runtime::LISTENER_PROOF_SUPPORTED {
+                "LAB_TCP_PROBE_UNBOUND"
+            } else {
+                "LAB_PORT_PROOF_UNSUPPORTED"
+            }
+        );
+        assert!(app.preview_launch_plan(&target, DEFAULT_LAB_ID).is_ok());
+        assert!(app.snapshot().operations.is_empty());
         crate::core_tests::close_profile(app, &directory).await;
     }
 

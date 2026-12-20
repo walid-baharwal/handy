@@ -135,6 +135,12 @@ See the [development plan](docs/DEVELOPMENT_PLAN.md) for acceptance evidence and
 
 MIT
 
+## Current isolation limits
+
+Handy verifies the owner of a scoped TCP or local HTTP listener using Linux process information. Scoped listener readiness fails closed on macOS and Windows; UDP dependency-port propagation is unavailable until it can be verified. Approved remote endpoints are observations, not managed services.
+
+Cleanup removes only resources Handy can identify and verify as its own. Docker volumes and project-wide objects without exact supported identity are retained. Typed Compose sources support a constrained, self-contained subset; unsupported options are rejected. The full mixed-source, real-engine and packaged portable-rebind workflow has not yet been verified end to end.
+
 ## Backups and upgrading
 
 On Fedora, Handy normally stores its profile at `$XDG_DATA_HOME/app.handy.desktop`, or `~/.local/share/app.handy.desktop` when `XDG_DATA_HOME` is unset. Quit Handy from the tray before backing up; copy the entire profile directory so configuration, receipt database, migration marker and backups remain together. Do not copy a live SQLite database by itself.

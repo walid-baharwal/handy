@@ -25,6 +25,7 @@ export interface RegistrySource {
   platform: string;
   curlExecutable: string;
   tokenOrigin?: string;
+  blobRedirectOrigin?: string;
   tagPrefix?: string;
   pullRequestAnnotation?: string;
 }

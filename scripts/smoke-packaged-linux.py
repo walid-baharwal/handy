@@ -25,6 +25,12 @@ gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, Gio, GLib
 
 
+# AT-SPI 2.44 calls role 43 PUSH_BUTTON. Newer versions also expose BUTTON.
+BUTTON_ROLE = getattr(Atspi.Role, "BUTTON", None)
+if BUTTON_ROLE is None:
+    BUTTON_ROLE = Atspi.Role.PUSH_BUTTON
+
+
 def wait_for(description, check, seconds=25):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -70,13 +76,13 @@ class NativeUI:
     def find(self, role, label, scope=None, exact=True):
         for node in descendants(scope or self.app):
             try:
-                if node.get_role_name() == role and (node.get_name() == label if exact else label in node.get_name()):
+                if node.get_role() == role and (node.get_name() == label if exact else label in node.get_name()):
                     return node
             except GLib.Error:
                 continue
         return None
 
-    def click(self, label, scope=None, role="button", exact=True):
+    def click(self, label, scope=None, role=BUTTON_ROLE, exact=True):
         node = wait_for(label, lambda: self.find(role, label, scope, exact))
         node.get_component_iface().scroll_to(Atspi.ScrollType.ANYWHERE)
         assert node.get_action_iface().do_action(0), "Could not activate " + label
@@ -85,7 +91,7 @@ class NativeUI:
     def fill(self, label, value, index=0, exact=True):
         def find_entry():
             entries = [node for node in descendants(self.app)
-                       if node.get_role_name() == "entry"
+                       if node.get_role() == Atspi.Role.ENTRY
                        and (node.get_name() == label if exact else label in node.get_name())]
             return entries[index] if len(entries) > index else None
         entry = wait_for(label, find_entry)
@@ -104,7 +110,7 @@ class NativeUI:
                                            and Atspi.Text.get_text(node, 0, -1) == label):
                 current = node
                 for _ in range(12):
-                    if self.find("button", button, current):
+                    if self.find(BUTTON_ROLE, button, current):
                         return current
                     current = current.get_parent()
                     if current is None:
@@ -246,6 +252,8 @@ def run(args):
                           XDG_CACHE_HOME=str(root / "cache"), GDK_BACKEND="x11", NO_AT_BRIDGE="0",
                           GTK_MODULES="atk-bridge", SHELL="/bin/sh", LIBGL_ALWAYS_SOFTWARE="1", HANDY_SMOKE_SECRET=secret)
         os.environ.pop("WAYLAND_DISPLAY", None)
+        subprocess.run(["dbus-update-activation-environment", "DISPLAY", "XDG_RUNTIME_DIR", "GDK_BACKEND"],
+                       check=True, timeout=10)
         for executable, options in [("/usr/libexec/at-spi-bus-launcher", ["--launch-immediately"]),
                                     ("/usr/libexec/at-spi2-registryd", [])]:
             processes.append(subprocess.Popen([executable] + options, stdout=native_log, stderr=native_log))
@@ -254,7 +262,7 @@ def run(args):
         desktop = Atspi.get_desktop(0)
         app = subprocess.Popen([str(args.binary)], stdout=native_log, stderr=native_log)
         application = wait_for("packaged desktop", lambda: next((node for node in descendants(desktop)
-                                if node.get_role_name() == "application" and node.get_name() == "handy"), None))
+                                if node.get_role() == Atspi.Role.APPLICATION and node.get_name() == "handy"), None))
         ui = NativeUI(application, args.xdotool)
         ui.click("Enable local automation")
         wait_for("MCP enabled through UI", connection_file.exists)
@@ -305,7 +313,7 @@ def run(args):
             ui.click("New recipe")
             ui.fill("Group name", name)
             for selection in selections:
-                checkbox = wait_for("target " + selection, lambda: ui.find("check box", selection, exact=False))
+                checkbox = wait_for("target " + selection, lambda: ui.find(Atspi.Role.CHECK_BOX, selection, exact=False))
                 checkbox.get_action_iface().do_action(0)
             ui.click("Preview group")
             ui.click("Apply changes")
@@ -340,8 +348,8 @@ def run(args):
             ui.click("03 Console", exact=False)
             for service_name, state in expected.items():
                 wait_for("UI service " + service_name + " " + state,
-                         lambda service_name=service_name, state=state: ui.find("button", service_name, exact=False)
-                         and state in ui.find("button", service_name, exact=False).get_name().lower())
+                         lambda service_name=service_name, state=state: ui.find(BUTTON_ROLE, service_name, exact=False)
+                         and state in ui.find(BUTTON_ROLE, service_name, exact=False).get_name().lower())
             ui_text = text(application)
             assert secret not in ui_text
             (evidence / (name + ".json")).write_text(json.dumps(snapshot, indent=2) + "\n")
@@ -431,8 +439,8 @@ def run(args):
         assert app.wait(timeout=15) == 0
         report["checks"].append("Quit Handy through the native tray menu exited cleanly")
         app = subprocess.Popen([str(args.binary)], stdout=native_log, stderr=native_log)
-        wait_for("reopened packaged UI", lambda: any(node.get_role_name() == "button" and node.get_name() == "Enable local automation" for node in descendants(desktop)))
-        application = next(node for node in descendants(desktop) if node.get_role_name() == "application" and node.get_name() == "handy")
+        wait_for("reopened packaged UI", lambda: any(node.get_role() == BUTTON_ROLE and node.get_name() == "Enable local automation" for node in descendants(desktop)))
+        application = next(node for node in descendants(desktop) if node.get_role() == Atspi.Role.APPLICATION and node.get_name() == "handy")
         ui = NativeUI(application, args.xdotool)
         ui.click("Enable local automation")
         client = McpClient(args.binary, connection_file, native_log)
@@ -458,7 +466,7 @@ def run(args):
 
         def recipient_application():
             return next((node for node in descendants(desktop)
-                         if node.get_role_name() == "application" and node.get_name() == "handy"
+                         if node.get_role() == Atspi.Role.APPLICATION and node.get_name() == "handy"
                          and any(child.get_name() == "Enable local automation" for child in descendants(node))), None)
 
         application = wait_for("fresh recipient packaged UI", recipient_application)
@@ -495,7 +503,7 @@ def run(args):
         ui.click("02 Recipes")
         imported_row = wait_for("imported recipe on the recipient desktop",
                                 lambda: ui.containing("Agent recipe", "Run"))
-        run_button = ui.find("button", "Run", imported_row)
+        run_button = ui.find(BUTTON_ROLE, "Run", imported_row)
         assert not run_button.get_state_set().contains(Atspi.StateType.SENSITIVE)
         blocked = cli("start", "--recipe", local_recipe, "--session", preview["sessionId"],
                       "--request-id", str(uuid.uuid4()), expected=4)

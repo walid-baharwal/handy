@@ -755,10 +755,10 @@ pub fn tools() -> Vec<Tool> {
         "labId":{"type":"string"},"serviceId":{"type":"string"},"bindingId":{"type":"string"},
         "expectedSessionId":{"type":"string","format":"uuid"},
         "recipe":{"type":"object","properties":{
-            "commit":{"type":"string"},"context":{"type":"string"},"dockerfile":{"type":"string"},
-            "platform":{"type":"string"},"network":{"const":"none"},
-            "memoryBytes":{"type":"integer","minimum":1},"cpuCount":{"type":"integer","minimum":1},
-            "useCache":{"type":"boolean"},"arguments":{"type":"object","additionalProperties":{"type":"string"}},
+            "commit":{"type":"string","pattern":"^([0-9a-f]{40}|[0-9a-f]{64})$"},"context":{"type":"string"},"dockerfile":{"type":"string"},
+            "platform":{"type":"string","pattern":"^linux/"},"network":{"const":"none"},
+            "memoryBytes":{"type":"integer","minimum":16777216,"maximum":4294967296_u64},"cpuCount":{"type":"integer","minimum":1,"maximum":16},
+            "useCache":{"type":"boolean"},"arguments":{"type":"object","maxProperties":32,"additionalProperties":{"type":"string","maxLength":1024}},
             "credentialRefs":{"type":"array","maxItems":0}
         },"required":["commit","context","dockerfile","platform","network","memoryBytes","cpuCount","useCache"],"additionalProperties":false}
     },"required":["labId","serviceId","bindingId","expectedSessionId","recipe"],"additionalProperties":false});
@@ -783,7 +783,7 @@ pub fn tools() -> Vec<Tool> {
         ("handy_endpoint_list", "List connections approved as read-only endpoints in the desktop.", empty.clone(), true),
         ("handy_endpoint_inspect", "Read the sanitized scope of one desktop-approved endpoint.", endpoint.clone(), true),
         ("handy_endpoint_observe", "Send one bounded HEAD request to an approved endpoint and report status and timing. Redirects are disallowed.", endpoint, true),
-        ("handy_image_build_preview", "Preview an exact local build for desktop approval. Returns source and archive identities, limits and argument names without running a build.", build_preview, true),
+        ("handy_image_build_preview", "Review a credential-free offline build from a clean approved worktree at its exact commit. Returns archive and recipe identities, limits and argument names. Open the build review in the desktop to approve and run it.", build_preview, true),
         ("handy_image_discover", "Explicitly discover published OCI candidates from one desktop-approved source. Does not pull or build.", discover, true),
         ("handy_image_list", "List a cached page of image candidates for one lab service.", image_list.clone(), true),
         ("handy_image_refresh", "Explicitly refresh the image catalog from approved sources for one lab service.", image_list, true),

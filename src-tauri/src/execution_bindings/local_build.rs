@@ -85,6 +85,7 @@ pub enum LocalBuildError {
     Worktree(WorktreeError),
     SourceChanged,
     ArchiveUnavailable,
+    ArchiveTimedOut,
     ArchiveTooLarge,
     InvalidArchive,
     UnsupportedDockerfile,
@@ -359,7 +360,7 @@ async fn reviewed_archive(
         Ok(output)
     })
     .await
-    .map_err(|_| LocalBuildError::ArchiveUnavailable)??;
+    .map_err(|_| LocalBuildError::ArchiveTimedOut)??;
     reader
         .verify_exact_commit(source.root.clone(), &recipe.commit)
         .await
@@ -427,7 +428,7 @@ fn tar_text(bytes: &[u8]) -> Result<&str, LocalBuildError> {
 }
 
 fn validate_dockerfile(dockerfile: &str) -> Result<(), LocalBuildError> {
-    let mut aliases = BTreeSet::new();
+    let mut aliases = BTreeMap::new();
     let mut stages = 0usize;
     for line in dockerfile
         .lines()
@@ -459,7 +460,7 @@ fn validate_dockerfile(dockerfile: &str) -> Result<(), LocalBuildError> {
                         if base.eq_ignore_ascii_case("scratch")
                             && alias_keyword.eq_ignore_ascii_case("AS")
                             && valid_key(alias)
-                            && aliases.insert(alias.to_ascii_lowercase()) => {}
+                            && aliases.insert(alias.to_ascii_lowercase(), stages).is_none() => {}
                     _ => return Err(LocalBuildError::UnsupportedDockerfile),
                 }
                 stages += 1;
@@ -473,7 +474,9 @@ fn validate_dockerfile(dockerfile: &str) -> Result<(), LocalBuildError> {
                     if !(source
                         .parse::<usize>()
                         .is_ok_and(|index| index < stages.saturating_sub(1))
-                        || aliases.contains(&source.to_ascii_lowercase()))
+                        || aliases
+                            .get(&source.to_ascii_lowercase())
+                            .is_some_and(|index| *index < stages.saturating_sub(1)))
                         || files.trim_start().starts_with("--")
                     {
                         return Err(LocalBuildError::UnsupportedDockerfile);
@@ -619,5 +622,26 @@ impl BuildScratch {
 impl Drop for BuildScratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_copy_requires_an_earlier_stage() {
+        assert!(validate_dockerfile(
+            "FROM scratch AS files\nFROM scratch\nCOPY --from=files /hello /hello"
+        )
+        .is_ok());
+        assert_eq!(
+            validate_dockerfile("FROM scratch AS files\nCOPY --from=files /hello /hello"),
+            Err(LocalBuildError::UnsupportedDockerfile),
+        );
+        assert_eq!(
+            validate_dockerfile("FROM scratch\nCOPY --from=external /hello /hello"),
+            Err(LocalBuildError::UnsupportedDockerfile),
+        );
     }
 }

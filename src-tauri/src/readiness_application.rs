@@ -505,8 +505,27 @@ impl HandyApplication {
                 });
                 let missing_portable = strict
                     && !definitions.portable_launch_bindings_ready(id, selected_worktree, isolated);
-                let scoped_http_mismatch = strict
-                    && data.is_isolated_lab(lab_id)
+                let scoped = strict && data.is_isolated_lab(lab_id);
+                let needs_listener_proof = matches!(
+                    &policy.probe,
+                    Some(ReadinessProbe::Tcp { .. } | ReadinessProbe::Http { .. })
+                ) || isolated
+                    .is_some_and(|binding| !binding.dependency_ports.is_empty());
+                let scoped_tcp_mismatch = scoped
+                    && match &policy.probe {
+                        Some(ReadinessProbe::Tcp { host, port }) => {
+                            isolated.is_none_or(|binding| {
+                                crate::lab_isolation::dependency_ports::tcp_probe_port(
+                                    binding.ports.iter().map(|port| &port.request),
+                                    *host,
+                                    *port,
+                                )
+                                .is_none()
+                            })
+                        }
+                        _ => false,
+                    };
+                let scoped_http_mismatch = scoped
                     && match &policy.probe {
                         Some(ReadinessProbe::Http { endpoint_id }) => definitions
                             .local
@@ -541,34 +560,40 @@ impl HandyApplication {
                                 .any(|dependency| dependency.service_id == mapping.service_id)
                         })
                     });
-                let blocker =
-                    if isolation.is_err() || unbound_dependency_port || scoped_http_mismatch {
-                        Some(PreflightFailure::BindingMissing)
-                    } else if endpoint
-                        .is_some_and(|id| !definitions.local.approved_endpoints.contains_key(id))
-                    {
-                        Some(PreflightFailure::EndpointUnapproved)
-                    } else if missing_portable {
-                        Some(PreflightFailure::BindingMissing)
-                    } else if strict
-                        && kind != NodeKind::Remote
-                        && !record.approved()
-                        && !definitions.portable_launch_approved(id)
-                    {
-                        Some(PreflightFailure::ExecutionUnapproved)
-                    } else if strict
-                        && imported.is_none()
-                        && kind != NodeKind::Remote
-                        && !definitions.missing_bindings(service).is_empty()
-                    {
-                        Some(PreflightFailure::BindingMissing)
-                    } else if matches!(&policy.probe, Some(ReadinessProbe::Command))
-                        && !has_status_command(record)
-                    {
-                        Some(PreflightFailure::ExecutionUnapproved)
-                    } else {
-                        None
-                    };
+                let blocker = if scoped
+                    && needs_listener_proof
+                    && !crate::runtime::LISTENER_PROOF_SUPPORTED
+                {
+                    Some(PreflightFailure::ScopedPortProofUnsupported)
+                } else if scoped_tcp_mismatch && isolation.is_ok() {
+                    Some(PreflightFailure::ScopedTcpPortUnbound)
+                } else if isolation.is_err() || unbound_dependency_port || scoped_http_mismatch {
+                    Some(PreflightFailure::BindingMissing)
+                } else if endpoint
+                    .is_some_and(|id| !definitions.local.approved_endpoints.contains_key(id))
+                {
+                    Some(PreflightFailure::EndpointUnapproved)
+                } else if missing_portable {
+                    Some(PreflightFailure::BindingMissing)
+                } else if strict
+                    && kind != NodeKind::Remote
+                    && !record.approved()
+                    && !definitions.portable_launch_approved(id)
+                {
+                    Some(PreflightFailure::ExecutionUnapproved)
+                } else if strict
+                    && imported.is_none()
+                    && kind != NodeKind::Remote
+                    && !definitions.missing_bindings(service).is_empty()
+                {
+                    Some(PreflightFailure::BindingMissing)
+                } else if matches!(&policy.probe, Some(ReadinessProbe::Command))
+                    && !has_status_command(record)
+                {
+                    Some(PreflightFailure::ExecutionUnapproved)
+                } else {
+                    None
+                };
                 (
                     id.clone(),
                     GraphNode {
@@ -628,6 +653,14 @@ impl HandyApplication {
                 }
             }
             let code = match &issue {
+                dependency_graph::GraphIssue::Preflight {
+                    failure: PreflightFailure::ScopedPortProofUnsupported,
+                    ..
+                } => return AppError::new("LAB_PORT_PROOF_UNSUPPORTED", crate::runtime::LISTENER_PROOF_UNSUPPORTED_MESSAGE),
+                dependency_graph::GraphIssue::Preflight {
+                    failure: PreflightFailure::ScopedTcpPortUnbound,
+                    ..
+                } => return AppError::new("LAB_TCP_PROBE_UNBOUND", "Match the loopback address and port to a scoped TCP binding. A service with a single dynamic TCP port can use that port."),
                 dependency_graph::GraphIssue::UndefinedReadiness { .. } => "READINESS_UNDEFINED",
                 dependency_graph::GraphIssue::Preflight {
                     failure: PreflightFailure::ExecutionUnapproved,

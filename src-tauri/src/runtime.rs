@@ -1,5 +1,6 @@
 #[path = "tcp_owner.rs"]
 mod tcp_owner;
+pub(crate) use tcp_owner::{LISTENER_PROOF_SUPPORTED, LISTENER_PROOF_UNSUPPORTED_MESSAGE};
 
 #[path = "container_runtime.rs"]
 mod container_runtime;

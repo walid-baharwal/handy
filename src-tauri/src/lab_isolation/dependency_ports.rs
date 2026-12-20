@@ -1,5 +1,5 @@
 //! Pure mapping for explicitly declared dependencies of an isolated process.
-use super::port_leases::{PortAllocation, Transport};
+use super::port_leases::{PortAllocation, PortRequest, Transport};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -83,27 +83,40 @@ pub fn bind_dependency_ports<'a>(
     Ok(result)
 }
 
-pub fn tcp_probe_endpoint(
-    allocations: &[PortAllocation],
-    requested_port: u16,
-) -> Option<(IpAddr, u16)> {
-    let mut exact = allocations
-        .iter()
-        .filter(|port| port.transport == Transport::Tcp && port.host_port == requested_port);
+pub(crate) fn tcp_probe_port<'a>(
+    requests: impl Iterator<Item = &'a PortRequest> + Clone,
+    host: IpAddr,
+    port: u16,
+) -> Option<&'a PortRequest> {
+    let mut tcp = requests.filter(|request| request.transport == Transport::Tcp);
+    let mut exact = tcp.clone().filter(|request| {
+        request.port == port && request.port != 0 && loopback_address(request.address) == host
+    });
     if let Some(first) = exact.next() {
-        return exact
-            .next()
-            .is_none()
-            .then(|| (loopback_address(first.address), first.host_port));
+        return exact.next().is_none().then_some(first);
     }
-    let mut available = allocations
-        .iter()
-        .filter(|port| port.transport == Transport::Tcp);
-    let only = available.next()?;
-    available
+    let only = tcp.next()?;
+    // The legacy numeric probe can follow one explicitly dynamic TCP allocation.
+    (only.port == 0 && tcp.next().is_none() && loopback_address(only.address) == host)
+        .then_some(only)
+}
+
+pub(crate) fn tcp_probe_endpoint(
+    allocations: &[PortAllocation],
+    request: &PortRequest,
+) -> Option<(IpAddr, u16)> {
+    let mut matches = allocations.iter().filter(|allocation| {
+        allocation.name == request.name
+            && allocation.transport == Transport::Tcp
+            && allocation.address == request.address
+            && allocation.host_port != 0
+            && (request.port == 0 || allocation.host_port == request.port)
+    });
+    let first = matches.next()?;
+    matches
         .next()
         .is_none()
-        .then(|| (loopback_address(only.address), only.host_port))
+        .then(|| (loopback_address(first.address), first.host_port))
 }
 
 fn loopback_address(address: IpAddr) -> IpAddr {
@@ -166,10 +179,22 @@ mod tests {
             result[std::ffi::OsStr::new("DB_PORT")],
             OsString::from("42193")
         );
+        let host = "127.0.0.1".parse().unwrap();
+        let mut request = PortRequest {
+            name: "sql".into(),
+            address: ports[0].address,
+            port: 0,
+            transport: Transport::Tcp,
+        };
         assert_eq!(
-            tcp_probe_endpoint(&ports, 5432),
-            Some(("127.0.0.1".parse().unwrap(), 42193))
+            tcp_probe_port(std::iter::once(&request), host, 5432)
+                .and_then(|request| tcp_probe_endpoint(&ports, request)),
+            Some((host, 42193))
         );
+        request.port = 42193;
+        assert!(tcp_probe_port(std::iter::once(&request), host, 5432).is_none());
+        assert!(tcp_probe_port(std::iter::once(&request), "::1".parse().unwrap(), 42193).is_none());
+        assert!(tcp_probe_port(std::iter::once(&request), host, 42193).is_some());
         assert_eq!(
             bind_dependency_ports("lab-a", &mappings, &expected, |_| Some(ProviderPorts {
                 instance_id: "a-db",

@@ -109,6 +109,8 @@ pub enum PreflightFailure {
     BindingMissing,
     BindingConflict,
     EndpointUnapproved,
+    ScopedPortProofUnsupported,
+    ScopedTcpPortUnbound,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
