@@ -2,7 +2,7 @@
 
 [Roadmap](../DEVELOPMENT_PLAN.md) · [Phase 2](02-instances.md) · [Verification](verification.md)
 
-The Phase 2 commands below are available through the running desktop. Commands explicitly assigned to later phases remain design targets. See the [agent guide](../agent-guide.md) for setup and examples.
+The [agent guide](../agent-guide.md) covers the installed CLI, local automation controls and current examples. Use offline help from the installed executable to check that build’s command surface.
 
 ## Process and access model
 
@@ -10,18 +10,19 @@ An agent host can run a script that calls Handy, checks exit codes and returns j
 
 1. Parse native arguments in [main.rs](../../src-tauri/src/main.rs) before GUI setup. Preserve desktop launches, platform launch arguments and `handy mcp [--connection PATH]`. Unknown CLI commands exit with usage. Help and version work offline.
 2. For typed commands use the same [authenticated connection](../../src-tauri/src/ipc.rs) as the bridge. Create an in-process Rust MCP client as demonstrated in [core tests](../../src-tauri/src/core_tests.rs). Consume structured results and check protocol and tool errors. Keep the application store and process manager inside the desktop.
-3. Discover the connection using the existing app data directory or explicit `--connection PATH`. Read the token from its protected file. Never print the token or accept it as an argument. Respect disabled access, rotation and revocation. A CLI command must not enable access or launch the desktop.
+3. Discover the connection using the existing app data directory or explicit `--connection PATH`. The desktop displays the path under **Automation settings**. Read the token from its protected file. Never print the token or accept it as an argument. Respect disabled access, rotation and revocation. A CLI command must not enable access or launch the desktop.
 4. Use server-issued automation session IDs for attribution. Display these in the UI as local automation alongside desktop actions. A client-supplied name is only a display hint. Opening and closing a CLI process changes no activation ownership.
 5. Keep existing MCP tools callable with their original parameters. Add optional filters and compact response modes to the tools that need them. Add focused tools for later operations. Replace hard-coded tool counts in tests with required-name and schema checks when the catalog expands.
 
-## Phase 2 command surface
+## Discovery, lifecycle and logs
 
 | Command | Behavior |
 | --- | --- |
 | `handy --help`, `handy <command> --help`, `handy --version` | Discover commands, examples, limits, exit codes and required access. |
 | `handy status --json` | Return session, revision, config revision, service counts by lifecycle and health, and active acquisition count. No command text, history or logs. |
 | `handy projects list`, `handy recipes list` | Return stable IDs and names. Resolve a recipe through the application when membership is requested. |
-| `handy services list` | Support `--project`, `--recipe`, `--service`, `--status`, `--health`, `--managed` and `--fields`. Default to ID, name, status, health and ownership summary. |
+| `handy labs list`, `handy labs inspect --lab ID --resources` | List lab identities and optionally show a selected lab’s recorded resource summary. The summary requires no engine scan. |
+| `handy services list` | Support `--lab` or `--all-labs` and filters `--name`, `--project`, `--recipe`, `--service`, `--status`, `--health`, `--managed` and `--fields`. Default to ID, name, status, health and ownership summary. |
 | `handy activations list` | Return active and unresolved acquisitions, their targets, initiators and held instance IDs. |
 | `handy start --recipe ID` | Accept exactly one of `--project`, `--recipe` or `--service`. Return a receipt containing operation and activation IDs. A recipe is the batch unit. |
 | `handy start --recipe ID --dry-run --json` | Preview the transitive dependency graph, launch order and release order without creating an activation or receipt. |
@@ -31,21 +32,21 @@ An agent host can run a script that calls Handy, checks exit codes and returns j
 | `handy operation get ID`, `handy operation wait ID` | Accept operation ID or original request UUID. Get returns the recorded state. Wait stops at a terminal state or deadline. |
 | `handy operations list` | List recent operations, with optional state, target and initiator filters and a history cursor. |
 | `handy integration preview --file FILE --json` | Review exact active versions, declared contracts, disposable lab data and observed capacity without contacting a gateway. |
-| `handy logs --service ID` | Read one bounded page. Support `--stream stdout\|stderr\|system`, `--since`, `--contains`, `--limit`, `--max-bytes` and `--cursor`. Omit service to read merged logs. |
+| `handy logs --lab ID --service ID` | Read one bounded page. Support `--stream stdout\|stderr\|system`, `--since`, `--contains`, `--limit`, `--max-bytes` and `--cursor`. Omit service to read merged logs for the selected lab. |
 
 Use exact IDs for mutations. List commands provide names for discovery. Multiple filters narrow results together. Resolve nested recipes on the server and return each matching instance once. Reject unrecognized fields and unsupported filters. Preserve status, IDs and pagination metadata even when a caller selects fields.
 
-List commands accept `--limit` and `--cursor`. Return 50 records by default, up to 200. Order history by descending creation time and operation ID. Order other lists by stable ID. Bind continuation to the original scope and filters. Reject incompatible cursors and signal a reset if the underlying configuration changed.
+Paged lists accept `--limit` and `--cursor`. They return 50 records by default, up to 200. History sorts by descending creation time and operation ID. Other lists use stable ID order. Continuation follows the original scope and filters. Incompatible cursors fail, and a changed configuration can reset pagination. The lab identity list is bounded and unpaged. `--all-labs` cannot be combined with `--cursor`. For paged discovery across labs, list their IDs and page through each with `--lab ID`.
 
 Before creating or starting resources, agents should enumerate the shared project and recipe catalog, inspect candidate definitions and resolve recipe members, then inspect services and activation claims in the intended lab. Compare exact IDs, bindings, versions and observable readiness to the requested use; matching names alone are insufficient. Use `start --dry-run` to review proposed acquisitions without starting them. A subsequent start is a mutation that creates its own activation and may launch missing dependencies or execute configured commands. Preserve other owners' claims. Sanitized or unavailable fields cannot establish private configuration, application compatibility or the absence of external processes; obtain missing facts through an approved path. The [agent guide](../agent-guide.md#inspect-before-creating-or-starting) provides the scoped commands.
 
-**Logs.** Count the UTF-8 bytes of serialized page JSON. Default to 50 entries and 16 KiB for the CLI. Keep the existing server ranges of 1–1,000 entries and 1 KiB–1 MiB. Match literal text after redaction. Interpret `--since` as RFC 3339 or a relative duration such as `5m` anchored on the first page. Treat stderr as a stream, not a severity. Defer `--level` until a source supplies structured severity. Encode the session, sequence and filter identity in the CLI cursor. Changing filters needs a new cursor. Report `hasMore`, `gap` and `reset` explicitly.
+**Logs.** Count the UTF-8 bytes of serialized page JSON. Default to 50 entries and 16 KiB for the CLI. Keep the existing server ranges of 1–1,000 entries and 1 KiB–1 MiB. Match literal text after redaction. Interpret `--since` as RFC 3339 or a relative duration such as `5m` anchored on the first page. Treat stderr as a stream, not a severity. Defer `--level` until a source supplies structured severity. Encode the session, sequence and filter identity in the CLI cursor. Changing the lab, service, stream, time or text filter starts a new query with a new cursor. Report `hasMore`, `gap` and `reset` explicitly.
 
-Measure the minified page under `data` after redaction and bounded cursor encoding. The CLI envelope, trailing newline and MCP frame have separate overhead. Preserve the original MCP page budget. Advance over nonmatches, never past a matching entry left out of the page. Return `LOG_BUDGET_TOO_SMALL` if the smallest valid page cannot fit.
+Measure the minified page under `data` after redaction and bounded cursor encoding. The CLI envelope, trailing newline and MCP frame have separate overhead. Preserve the original MCP page budget. Advance over nonmatches, never past a matching entry left out of the page. Return `LOG_BUDGET_TOO_SMALL` if the smallest valid page cannot fit. The desktop Console uses a separate latest-first history view and follows live output. Its older-page cursor is internal to the desktop. Use `data.cursor` from the CLI response for the next forward page.
 
 ## Machine contract
 
-With `--json`, write one UTF-8 JSON object to stdout, including on failure. Use stderr only for optional human diagnostics. Do not print ANSI, spinners or debug logs to stdout. Keep human output short without the flag. The examples below show the proposed CLI envelope. The existing MCP wire format stays separate.
+With `--json`, write one UTF-8 JSON object to stdout, including on failure. Use stderr only for optional human diagnostics. Do not print ANSI, spinners or debug logs to stdout. Keep human output short without the flag. The examples below show the CLI envelope. The MCP wire format stays separate.
 
 ```json
 {"version":1,"ok":true,"sessionId":"<session>","revision":42,"data":{"operationId":"<operation>","activationId":"<activation>","requestId":"<request>","state":"queued"}}

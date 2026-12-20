@@ -2,7 +2,7 @@
 
 **Start here.** This is the implementation roadmap for the desktop app, CLI and MCP integration. It replaces the delivery order in the [original proposal](mcp-architecture-proposal.md). The [existing MCP guide](mcp-phase-one.md) describes the November build. The [agent guide](agent-guide.md) describes the available local automation commands.
 
-**Next action** · Validate [Phase 8 · Resources and connected labs](plan/08-resources.md) and earlier workflows locally on `fix/local-validation` from [PR #59](https://github.com/walid-baharwal/handy/pull/59) at `97e4d17`. Follow the [local verification sequence](plan/verification.md). Keep all fixes local until the complete candidate passes. For local use, see the [agent guide](agent-guide.md) and [Fedora backup instructions](../README.md#backups-and-upgrading).
+**Next action** · Monitor the current main CI and verify remaining platform and release gaps rather than assuming a merge is a passing check. For current desktop and automation workflows, start at the [documentation index](README.md). Follow the [verification guide](plan/verification.md) for changes and the [Fedora backup instructions](../README.md#backups-and-upgrading) before upgrading.
 
 ## What we are building
 
@@ -22,8 +22,8 @@ Use the row for the current phase and its linked checklist. The phase numbers be
 | [4 · Execution bindings](plan/04-bindings.md) | Switch one worktree, resolve immutable images, approve exact local builds and inspect approved remote dependencies | Mixed-lab switching and restore fixes merged in PRs #41 and #54. Real-engine verification remains open. | `main` |
 | [5 · Dependency readiness](plan/05-readiness.md) | Start in dependency order, wait with deadlines and recover from partial failure | Graph, monitoring and one-shot increments merged; real-stack evidence outstanding | `main` |
 | [6 · Isolated labs](plan/06-isolation.md) | Run independent labs with scoped snapshots, restore and explicit cleanup | Initial isolation, resource controls and exact-container cleanup merged; volume/project-wide cleanup remains constrained | `main` |
-| [7 · Portability](plan/07-portability.md) | Export, preview and import recipes. Demonstrate the packaged workflow end to end. | Import/export and synthetic transfer fixtures merged; real-engine transfer and packaged acceptance outstanding | `main` |
-| [8 · Resources and connected labs](plan/08-resources.md) | Budget a connected lab, swap one service, restore it and share the reviewed baseline | Resource controls merged in #58. Connected workflow and CI verification in progress. | `feature/connected-labs` |
+| [7 · Portability](plan/07-portability.md) | Export, preview and import recipes. Demonstrate the packaged workflow end to end. | Import/export and a simple packaged transfer to a fresh profile passed; the full mixed-source transfer remains open. | `main` |
+| [8 · Resources and connected labs](plan/08-resources.md) | Budget a connected lab, swap one service, restore it and share the reviewed baseline | Resources and connected workflows merged; local Fedora and synthetic real-engine checks passed. Broader platform and full transfer evidence remain open. | `main` |
 
 ## Baseline verified on 19 December 2026
 
@@ -61,13 +61,13 @@ After the user starts implementation, continue from the first incomplete item th
 
 | Field | Value |
 | --- | --- |
-| Last verified feature commit | `467de6b` (Fedora 45 packaged smoke); later Phase 2 changes adjusted test fixtures. |
-| Active work | Validate the integrated application from #58 and #59, including opt-in networking and service replacement. |
-| Next proof | Record the tested source, Fedora RPM, desktop and agent scenarios, real-engine results and any gaps before the single push. |
+| Last locally verified production merge | `7eb556f` — Fedora package passed 12 desktop smoke checks; separate tray/no-tray close scenarios also passed. |
+| Active work | Audit the current user and agent guides against the installed user-local Fedora build and monitor hosted platform checks. |
+| Next proof | Confirm hosted CI for current main and the remaining end-to-end and platform gaps; keep fixture evidence distinct from production validation. |
 | PR / CI / merge | [PR #7](https://github.com/walid-baharwal/handy/pull/7) merged `72ec2bf`; [PR #8](https://github.com/walid-baharwal/handy/pull/8) merged `74919f6`; [PR #9](https://github.com/walid-baharwal/handy/pull/9) merged `2186892`; [PR #11](https://github.com/walid-baharwal/handy/pull/11) merged `a301d0b`; [PR #13](https://github.com/walid-baharwal/handy/pull/13) merged `3bf4390`; [PR #15](https://github.com/walid-baharwal/handy/pull/15) merged `eeb7d0e`. [PR #18](https://github.com/walid-baharwal/handy/pull/18) merged `5942ce1`. [PR #19](https://github.com/walid-baharwal/handy/pull/19) merged `3e12940`. [PR #21](https://github.com/walid-baharwal/handy/pull/21) merged `fc4701e`; [PR #23](https://github.com/walid-baharwal/handy/pull/23) merged `0fd1b6e`; [PR #25](https://github.com/walid-baharwal/handy/pull/25) merged `b87fb8c`; [PR #26](https://github.com/walid-baharwal/handy/pull/26) merged `8da029a`; [PR #27](https://github.com/walid-baharwal/handy/pull/27) merged `d31f0d9`; subsequent cleanup, integration and acceptance increments through [PR #39](https://github.com/walid-baharwal/handy/pull/39) reached main. These increments were merged while CI was running at the user’s request. |
-| Environment | [19 December Phase 1 packaged Linux evidence](evidence/2026-12-19-phase1/README.md); Phase 2 Fedora RPM smoke passed on `467de6b`. Later mixed-source, real-engine and packaged end-to-end paths are unverified. PRs were merged while CI was running; do not treat merge as a passing check. |
+| Environment | Fedora 45 local package smoke passed on `7eb556f`; a strict local Docker 29.10.2 fixture also exercised scoped gateway switch and restore on an earlier candidate. The fixture used a synthetic HTTP secret peer. Hosted CI for newer main remains pending; do not infer success from merge. |
 
-**Current risk handoff.** [PR #52](https://github.com/walid-baharwal/handy/pull/52), [PR #53](https://github.com/walid-baharwal/handy/pull/53) and [PR #54](https://github.com/walid-baharwal/handy/pull/54) addressed the worktree, listener ownership, build recovery and shutdown audit findings. [PR #57](https://github.com/walid-baharwal/handy/pull/57) improved build guidance and scoped readiness errors. Isolated listener ownership proof requires Linux. Check the artifact's exact main CI run before use. Real-engine isolation, warm-cache timing and the full packaged mixed-source scenario still require separate evidence.
+**Current risk handoff.** [PR #52](https://github.com/walid-baharwal/handy/pull/52), [PR #53](https://github.com/walid-baharwal/handy/pull/53) and [PR #54](https://github.com/walid-baharwal/handy/pull/54) addressed worktree, listener ownership, build recovery and shutdown findings. Linux listener ownership and gateway relay checks depend on host capabilities and fail closed where unavailable. The local synthetic Docker scenario is not evidence of a real Secrets Manager SDK integration, a live imported-profile roundtrip, or every engine configuration. Warm-cache timing and the full packaged mixed-source scenario remain open. Check the exact artifact and CI run before use.
 
 **Finish line.** Record what passed and what remains unverified across all eight phases. Link the tested revisions, local evidence, PR and resulting merge. Signing, auto-update distribution, release publication, connecting a real agent account and changes to cloud infrastructure are separate work.
 
