@@ -926,6 +926,60 @@ mod desktop {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn close_linux(window: tauri::Window) {
+        use gio::glib::{self, variant::ToVariant};
+        use gio::prelude::*;
+
+        const TRAY: &str = "org.kde.StatusNotifierWatcher";
+        let finish = move |has_host| {
+            if window.state::<AppState>().quitting.load(Ordering::SeqCst) {
+                return;
+            }
+            if has_host && window.app_handle().tray_by_id("handy").is_some() {
+                let _ = window.hide();
+            } else {
+                // If the window manager declines minimize, keep the window visible.
+                let _ = window.minimize();
+            }
+        };
+
+        let cancel = gio::Cancellable::new();
+        let deadline = cancel.clone();
+        glib::timeout_add_local_once(Duration::from_millis(400), move || deadline.cancel());
+        let pending = cancel.clone();
+        gio::bus_get(gio::BusType::Session, Some(&cancel), move |bus| {
+            let Ok(bus) = bus else {
+                finish(false);
+                return;
+            };
+            bus.call(
+                Some(TRAY),
+                "/StatusNotifierWatcher",
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                Some(&(TRAY, "IsStatusNotifierHostRegistered").to_variant()),
+                None,
+                gio::DBusCallFlags::NO_AUTO_START,
+                350,
+                Some(&pending),
+                move |reply| {
+                    let has_host = reply
+                        .ok()
+                        .and_then(|value| value.get::<(glib::Variant,)>())
+                        .and_then(|(value,)| value.get::<bool>())
+                        .unwrap_or(false);
+                    finish(has_host);
+                },
+            );
+        });
+    }
+
+    #[tauri::command]
+    fn quit_handy(app: AppHandle) {
+        begin_quit(&app);
+    }
+
     fn begin_quit(app: &AppHandle) {
         let state = app.state::<AppState>();
         if state.quitting.swap(true, Ordering::SeqCst) {
@@ -1000,7 +1054,7 @@ mod desktop {
                 let open = MenuItem::with_id(app, "open", "Open Handy", true, None::<&str>)?;
                 let quit = MenuItem::with_id(app, "quit", "Quit Handy", true, None::<&str>)?;
                 let menu = Menu::with_items(app, &[&open, &quit])?;
-                let mut tray = TrayIconBuilder::new()
+                let mut tray = TrayIconBuilder::with_id("handy")
                     .tooltip("Handy")
                     .menu(&menu)
                     .show_menu_on_left_click(true)
@@ -1012,7 +1066,12 @@ mod desktop {
                 if let Some(icon) = app.default_window_icon() {
                     tray = tray.icon(icon.clone());
                 }
-                tray.build(app)?;
+                if let Err(error) = tray.build(app) {
+                    #[cfg(target_os = "linux")]
+                    eprintln!("Handy could not create a tray icon: {error}");
+                    #[cfg(not(target_os = "linux"))]
+                    return Err(error.into());
+                }
                 Ok(())
             })
             .on_window_event(|window, event| {
@@ -1023,11 +1082,15 @@ mod desktop {
                         .load(Ordering::SeqCst)
                     {
                         api.prevent_close();
+                        #[cfg(target_os = "linux")]
+                        close_linux(window.clone());
+                        #[cfg(not(target_os = "linux"))]
                         let _ = window.hide();
                     }
                 }
             })
             .invoke_handler(tauri::generate_handler![
+                quit_handy,
                 get_snapshot,
                 resource_status,
                 resource_usage,

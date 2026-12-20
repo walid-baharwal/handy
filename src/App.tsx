@@ -460,6 +460,15 @@ export default function App() {
                 <code className="connection-path">Connection file: {mcp.connectionFile}</code>
               )}
             </details>
+            <details className="shell-disclosure">
+              <summary>Handy app</summary>
+              <div className="mcp-actions">
+                <button type="button" onClick={() => void api.quit().catch(showError)}>
+                  Quit Handy
+                </button>
+              </div>
+              <small>Quitting stops managed services across all labs.</small>
+            </details>
             {(currentActivations.length > 0 || operations.length > 0) && (
               <details className="shell-disclosure" key={labId}>
                 <summary>
