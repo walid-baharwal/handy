@@ -45,14 +45,16 @@ export function RunningView(
   );
   const selectedInstance = selected ? instanceId(props.labId, selected) : null;
   const query = search.trim().toLowerCase();
+  // Native history matches the complete message before returning a bounded preview.
+  const localQuery = props.search === undefined ? query : "";
   const visibleLogs = useMemo(
     () =>
       props.logs.filter(
         (log) =>
           (!selectedInstance || log.instanceId === selectedInstance) &&
-          (!query || log.text.toLowerCase().includes(query)),
+          (!localQuery || log.text.toLowerCase().includes(localQuery)),
       ),
-    [props.logs, selectedInstance, query],
+    [props.logs, selectedInstance, localQuery],
   );
   const console = useLogViewport(
     visibleLogs,

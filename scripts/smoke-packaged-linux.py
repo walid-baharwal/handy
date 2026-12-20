@@ -152,6 +152,20 @@ class NativeUI:
                 continue
         return None
 
+    def console_service_state(self, service, state):
+        services = self.find(Atspi.Role.LANDMARK, "Services with session output")
+        if services is None:
+            return None
+        expected = f"{service} {state} ·".casefold()
+        for node in descendants(services):
+            try:
+                if (node.get_role() == Atspi.Role.TOGGLE_BUTTON
+                        and node.get_name().casefold().startswith(expected)):
+                    return node
+            except GLib.Error:
+                continue
+        return None
+
 
 def record_stack_editor_controls(application, evidence):
     labels = {"Add a stack", "Preview project", "Project folder", "Project name"}
@@ -369,7 +383,7 @@ def run(args):
         first_service = next(iter(initial["config"]["commands"].values()))["id"]
         cli, change = definition_scenario.exercise(args.binary, connection_file, first_service,
                                                     lab / "0.starts", ui, application, text, wait_for)
-        ui.click("Automation settings")
+        ui.click("Automation settings", role=Atspi.Role.UNKNOWN)
         ui.click("Allow definition edits", role=Atspi.Role.TOGGLE_BUTTON)
         wait_for("definition edits enabled", lambda: "Allowed until restart" in text(application))
         ui.click("02 Recipes")
@@ -424,8 +438,7 @@ def run(args):
             ui.click("03 Console", exact=False)
             for service_name, state in expected.items():
                 wait_for("UI service " + service_name + " " + state,
-                         lambda service_name=service_name, state=state: ui.find(BUTTON_ROLE, service_name, exact=False)
-                         and state in ui.find(BUTTON_ROLE, service_name, exact=False).get_name().lower())
+                         lambda service_name=service_name, state=state: ui.console_service_state(service_name, state))
             ui_text = text(application)
             assert secret not in ui_text
             (evidence / (name + ".json")).write_text(json.dumps(snapshot, indent=2) + "\n")
@@ -557,7 +570,7 @@ def run(args):
         input_args = ("recipes", "import", "preview", "--input", str(bundle_path))
         denied = cli(*input_args, expected=3)
         assert denied["error"]["code"] == "DEFINITION_EDITS_DISABLED", denied
-        ui.click("Automation settings")
+        ui.click("Automation settings", role=Atspi.Role.UNKNOWN)
         ui.click("Allow definition edits", role=Atspi.Role.TOGGLE_BUTTON)
         wait_for("recipient edit access enabled", lambda: "Allowed until restart" in text(application))
         preview = cli(*input_args)

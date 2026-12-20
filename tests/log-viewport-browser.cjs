@@ -35,9 +35,15 @@ function Fixture(){
  const [hasOlder,setHasOlder]=useState(true);
  const [loadingOlder,setLoadingOlder]=useState(false);
  const [selected,setSelected]=useState('api');
+ const [nativeSearch,setNativeSearch]=useState(undefined);
+ window.showNativeMatch=()=>setNativeSearch({
+  query:'suffix beyond the snapshot',
+  entries:[{...logs(16000,1)[0],text:'Native match returned as a truncated prefix…'}]
+ });
  window.addLogs=(first,count)=>setEntries(current=>[...current,...logs(first,count)]);
  const view=React.createElement(RunningView,{
-  labId,config,activations:[],runtime:new Map(),logs:entries,selected,
+  labId,config,activations:[],runtime:new Map(),logs:nativeSearch?.entries??entries,selected,
+  search:nativeSearch?.query,
   onSelect:setSelected,onClear:()=>setEntries([]),onRun(){},onEstimate(){},onStop(){},
   hasOlder,loadingOlder,onLoadOlder:()=>{
    if (loadingOlder || !hasOlder) return;
@@ -210,6 +216,23 @@ ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(
       assert.equal(after.key, before.key);
       assert.ok(Math.abs(after.offset - before.offset) <= 2, JSON.stringify({ after, before }));
     });
+    await check(
+      "controlled search renders native matches whose returned prefix omits the query",
+      async () => {
+        await page.evaluate(() => window.showNativeMatch());
+        const search = page.getByRole("searchbox", { name: "Search session logs" });
+        assert.equal(await search.inputValue(), "suffix beyond the snapshot");
+        const row = page.locator('.log-line[data-sequence="16000"]');
+        await row.waitFor();
+        assert.match(await row.textContent(), /Native match returned as a truncated prefix/);
+        assert.equal(await page.getByText("1 line", { exact: true }).count(), 1);
+        await page.getByRole("button", { name: /^Copy/ }).click();
+        assert.match(
+          await page.evaluate(() => navigator.clipboard.readText()),
+          /Native match returned as a truncated prefix/,
+        );
+      },
+    );
     console.log(JSON.stringify({ results, errors }, null, 2));
     if (results.some((x) => !x.pass) || errors.length) process.exitCode = 1;
   } finally {
