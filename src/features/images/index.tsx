@@ -90,9 +90,9 @@ export function VersionPicker({
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [review, setReview] = useState<SwitchReview>();
-  const [setup, setSetup] = useState<"container" | "registries" | "build" | "localSettings">(
-    initialSetup,
-  );
+  const [setup, setSetup] = useState<
+    "container" | "registries" | "build" | "localSettings" | undefined
+  >(initialSetup);
   const [imageApproval, setImageApproval] = useState<LocalImageApproval>();
   const [notice, setNotice] = useState("");
   const [connectivity, setConnectivity] = useState<ConnectivityView>();

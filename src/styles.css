@@ -104,6 +104,7 @@ input:focus-visible {
 
 .app-shell {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: 72px minmax(0, 1fr);
   height: 100vh;
 }
@@ -1018,7 +1019,16 @@ input:focus {
     padding: 0 15px;
   }
   .brand {
-    width: 210px;
+    width: 160px;
+    flex-shrink: 0;
+  }
+  .sidebar nav button {
+    grid-template-columns: auto auto auto;
+    padding-inline: 8px;
+    gap: 6px;
+  }
+  .sidebar nav select {
+    max-width: 145px;
   }
 }
 
