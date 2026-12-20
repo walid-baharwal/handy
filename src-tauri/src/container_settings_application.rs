@@ -589,7 +589,11 @@ impl HandyApplication {
                     "The approved inputs cannot be used with this container selection",
                 )
             })?;
-        Ok((prepared, lease, inputs))
+        let use_relay = settings.settings.gateway.is_some()
+            && prepared
+                .network_identity()
+                .is_some_and(|network| crate::runtime::host_relay_supported(&network.network_id));
+        Ok((prepared.with_host_relay(use_relay), lease, inputs))
     }
 
     async fn ensure_scoped_volume(

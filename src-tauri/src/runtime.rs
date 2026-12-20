@@ -8,6 +8,8 @@ pub(crate) use tcp_owner::{LISTENER_PROOF_SUPPORTED, LISTENER_PROOF_UNSUPPORTED_
 
 #[path = "container_runtime.rs"]
 mod container_runtime;
+#[path = "gateway_relay.rs"]
+mod gateway_relay;
 use crate::bindings::WorktreeEvidence;
 use crate::definitions::{Program, RuntimeDefinition};
 use crate::events::Changes;
@@ -17,6 +19,7 @@ use crate::model::{Config, HandyCommand, Project};
 use crate::security::Environment;
 pub(crate) use container_runtime::ContainerLaunchSettings;
 use container_runtime::{ContainerEvidence, ContainerRuntime};
+pub(crate) use gateway_relay::host_relay_supported;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;

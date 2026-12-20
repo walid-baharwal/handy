@@ -162,6 +162,49 @@ pub async fn observe_bridge(
     docker: &LocalDockerImages,
     identity: &NetworkIdentity,
 ) -> Result<Option<(NetworkClaim, Vec<String>)>, NetworkError> {
+    Ok(inspect_bridge(docker, identity)
+        .await?
+        .map(|(claim, members)| (claim, members.into_keys().collect())))
+}
+
+pub(super) async fn verify_bridge_endpoint(
+    docker: &LocalDockerImages,
+    claim: &NetworkClaim,
+    container_id: &str,
+    endpoint_id: &str,
+    ip: std::net::Ipv4Addr,
+) -> Result<(), NetworkError> {
+    let (observed, members) = inspect_bridge(docker, claim.identity())
+        .await?
+        .ok_or(NetworkError::Missing)?;
+    let Some(member) = members.get(container_id) else {
+        return Err(NetworkError::IdentityMismatch);
+    };
+    let address = member
+        .get("IPv4Address")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|cidr| cidr.split_once('/'))
+        .and_then(|(address, prefix)| {
+            let prefix = prefix.parse::<u8>().ok()?;
+            (1..=32)
+                .contains(&prefix)
+                .then(|| address.parse::<std::net::Ipv4Addr>().ok())
+                .flatten()
+        });
+    if &observed != claim
+        || !exact_id(endpoint_id)
+        || member.get("EndpointID").and_then(serde_json::Value::as_str) != Some(endpoint_id)
+        || address != Some(ip)
+    {
+        return Err(NetworkError::IdentityMismatch);
+    }
+    Ok(())
+}
+
+async fn inspect_bridge(
+    docker: &LocalDockerImages,
+    identity: &NetworkIdentity,
+) -> Result<Option<(NetworkClaim, BTreeMap<String, serde_json::Value>)>, NetworkError> {
     let intent = NetworkIntent::new(&identity.lab_id, &identity.owner_token)?;
     if !exact_id(&identity.network_id) || intent.owner_token != identity.owner_token {
         return Err(NetworkError::InvalidIdentity);
@@ -260,7 +303,7 @@ fn parse_network(
     output: &[u8],
     expected: &NetworkIdentity,
     name: &str,
-) -> Result<Vec<String>, NetworkError> {
+) -> Result<BTreeMap<String, serde_json::Value>, NetworkError> {
     let [network]: [NetworkView; 1] =
         serde_json::from_slice(output).map_err(|_| NetworkError::IdentityMismatch)?;
     if network.id != expected.network_id
@@ -275,7 +318,7 @@ fn parse_network(
         return Err(NetworkError::IdentityMismatch);
     }
     if network.containers.is_null() {
-        return Ok(Vec::new());
+        return Ok(BTreeMap::new());
     }
     let members = network
         .containers
@@ -284,7 +327,10 @@ fn parse_network(
     if members.len() > MAX_ENDPOINTS || members.keys().any(|id| !exact_id(id)) {
         return Err(NetworkError::IdentityMismatch);
     }
-    Ok(members.keys().cloned().collect())
+    Ok(members
+        .iter()
+        .map(|(id, endpoint)| (id.clone(), endpoint.clone()))
+        .collect())
 }
 
 fn exact_id(value: &str) -> bool {
@@ -325,7 +371,10 @@ mod tests {
                 intent.name(),
             )
         };
-        assert_eq!(inspect(&view), Ok(vec![member]));
+        assert_eq!(
+            inspect(&view).map(|members| members.into_keys().collect::<Vec<_>>()),
+            Ok(vec![member])
+        );
         view[0]["Internal"] = false.into();
         assert_eq!(inspect(&view), Err(NetworkError::IdentityMismatch));
         view[0]["Internal"] = true.into();

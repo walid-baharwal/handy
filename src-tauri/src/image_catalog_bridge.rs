@@ -1287,7 +1287,8 @@ impl HandyApplication {
         let resolved_inputs = if let Some(settings) = &local_settings {
             prepared = prepared
                 .with_local_settings(previous.prepared.local_settings().clone())
-                .map_err(local_settings_error)?;
+                .map_err(local_settings_error)?
+                .with_host_relay(previous.prepared.is_host_relay());
             lifecycle
                 .verify_local_settings(&prepared, current_id.as_deref())
                 .await

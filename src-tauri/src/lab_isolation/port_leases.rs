@@ -178,6 +178,19 @@ impl PortLease {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn relay_listener(&self) -> Result<TcpListener, PortError> {
+        let socket = self.socket.lock().unwrap();
+        let Some(BoundSocket::Tcp(listener)) = socket.as_ref() else {
+            return Err(PortError::InvalidRequest);
+        };
+        let listener = listener.try_clone().map_err(|_| PortError::BindFailed)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| PortError::BindFailed)?;
+        Ok(listener)
+    }
+
     pub fn classify_launch_bind_error(error: &std::io::Error) -> PortError {
         match error.kind() {
             ErrorKind::AddrInUse => PortError::BindRace,

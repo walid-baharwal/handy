@@ -230,7 +230,8 @@ impl HandyApplication {
                 .with_local_settings(frozen.prepared.local_settings().clone())
                 .map_err(|_| {
                     "LOCAL_INPUT_UNAVAILABLE: the approved inputs cannot be reused".to_owned()
-                })?;
+                })?
+                .with_host_relay(frozen.prepared.is_host_relay());
             if frozen.prepared != comparable
                 || frozen.one_shot != one_shot
                 || !Arc::ptr_eq(&frozen.docker, &docker)
@@ -292,12 +293,24 @@ impl HandyApplication {
         let (claim, members) = verify_bridge(docker, identity)
             .await
             .map_err(|_| network_unavailable())?;
-        let owned = self.runtime.verified_network_members(identity);
-        if members.iter().any(|id| !owned.contains(id)) {
-            return Err(AppError::new(
+        let unverified = || {
+            AppError::new(
                 "LAB_NETWORK_MEMBER_UNVERIFIED",
                 "The lab network contains an attachment without a verified Handy claim",
-            ));
+            )
+        };
+        let revalidated = self
+            .runtime
+            .verify_network_members(identity, &members)
+            .await
+            .ok_or_else(unverified)?;
+        if revalidated {
+            let (current, attached) = verify_bridge(docker, identity)
+                .await
+                .map_err(|_| network_unavailable())?;
+            if current != claim || attached != members {
+                return Err(unverified());
+            }
         }
         Ok(claim)
     }

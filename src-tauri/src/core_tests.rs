@@ -3015,10 +3015,12 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     assert_eq!(observed(&key), original_api);
     std::fs::write(&config, "approved fixture").unwrap();
 
-    let preview = app
-        .preview_image_switch(pick(), Actor::desktop())
-        .await
-        .unwrap();
+    // A failed background read invalidates the cache, not the exact held claim.
+    app.runtime.fixture_pause_container_observation(&db, true);
+    assert!(!app.runtime.entry_instance(&db).container.unwrap().verified);
+    let preview = app.preview_image_switch(pick(), Actor::desktop()).await;
+    app.runtime.fixture_pause_container_observation(&db, false);
+    let preview = preview.expect("the exact known database attachment can be freshly verified");
     let switched = app
         .admit_image_operation(
             ImageSwitchRequest {

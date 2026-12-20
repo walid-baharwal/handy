@@ -1,3 +1,4 @@
+use super::gateway_relay::LoopbackRelay;
 use super::{
     InstanceKey, LogStream, ProcessStatus, ReleaseGuard, RuntimeManager, StartDisposition,
 };
@@ -6,6 +7,8 @@ use crate::execution_bindings::docker_lifecycle::{
     ContainerClaim, DockerLifecycle, DockerLimits, DockerObservation, LaunchFailure,
     LifecycleError, PendingContainerClaim, PreparedImage,
 };
+use crate::execution_bindings::docker_network::NetworkIdentity;
+use crate::execution_bindings::docker_settings::DockerSettingsError;
 use crate::lab_isolation::lab_records::{LabError, LabRecords, DEFAULT_LAB};
 use crate::lab_isolation::lab_resources::{
     begin_creation, finish_creation, ExactResource, ResourceKind, ResourceLifetime, ResourceRecord,
@@ -58,6 +61,9 @@ pub(super) struct ContainerRuntime {
     authority: Authority,
     verified: bool,
     manifest_resource: Option<String>,
+    relay: Option<Arc<LoopbackRelay>>,
+    #[cfg(test)]
+    fixture_observation_paused: bool,
     tails: Arc<Mutex<ContainerTails>>,
 }
 
@@ -68,6 +74,21 @@ struct ContainerTails {
 }
 
 impl ContainerRuntime {
+    fn network_authority(
+        &self,
+        key: &InstanceKey,
+        identity: &NetworkIdentity,
+    ) -> Option<&Arc<ContainerClaim>> {
+        let Authority::Verified(claim) = &self.authority else {
+            return None;
+        };
+        (key.lab_id() == identity.lab_id
+            && self.settings.prepared.network_identity() == Some(identity)
+            && (!self.settings.prepared.is_host_relay()
+                || self.relay.as_ref().is_some_and(|relay| relay.running())))
+        .then_some(claim)
+    }
+
     pub(super) fn applied_limits(&self) -> Option<DockerLimits> {
         let limits = self.settings.prepared.limits();
         (self.verified && !limits.is_empty()).then_some(limits)
@@ -98,11 +119,12 @@ impl ContainerRuntime {
             image_id: self.settings.prepared.image_id().to_owned(),
             platform: self.settings.prepared.platform().to_owned(),
             verified: self.verified,
-            gateway_port: self
-                .verified
-                .then(|| self.settings.prepared.local_settings().gateway)
-                .flatten()
-                .map(|gateway| gateway.host_port),
+            gateway_port: (self.verified
+                && (!self.settings.prepared.is_host_relay()
+                    || self.relay.as_ref().is_some_and(|relay| relay.running())))
+            .then(|| self.settings.prepared.local_settings().gateway)
+            .flatten()
+            .map(|gateway| gateway.host_port),
             network_alias: self
                 .verified
                 .then(|| self.settings.prepared.network_alias())
@@ -113,25 +135,89 @@ impl ContainerRuntime {
 }
 
 impl RuntimeManager {
-    pub(crate) fn verified_network_members(
-        &self,
-        identity: &crate::execution_bindings::docker_network::NetworkIdentity,
-    ) -> std::collections::BTreeSet<String> {
-        self.state
-            .lock()
-            .unwrap()
+    #[cfg(test)]
+    pub(crate) fn fixture_pause_container_observation(&self, key: &InstanceKey, pause: bool) {
+        let mut state = self.state.lock().unwrap();
+        let entry = state
             .containers
-            .iter()
-            .filter_map(|(key, entry)| {
-                let Authority::Verified(claim) = &entry.authority else {
-                    return None;
-                };
-                (key.lab_id() == identity.lab_id
-                    && entry.verified
-                    && entry.settings.prepared.network_identity() == Some(identity))
-                .then(|| claim.runtime_id().to_owned())
+            .get_mut(key)
+            .expect("managed fixture container");
+        entry.fixture_observation_paused = pause;
+        if pause {
+            entry.verified = false;
+            let generation = entry.generation;
+            self.set_status(
+                &mut state,
+                key,
+                Some(generation),
+                ProcessStatus::Failed,
+                None,
+            );
+        }
+    }
+
+    /// A cached observer outage does not erase a verified generation's cleanup
+    /// claim. Recheck that exact claim before treating its endpoint as owned.
+    pub(crate) async fn verify_network_members(
+        &self,
+        identity: &NetworkIdentity,
+        members: &[String],
+    ) -> Option<bool> {
+        let claims = {
+            let state = self.state.lock().unwrap();
+            let mut known: std::collections::BTreeMap<_, _> = state
+                .containers
+                .iter()
+                .filter(|(key, _)| !state.releasing.contains(*key))
+                .filter_map(|(key, container)| {
+                    let claim = container.network_authority(key, identity)?;
+                    Some((
+                        claim.runtime_id(),
+                        (
+                            key.clone(),
+                            container.generation,
+                            container.settings.docker.clone(),
+                            claim.clone(),
+                            container.verified,
+                        ),
+                    ))
+                })
+                .collect();
+            members
+                .iter()
+                .map(|member| known.remove(member.as_str()))
+                .collect::<Option<Vec<_>>>()?
+        };
+        let revalidated = claims.iter().any(|(_, _, _, _, cached)| !cached);
+        if revalidated {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                for (_, _, docker, claim, _) in claims.iter().filter(|(_, _, _, _, cached)| !cached)
+                {
+                    if !matches!(
+                        DockerLifecycle::new(docker).observe(claim).await,
+                        Ok(DockerObservation::Running)
+                    ) {
+                        return None;
+                    }
+                }
+                Some(())
             })
-            .collect()
+            .await
+            .ok()??;
+        }
+        let state = self.state.lock().unwrap();
+        claims
+            .iter()
+            .all(|(key, generation, _, claim, _)| {
+                !state.releasing.contains(key)
+                    && state.containers.get(key).is_some_and(|current| {
+                        current.generation == *generation
+                            && current
+                                .network_authority(key, identity)
+                                .is_some_and(|owned| Arc::ptr_eq(owned, claim))
+                    })
+            })
+            .then_some(revalidated)
     }
 
     pub(crate) fn frozen_container(&self, key: &InstanceKey) -> Option<ContainerLaunchSettings> {
@@ -141,7 +227,7 @@ impl RuntimeManager {
             .containers
             .get(key)
             .and_then(|container| {
-                if matches!(container.authority, Authority::Verified(_)) {
+                if container.verified && matches!(container.authority, Authority::Verified(_)) {
                     Some(container.settings.clone())
                 } else {
                     None
@@ -256,6 +342,14 @@ impl RuntimeManager {
             let Authority::Verified(claim) = existing.authority else {
                 return Err("CLEANUP_PENDING: Docker launch ownership is unresolved".into());
             };
+            if prepared.is_host_relay()
+                && !existing.relay.as_ref().is_some_and(|relay| relay.running())
+            {
+                return Err(
+                    "LOCAL_GATEWAY_UNSUPPORTED: the frozen loopback gateway is no longer running"
+                        .into(),
+                );
+            }
             return match lifecycle.observe(&claim).await {
                 Ok(DockerObservation::Running) => Ok(StartDisposition::Managed),
                 Ok(observed @ DockerObservation::Exited(_)) if one_shot => {
@@ -309,10 +403,10 @@ impl RuntimeManager {
                 return Err(error);
             }
         };
-        if let Some(lease) = &gateway_lease {
+        if let Some(lease) = gateway_lease.as_ref().filter(|_| !prepared.is_host_relay()) {
             lease.handoff();
         }
-        let launch = lifecycle
+        let mut launch = lifecycle
             .launch_with_inputs(
                 &key.encoded(),
                 &generation.to_string(),
@@ -320,7 +414,8 @@ impl RuntimeManager {
                 resolved_inputs.as_deref(),
                 one_shot,
             )
-            .await;
+            .await
+            .map(|(claim, observation)| (Arc::new(claim), observation));
         let manifest_resource = manifest.as_ref().map(|(_, pending)| pending.id.clone());
         let mut durable = true;
         if let Some((daemon_id, pending)) = manifest {
@@ -359,6 +454,59 @@ impl RuntimeManager {
                     && confirmed
             };
         }
+        let mut relay = None;
+        let mut relay_cleanup_pending = false;
+        if let Ok((claim, observation)) = &launch {
+            if prepared.is_host_relay() {
+                let started = if durable && *observation == DockerObservation::Running {
+                    if let (Some(gateway), Some(lease)) =
+                        (prepared.local_settings().gateway, gateway_lease.as_ref())
+                    {
+                        let runtime = Arc::downgrade(self);
+                        let instance = key.clone();
+                        LoopbackRelay::start(
+                            Arc::clone(&docker),
+                            Arc::clone(claim),
+                            gateway,
+                            lease,
+                            move || {
+                                runtime.upgrade().is_some_and(|runtime| {
+                                    let state = runtime.state.lock().unwrap();
+                                    !state.releasing.contains(&instance)
+                                        && state.containers.get(&instance).is_some_and(|entry| {
+                                            entry.generation == generation && entry.verified
+                                        })
+                                        && state.entries.get(&instance).is_some_and(|entry| {
+                                            entry.status == ProcessStatus::Running
+                                        })
+                                })
+                            },
+                        )
+                        .await
+                    } else {
+                        Err(DockerSettingsError::GatewayUnsupported)
+                    }
+                } else {
+                    Err(DockerSettingsError::GatewayUnsupported)
+                };
+                match started {
+                    Ok(started) => relay = Some(Arc::new(started)),
+                    Err(error) => {
+                        if lifecycle.stop(claim).await.is_ok() {
+                            if let (Some(records), Some(resource)) =
+                                (self.lab_records.get(), manifest_resource.as_ref())
+                            {
+                                let _ =
+                                    mark_docker_resource_removed(records, key.lab_id(), resource);
+                            }
+                            launch = Err(LaunchFailure::Safe(LifecycleError::LocalSettings(error)));
+                        } else {
+                            relay_cleanup_pending = true;
+                        }
+                    }
+                }
+            }
+        }
         let settings = ContainerLaunchSettings {
             docker,
             prepared,
@@ -376,12 +524,25 @@ impl RuntimeManager {
                     ContainerRuntime {
                         generation,
                         settings,
-                        authority: Authority::Verified(Arc::new(claim)),
-                        verified: true,
+                        authority: Authority::Verified(claim),
+                        verified: !relay_cleanup_pending,
                         manifest_resource: manifest_resource.clone(),
+                        relay,
+                        #[cfg(test)]
+                        fixture_observation_paused: false,
                         tails: Arc::new(Mutex::new(ContainerTails::default())),
                     },
                 );
+                if relay_cleanup_pending {
+                    self.set_status(
+                        &mut state,
+                        key,
+                        Some(generation),
+                        ProcessStatus::Failed,
+                        None,
+                    );
+                    return Err("DOCKER_CLEANUP_PENDING: Gateway launch could not be verified and the exact container is retained".into());
+                }
                 let (status, exit_code) = docker_status(observation, one_shot);
                 self.set_status(&mut state, key, Some(generation), status, exit_code);
                 self.push_log(
@@ -439,6 +600,9 @@ impl RuntimeManager {
                         authority,
                         verified: false,
                         manifest_resource,
+                        relay: None,
+                        #[cfg(test)]
+                        fixture_observation_paused: false,
                         tails: Arc::new(Mutex::new(ContainerTails::default())),
                     },
                 );
@@ -521,6 +685,9 @@ impl RuntimeManager {
             container
         };
         let _guard = ReleaseGuard { runtime: self, key };
+        if let Some(relay) = &container.relay {
+            relay.stop().await;
+        }
         let lifecycle = DockerLifecycle::new(&container.settings.docker);
         let stopped = match &container.authority {
             Authority::Verified(claim) => {
@@ -660,7 +827,11 @@ async fn watch_container(runtime: Weak<RuntimeManager>, key: InstanceKey, genera
             let Authority::Verified(claim) = &container.authority else {
                 break;
             };
-            (!state.releasing.contains(&key))
+            #[cfg(test)]
+            let paused = container.fixture_observation_paused;
+            #[cfg(not(test))]
+            let paused = false;
+            (!paused && !state.releasing.contains(&key))
                 .then(|| (container.settings.docker.clone(), claim.clone()))
         };
         if let Some((docker, claim)) = poll {
@@ -671,39 +842,68 @@ async fn watch_container(runtime: Weak<RuntimeManager>, key: InstanceKey, genera
             } else {
                 None
             };
-            let mut state = runtime.state.lock().unwrap();
-            if !state.releasing.contains(&key) {
-                let old = state
-                    .entries
-                    .get(&key)
-                    .map(|entry| (entry.status, entry.exit_code));
-                let Some(container) = state
-                    .containers
-                    .get_mut(&key)
-                    .filter(|container| container.generation == generation)
-                else {
-                    break;
-                };
-                container.verified = status.is_ok();
-                if let Some((out, err)) = logs {
-                    runtime.publish_container_logs(&key, container, &out, &err);
-                }
-                let unverified = status.is_err();
-                let (observed, exit_code) = status
-                    .map_or((ProcessStatus::Failed, None), |observation| {
-                        docker_status(observation, container.settings.one_shot)
-                    });
-                if old != Some((observed, exit_code)) {
-                    runtime.set_status(&mut state, &key, Some(generation), observed, exit_code);
-                    if unverified {
-                        runtime.push_log(
-                            &key,
-                            Some(generation),
-                            LogStream::System,
-                            "Docker identity could not be verified; cleanup is retained".into(),
-                        );
+            let disconnected_relay = {
+                let mut state = runtime.state.lock().unwrap();
+                if state.releasing.contains(&key) {
+                    None
+                } else {
+                    let old = state
+                        .entries
+                        .get(&key)
+                        .map(|entry| (entry.status, entry.exit_code));
+                    let Some(container) = state
+                        .containers
+                        .get_mut(&key)
+                        .filter(|container| container.generation == generation)
+                    else {
+                        break;
+                    };
+                    #[cfg(test)]
+                    if container.fixture_observation_paused {
+                        continue;
                     }
+                    let relay_healthy = !container.settings.prepared.is_host_relay()
+                        || container
+                            .relay
+                            .as_ref()
+                            .is_some_and(|relay| relay.running());
+                    let status = if relay_healthy {
+                        status
+                    } else {
+                        Err(LifecycleError::LocalSettings(
+                            DockerSettingsError::GatewayUnreachable,
+                        ))
+                    };
+                    let relay = if matches!(status, Ok(DockerObservation::Running)) {
+                        None
+                    } else {
+                        container.relay.clone()
+                    };
+                    container.verified = status.is_ok();
+                    if let Some((out, err)) = logs {
+                        runtime.publish_container_logs(&key, container, &out, &err);
+                    }
+                    let unverified = status.is_err();
+                    let (observed, exit_code) = status
+                        .map_or((ProcessStatus::Failed, None), |observation| {
+                            docker_status(observation, container.settings.one_shot)
+                        });
+                    if old != Some((observed, exit_code)) {
+                        runtime.set_status(&mut state, &key, Some(generation), observed, exit_code);
+                        if unverified {
+                            runtime.push_log(
+                                &key,
+                                Some(generation),
+                                LogStream::System,
+                                "Docker identity could not be verified; cleanup is retained".into(),
+                            );
+                        }
+                    }
+                    relay
                 }
+            };
+            if let Some(relay) = disconnected_relay {
+                relay.stop().await;
             }
         }
         drop(runtime);

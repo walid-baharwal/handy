@@ -2,6 +2,7 @@
 import fcntl
 import json
 import sys
+import time
 from pathlib import Path
 
 prefix, directory, *args = sys.argv[1:]
@@ -33,12 +34,14 @@ volume_path = root / "volume-state"
 volumes = json.loads(volume_path.read_text()) if volume_path.exists() else {}
 
 def members_of(network):
-    return {
-        cid: {"Name": row["Name"].removeprefix("/")}
-        for cid, row in containers.items()
-        if row["State"]["Running"]
-        and network["Name"] in row.get("NetworkSettings", {}).get("Networks", {})
-    }
+    members = {}
+    for cid, row in containers.items():
+        endpoint = row.get("NetworkSettings", {}).get("Networks", {}).get(network["Name"])
+        if row["State"]["Running"] and endpoint is not None:
+            ip_address = "172.31.240.19" if mode == "relay_wrong_network_endpoint" else endpoint["IPAddress"]
+            members[cid] = {"Name": row["Name"].removeprefix("/"), "EndpointID": endpoint["EndpointID"],
+                            "IPv4Address": ip_address + "/24"}
+    return members
 
 if args == ["info", "--format", "{{.ID}}"]:
     print("fixture-daemon-other" if mode == "changed_engine" else "fixture-daemon")
@@ -181,7 +184,11 @@ elif args[:2] == ["container", "run"]:
     else:
         network = networks[network_id]
         assert alias
-        attachments[network["Name"]] = {"NetworkID": network_id, "Aliases": [alias], "DNSNames": [name, alias]}
+        attachments[network["Name"]] = {"NetworkID": network_id, "Aliases": [alias], "DNSNames": [name, alias],
+                                        "EndpointID": generation.replace("-", "") * 2,
+                                        "IPAddress": "203.0.113.8" if mode == "relay_untrusted_address" else "172.31.240.18"}
+        if mode == "relay_unexpected_publish":
+            port_bindings["8080/tcp"] = [{"HostIp": "0.0.0.0", "HostPort": "8080"}]
     if mode == "mixed_lab" or mode.startswith("portable_"):
         identity = generation.replace("-", "")
         assert len(identity) == 32 and all(char in "0123456789abcdef" for char in identity)
@@ -191,13 +198,16 @@ elif args[:2] == ["container", "run"]:
         container_id = generation[0] * 64
     running = not ((mode == "exits" and generation[0] == "b")
                    or mode in ("one_shot_success", "one_shot_failure"))
+    host_config = dict(limits, PortBindings=port_bindings) if mode != "unapplied_limits" else {}
+    if mode != "relay_missing_publish_all":
+        host_config["PublishAllPorts"] = mode == "relay_publish_all"
     containers[container_id] = {
         "Id": container_id,
         "Image": args[marker + 1],
         "Config": {"Labels": labels, "Env": [f"{key}={value}" for key, value in env.items()]},
         "Name": "/" + name,
         "NetworkSettings": {"Networks": attachments, "Ports": port_bindings},
-        "HostConfig": dict(limits, PortBindings=port_bindings) if mode != "unapplied_limits" else {},
+        "HostConfig": host_config,
         "Mounts": mounts,
         "State": {"Running": running,
                   "Status": "running" if running else "exited",
@@ -217,8 +227,18 @@ elif args[:3] == ["container", "inspect", "--format"]:
     evidence = dict(container, Config={"Labels": container["Config"]["Labels"]})
     print(json.dumps(evidence))
 elif args[:5] == ["container", "stop", "--time", "3", "--"]:
+    if mode.startswith("stop_timeout"):
+        time.sleep(3)
     containers[args[5]]["State"]["Running"] = False
     state_path.write_text(json.dumps(containers))
+elif args[:3] == ["container", "wait", "--"]:
+    container = containers[args[3]]
+    if mode == "stop_timeout_exit_confirmed":
+        container["State"].update(Running=False, Status="exited", ExitCode=137)
+        state_path.write_text(json.dumps(containers))
+    elif mode != "stop_timeout_exit_unconfirmed":
+        raise AssertionError(mode)
+    print(137)
 elif args[:3] == ["container", "logs", "--tail"]:
     assert args[4] == "--" and args[5] in containers
     print("fixture stdout")

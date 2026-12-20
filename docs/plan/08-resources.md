@@ -75,6 +75,8 @@ Keep policy local to this profile. Key overrides by lab and stable service ID us
 
 **Included in the connected-labs batch; acceptance remains pending CI.** The internal bridge gives containers a way to reach peers. A browser on the laptop still needs a route to the gateway. This work adds narrowly scoped host access, persistent data, configuration and secret references to the existing service binding. Private-input staging currently fails closed on Windows. Live-engine reachability and the full acceptance scenario below still require evidence.
 
+On Linux, the internal-bridge gateway relay requires a local Docker bridge visible in sysfs, device-bound sockets, and a trusted system `ip` from iproute2 that supports JSON and source/port-aware route queries. It fails closed when those checks are unavailable. The local real-engine scenario covers a synthetic HTTP secret peer; it does not establish Secrets Manager SDK compatibility or an imported-profile roundtrip.
+
 ### One local binding per lab and service
 
 - [ ] Store settings under the existing profile, lab and service identity independently of the selected image. Keep a revision and freeze the approved settings for each generation. The desktop and authorized agents use the existing preview, apply and receipt flow. List the exact changes, restart requirements, affected owners and compatibility risks before applying. Never change an unrelated lab or implicitly grant access to a new image.
