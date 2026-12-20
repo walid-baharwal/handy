@@ -1389,6 +1389,8 @@ impl ReadinessBackend for ApplicationReadiness {
                                 "LAB_NETWORK_MANIFEST_CONFLICT" => "LAB_NETWORK_MANIFEST_CONFLICT",
                                 "LOCAL_INPUT_CHANGED" => "LOCAL_INPUT_CHANGED",
                                 "LOCAL_INPUT_UNAVAILABLE" => "LOCAL_INPUT_UNAVAILABLE",
+                                "IMAGE_MOUNTS_UNAPPROVED" => "IMAGE_MOUNTS_UNAPPROVED",
+                                "IMAGE_MOUNTS_RETAINED" => "IMAGE_MOUNTS_RETAINED",
                                 "LOCAL_INPUT_APPROVAL_REQUIRED" => "LOCAL_INPUT_APPROVAL_REQUIRED",
                                 "LOCAL_GATEWAY_PORT_UNAVAILABLE" => {
                                     "LOCAL_GATEWAY_PORT_UNAVAILABLE"

@@ -2,7 +2,7 @@
 
 **Start here.** This is the implementation roadmap for the desktop app, CLI and MCP integration. It replaces the delivery order in the [original proposal](mcp-architecture-proposal.md). The [existing MCP guide](mcp-phase-one.md) describes the November build. The [agent guide](agent-guide.md) describes the available local automation commands.
 
-**Next action** · Finish [Phase 8 · Resources and connected labs](plan/08-resources.md) on `feature/connected-labs`. [PR #58](https://github.com/walid-baharwal/handy/pull/58) merged the resource controls at `f40f9a9`. Use those controls for connected services and include any CI repairs in the same delivery. For local use, see the [agent guide](agent-guide.md) and [Fedora backup instructions](../README.md#backups-and-upgrading).
+**Next action** · Validate [Phase 8 · Resources and connected labs](plan/08-resources.md) and earlier workflows locally on `fix/local-validation` from [PR #59](https://github.com/walid-baharwal/handy/pull/59) at `97e4d17`. Follow the [local verification sequence](plan/verification.md). Keep all fixes local until the complete candidate passes. For local use, see the [agent guide](agent-guide.md) and [Fedora backup instructions](../README.md#backups-and-upgrading).
 
 ## What we are building
 
@@ -53,7 +53,7 @@ After the user starts implementation, continue from the first incomplete item th
 1. **Resume from evidence.** Read this page, the active checklist and the [verification guide](plan/verification.md). Check the origin, branch, working tree, current remote tips, open PRs and last CI result. Reconcile the tracker with Git before starting. Preserve unrelated work and existing checkpoints.
 2. **Delegate development.** The coordinator writes the plan and supervises. Sol and Terra workers at medium effort implement, write regression cases and review changes. Assign one PR lead and one dedicated main CI fixer.
 3. **Keep changes independent.** Agree on shared types before parallel work. Assign each file or shared section to a single writer. Workers report their handoff, evidence and unresolved risks to the PR lead.
-4. **Ship one batch.** The lead collects all current changes, including CI fixes, pushes once and merges the PR when GitHub permits. Respect required protections. Skip duplicate local builds and test runs. The fixer monitors GitHub CI on `main`, provides repairs for the next batch and follows the new run while implementation continues.
+4. **Validate locally, then ship once.** Reproduce failures locally, make focused local commits and rerun affected cases. Before publication run the complete candidate through the local checks and packaged scenarios. Hold publication for unresolved defects or blocked required scenarios. Once green, push all commits together and use one PR. Keep required protections. Use hosted CI for platform coverage unavailable on the development machine.
 5. **Record progress as you go.** Tick a task only when its proof exists. Update the row, next action and handoff below at each tested checkpoint. Include the preceding merge SHA in the next checkpoint, or in the final handoff after the last merge. Do not create an extra PR just to record its own SHA.
 6. **Handle interruptions.** Fix reproducible failures and retry transient checks. If credentials, a product decision or a destructive action outside the plan blocks progress, record the exact blocker and continue independent work. Leave a precise resume point. Never claim a merge, release or test without evidence.
 
@@ -62,14 +62,14 @@ After the user starts implementation, continue from the first incomplete item th
 | Field | Value |
 | --- | --- |
 | Last verified feature commit | `467de6b` (Fedora 45 packaged smoke); later Phase 2 changes adjusted test fixtures. |
-| Active work | Extend the Phase 8 implementation from #58 with opt-in lab networking, stable service discovery and baseline-safe replacement. One branch and one PR for the remaining work. |
-| Next proof | Verify Phase 8 on main CI, including the packaged Linux smoke. Keep unverified live-engine and mixed-source acceptance cases visible. |
+| Active work | Validate the integrated application from #58 and #59, including opt-in networking and service replacement. |
+| Next proof | Record the tested source, Fedora RPM, desktop and agent scenarios, real-engine results and any gaps before the single push. |
 | PR / CI / merge | [PR #7](https://github.com/walid-baharwal/handy/pull/7) merged `72ec2bf`; [PR #8](https://github.com/walid-baharwal/handy/pull/8) merged `74919f6`; [PR #9](https://github.com/walid-baharwal/handy/pull/9) merged `2186892`; [PR #11](https://github.com/walid-baharwal/handy/pull/11) merged `a301d0b`; [PR #13](https://github.com/walid-baharwal/handy/pull/13) merged `3bf4390`; [PR #15](https://github.com/walid-baharwal/handy/pull/15) merged `eeb7d0e`. [PR #18](https://github.com/walid-baharwal/handy/pull/18) merged `5942ce1`. [PR #19](https://github.com/walid-baharwal/handy/pull/19) merged `3e12940`. [PR #21](https://github.com/walid-baharwal/handy/pull/21) merged `fc4701e`; [PR #23](https://github.com/walid-baharwal/handy/pull/23) merged `0fd1b6e`; [PR #25](https://github.com/walid-baharwal/handy/pull/25) merged `b87fb8c`; [PR #26](https://github.com/walid-baharwal/handy/pull/26) merged `8da029a`; [PR #27](https://github.com/walid-baharwal/handy/pull/27) merged `d31f0d9`; subsequent cleanup, integration and acceptance increments through [PR #39](https://github.com/walid-baharwal/handy/pull/39) reached main. These increments were merged while CI was running at the user’s request. |
 | Environment | [19 December Phase 1 packaged Linux evidence](evidence/2026-12-19-phase1/README.md); Phase 2 Fedora RPM smoke passed on `467de6b`. Later mixed-source, real-engine and packaged end-to-end paths are unverified. PRs were merged while CI was running; do not treat merge as a passing check. |
 
 **Current risk handoff.** [PR #52](https://github.com/walid-baharwal/handy/pull/52), [PR #53](https://github.com/walid-baharwal/handy/pull/53) and [PR #54](https://github.com/walid-baharwal/handy/pull/54) addressed the worktree, listener ownership, build recovery and shutdown audit findings. [PR #57](https://github.com/walid-baharwal/handy/pull/57) improved build guidance and scoped readiness errors. Isolated listener ownership proof requires Linux. Check the artifact's exact main CI run before use. Real-engine isolation, warm-cache timing and the full packaged mixed-source scenario still require separate evidence.
 
-**Finish line.** All seven checklists pass, the product changes reach `main`, and the final handoff links the PRs, merge commits, CI and packaged evidence. Signing, auto-update distribution, release publication, connecting a real agent account and changes to cloud infrastructure are separate work.
+**Finish line.** Record what passed and what remains unverified across all eight phases. Link the tested revisions, local evidence, PR and resulting merge. Signing, auto-update distribution, release publication, connecting a real agent account and changes to cloud infrastructure are separate work.
 
 ## UI continuity
 

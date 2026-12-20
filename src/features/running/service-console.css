@@ -1,0 +1,130 @@
+.running-page {
+  container-type: inline-size;
+}
+
+.running-page .console-toolbar {
+  flex-wrap: wrap;
+}
+
+.running-page .console-toolbar button {
+  min-height: 29px;
+}
+
+.running-page .console-toolbar input {
+  min-width: min(100%, 150px);
+}
+
+.running-page .console-empty {
+  padding-inline: 14px;
+  text-align: center;
+}
+
+.running-page .console:focus-visible {
+  outline: 2px solid var(--lime);
+  outline-offset: -3px;
+}
+
+@container (max-width: 700px) {
+  .running-page .running-layout {
+    grid-template-columns: minmax(130px, 25%) minmax(0, 1fr);
+  }
+}
+
+@container (max-width: 460px) {
+  .running-page .running-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .running-page .process-list {
+    display: flex;
+    gap: 6px;
+    overflow: auto;
+    border-right: 0;
+    border-bottom: 1px solid #92a59b;
+  }
+
+  .running-page .process-list button {
+    width: auto;
+    flex: 0 0 min(45%, 170px);
+  }
+}
+
+.running-page .console {
+  overflow-anchor: none;
+  padding: 0;
+}
+
+.log-viewport {
+  position: relative;
+}
+
+.log-viewport > .log-line {
+  position: absolute;
+  inset-inline: 0;
+}
+
+.running-page .console {
+  font-size: 11px;
+}
+
+.running-page .log-line {
+  line-height: 18px;
+}
+
+.running-page .log-line time {
+  color: #a1b5a9;
+}
+
+.running-page .console-toolbar span {
+  font-size: 10px;
+}
+
+.running-page .console-toolbar button {
+  font-size: 10px;
+}
+
+.running-page .follow-button {
+  min-width: 103px;
+}
+
+.running-page .console-toolbar .stop:hover:not(:disabled) {
+  color: var(--paper);
+}
+
+.console-workspace {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+}
+
+.console-workspace > :not(.running-page) {
+  flex: none;
+}
+
+.console-workspace > .running-page {
+  flex: 1 0 240px;
+  min-height: 0;
+  padding-bottom: 20px;
+}
+
+.console-workspace .running-layout {
+  flex: 1 1 auto;
+  min-height: 130px;
+  height: auto;
+}
+
+@media (max-height: 650px) {
+  .console-workspace .running-page .page-header {
+    padding-bottom: 9px;
+    margin-bottom: 12px;
+  }
+}
+
+.running-page .older-logs-error {
+  flex: 1 0 100%;
+  margin: 0;
+  color: var(--red-deep);
+  overflow-wrap: anywhere;
+  font-size: 11px;
+}

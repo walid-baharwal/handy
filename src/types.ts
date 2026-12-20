@@ -236,6 +236,7 @@ export interface DefinitionTrustReview {
 
 export interface LogCursor {
   sessionId: string;
+  labId?: string;
   sequence: number;
 }
 
@@ -246,6 +247,17 @@ export interface LogPage {
   hasMore: boolean;
   gap: boolean;
   reset: boolean;
+}
+
+export interface DesktopLogHistoryPage {
+  entries: LogEntry[];
+  olderCursor?: string;
+  hasOlder: boolean;
+  watermark: LogCursor;
+  epoch: number;
+  earliestSequence: number;
+  reset: boolean;
+  gap: boolean;
 }
 
 export interface CommandSuggestion {

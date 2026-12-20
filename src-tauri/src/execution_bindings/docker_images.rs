@@ -93,7 +93,7 @@ impl LocalDockerImages {
         Self::open_with_deadline(executable, config, context, COMMAND_DEADLINE).await
     }
 
-    async fn open_with_deadline(
+    pub(super) async fn open_with_deadline(
         executable: PathBuf,
         config: PathBuf,
         context: &str,

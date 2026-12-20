@@ -1,0 +1,116 @@
+.resources-page .resource-control-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 12px;
+  max-width: 650px;
+  margin-block: 12px 4px;
+}
+
+.resources-page .resource-control-row label {
+  display: grid;
+  min-width: 0;
+  gap: 7px;
+  color: var(--ink);
+  font-family: ui-monospace, monospace;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.resources-page .resource-control-row select {
+  min-width: 0;
+  min-height: 38px;
+  padding: 6px 10px;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--ink);
+  border-radius: 0;
+  font: inherit;
+  font-weight: 400;
+}
+
+.resources-page .resource-control-row select:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.resources-page .resource-control-row button {
+  min-height: 38px;
+}
+
+.resources-page .resource-section {
+  min-width: 0;
+  margin-top: 18px;
+  padding: clamp(14px, 2.4vw, 23px);
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--ink);
+  border-radius: 0;
+}
+
+.resources-page .resource-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--ink);
+}
+
+.resources-page .resource-section-head h2 {
+  margin: 0;
+  color: #37583a;
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.resources-page .resource-section small {
+  display: block;
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.resources-page .resource-detail {
+  display: grid;
+  gap: 2px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--paper-deep);
+  font-size: 14px;
+}
+
+.resources-page .resource-detail:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.resources-page .resource-service {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 16px;
+}
+
+.resources-page .resource-empty {
+  margin: 12px 0 0;
+  padding: 12px;
+  color: var(--ink);
+  background: var(--paper-deep);
+  font-size: 14px;
+}
+
+@media (max-width: 550px) {
+  .resources-page .resource-service,
+  .resources-page .resource-control-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .resources-page .resource-service button,
+  .resources-page .resource-control-row button {
+    justify-self: start;
+  }
+}

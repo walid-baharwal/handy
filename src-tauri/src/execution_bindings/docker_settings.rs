@@ -22,6 +22,8 @@ pub enum DockerSettingsError {
     GatewayUnreachable,
     PortUnavailable,
     FileChanged,
+    UnexpectedMounts,
+    UnapprovedMountsRetained,
     VolumeUnverified,
     VolumeOccupied,
     BackendUnavailable,

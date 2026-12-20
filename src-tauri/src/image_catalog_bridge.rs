@@ -624,6 +624,10 @@ impl HandyApplication {
             }
             validate_compose_candidate(compose.as_ref(), &artifact)?;
             let settings = self.checked_launch_settings(&data, &key, &binding, &artifact)?;
+            if previous.input_revision != settings.as_ref().map(|settings| settings.input_revision)
+            {
+                return Err(image_error(ImageCatalogError::StalePreview));
+            }
             let current_id = entry.container.and_then(|container| container.runtime_id);
             (
                 binding,
@@ -1144,7 +1148,7 @@ impl HandyApplication {
             outcome: match operation.error.as_ref().map(|error| error.code.as_str()) {
                 None => "replaced",
                 Some("REPLACEMENT_RESTORED") => "restored",
-                Some("REPLACEMENT_CLEANUP_PENDING") => "cleanupPending",
+                Some("REPLACEMENT_CLEANUP_PENDING" | "IMAGE_MOUNTS_RETAINED") => "cleanupPending",
                 Some(_) => "failed",
             }
             .into(),
@@ -1212,7 +1216,10 @@ impl HandyApplication {
             })?;
             let binding = scope_binding(&data, &intent.scope)?;
             let settings = self.checked_launch_settings(&data, key, &binding, &intent.artifact)?;
-            if settings.as_ref().map(|settings| settings.revision) != intent.settings_revision {
+            if settings.as_ref().map(|settings| settings.revision) != intent.settings_revision
+                || previous.input_revision
+                    != settings.as_ref().map(|settings| settings.input_revision)
+            {
                 return Err(image_error(ImageCatalogError::StalePreview));
             }
             if let Some(previous_artifact) = current.as_ref() {
@@ -1280,7 +1287,8 @@ impl HandyApplication {
         let resolved_inputs = if let Some(settings) = &local_settings {
             prepared = prepared
                 .with_local_settings(previous.prepared.local_settings().clone())
-                .map_err(local_settings_error)?;
+                .map_err(local_settings_error)?
+                .with_host_relay(previous.prepared.is_host_relay());
             lifecycle
                 .verify_local_settings(&prepared, current_id.as_deref())
                 .await
@@ -1291,11 +1299,34 @@ impl HandyApplication {
         } else {
             None
         };
+        lifecycle
+            .verify_image_mount_requirements(&prepared, resolved_inputs.as_deref())
+            .await
+            .map_err(local_settings_error)?;
+        DockerLifecycle::new(&previous.docker)
+            .verify_image_mount_requirements(&previous.prepared, previous.resolved_inputs.as_deref())
+            .await
+            .map_err(|error| match error {
+                crate::execution_bindings::docker_lifecycle::LifecycleError::LocalSettings(
+                    DockerSettingsError::UnexpectedMounts,
+                ) => AppError::new(
+                    "IMAGE_MOUNTS_RETAINED",
+                    "The current image cannot be restored with its approved mounts. The running container and its data were retained for review",
+                ),
+                _ => local_settings_error(error),
+            })?;
+        self.runtime
+            .verify_current_container_mounts(key, &intent.expected_generation)
+            .await
+            .map_err(local_settings_error)?;
         if !self
             .runtime
             .release_managed_instance(key)
             .await
-            .map_err(|error| AppError::new("STOP_FAILED", error))?
+            .map_err(|error| {
+                local_replacement_failure(&error)
+                    .unwrap_or_else(|| AppError::new("STOP_FAILED", error))
+            })?
         {
             return Err(AppError::new(
                 "STOP_FAILED",
@@ -1314,6 +1345,7 @@ impl HandyApplication {
             one_shot: previous.one_shot,
             gateway_lease: previous.gateway_lease.clone(),
             resolved_inputs,
+            input_revision: previous.input_revision,
         };
         let launch_result = self
             .runtime
@@ -1333,6 +1365,14 @@ impl HandyApplication {
             return Ok(());
         }
         if self.runtime.entry_instance(key).managed {
+            if let Some(error) = launch_result
+                .as_ref()
+                .err()
+                .and_then(|message| local_replacement_failure(message))
+                .filter(|error| error.code == "IMAGE_MOUNTS_RETAINED")
+            {
+                return Err(error);
+            }
             return Err(AppError::new(
                 "REPLACEMENT_CLEANUP_PENDING",
                 "Replacement failed and retains its cleanup obligation",
@@ -2076,6 +2116,14 @@ fn local_settings_error(
             "LOCAL_VOLUME_UNVERIFIED",
             "The selected persistent volume could not be verified",
         ),
+        LocalSettings(DockerSettingsError::UnexpectedMounts) => AppError::new(
+            "IMAGE_MOUNTS_UNAPPROVED",
+            "Review the exact image volume targets and approve matching local mounts before trying again",
+        ),
+        LocalSettings(DockerSettingsError::UnapprovedMountsRetained) => AppError::new(
+            "IMAGE_MOUNTS_RETAINED",
+            "The exact container and its unapproved mounts were retained for review",
+        ),
         LocalSettings(DockerSettingsError::FileChanged) => {
             super::container_settings_application::local_input_changed()
         }
@@ -2094,6 +2142,12 @@ fn local_replacement_failure(error: &str) -> Option<AppError> {
         "LOCAL_VOLUME_OCCUPIED" => "Another container holds the approved data volume",
         "LOCAL_VOLUME_UNVERIFIED" => "The approved data volume could not be verified",
         "LOCAL_INPUT_UNAVAILABLE" => "The approved local inputs could not be verified",
+        "IMAGE_MOUNTS_UNAPPROVED" => {
+            "The exact image volume targets require matching approved local mounts"
+        }
+        "IMAGE_MOUNTS_RETAINED" => {
+            "The exact container and its unapproved mounts were retained for review"
+        }
         _ => return None,
     };
     Some(AppError::new(code, message))

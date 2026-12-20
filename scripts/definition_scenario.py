@@ -30,7 +30,7 @@ def exercise(binary, connection, service_id, marker, ui, application, text, wait
     return cli, change
 
 
-def apply_and_check(cli, change, marker, ui, application, text, wait_for, draft_text):
+def apply_and_check(cli, change, marker, ui, application, text, wait_for, draft_text, *, button_role):
     first = cli('definitions', 'preview', '--stdin', input_value=change)
     second = cli('definitions', 'preview', '--stdin', input_value=change)
     data = first['data']
@@ -46,7 +46,7 @@ def apply_and_check(cli, change, marker, ui, application, text, wait_for, draft_
     other = second['data']
     cli('definitions', 'apply', '--preview', other['previewId'], '--session', second['sessionId'],
         '--config-revision', str(other['configRevision']), '--request-id', str(uuid.uuid4()), expected=4)
-    wait_for('stale desktop draft', lambda: ui.find('button', 'Use revision ', exact=False))
+    wait_for('stale desktop draft', lambda: ui.find(button_role, 'Use revision ', exact=False))
     assert draft_text in text(application), 'Desktop draft was discarded'
     assert not marker.exists(), 'Definition preview or apply executed a fixture command'
     return applied

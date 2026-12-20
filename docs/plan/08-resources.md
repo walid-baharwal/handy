@@ -58,7 +58,7 @@ Keep policy local to this profile. Key overrides by lab and stable service ID us
 
 ## 8.7 Connect the selected services
 
-**Control case.** Start with a disposable Compose project in GitHub CI. A local override selects only an API image. Recreate just that service without dependencies and check the worker can make a new request by DNS, the database marker survives and restore works. This establishes what Compose already provides. The gap Handy fills is a reviewed switch in Versions or the authenticated CLI with the same resource and ownership checks. Keep externally managed projects separate.
+**Control case.** Start with a disposable local Compose project. A local override selects only an API image. Recreate just that service without dependencies and check the worker can make a new request by DNS, the database marker survives and restore works. Compare with a reviewed switch in Versions or the authenticated CLI with the same resource and ownership checks. Keep externally managed projects separate.
 
 - [ ] Extend [ContainerBinding](../../src-tauri/src/image_catalog_bridge.rs) with an optional local connectivity setting. Default existing profiles to detached networking (`none`). Let the desktop owner opt a service into an internal, user-defined bridge for one named lab. Show the lab, stable DNS alias and who can reach it. Require explicit approval for all members. Reject collisions, unsafe aliases, mismatched engines and changes to live members requiring restart. Keep existing unconnected services working.
 - [ ] Use a single bridge per Handy profile, lab and approved local Docker engine. Persist creation intent and exact daemon/network ID plus owner labels using [lab resources](../../src-tauri/src/lab_isolation/lab_resources.rs). Serialize concurrent creation. Verify actual driver, internal mode, labels and membership. Never adopt by name, join another lab or use the host, default, external or arbitrary named networks. Retain uncertain resources with a reason. Remove only via reviewed cleanup after checking there are no endpoints or pending claims. Never tear down a project or remove volumes on switch.
@@ -74,6 +74,8 @@ Keep policy local to this profile. Key overrides by lab and stable service ID us
 ## 8.9 Local service settings across image changes
 
 **Included in the connected-labs batch; acceptance remains pending CI.** The internal bridge gives containers a way to reach peers. A browser on the laptop still needs a route to the gateway. This work adds narrowly scoped host access, persistent data, configuration and secret references to the existing service binding. Private-input staging currently fails closed on Windows. Live-engine reachability and the full acceptance scenario below still require evidence.
+
+On Linux, the internal-bridge gateway relay requires a local Docker bridge visible in sysfs, device-bound sockets, and a trusted system `ip` from iproute2 that supports JSON and source/port-aware route queries. It fails closed when those checks are unavailable. The local real-engine scenario covers a synthetic HTTP secret peer; it does not establish Secrets Manager SDK compatibility or an imported-profile roundtrip.
 
 ### One local binding per lab and service
 
@@ -104,7 +106,7 @@ Use synthetic data in two disposable labs. Reach the gateway from the host, make
 
 ## Acceptance and delivery
 
-| Scenario | Required evidence in GitHub CI |
+| Scenario | Required local evidence |
 | --- | --- |
 | Busy laptop | Deterministic counter samples reproduce the memory example above. Missing GPU, low disk, stale CPU, zero RAM and reserve larger than availability remain distinct. |
 | Shared and isolated runs | A diamond dependency counts once. A running instance adds no duplicate demand. A second lab counts its own launch. Remote and pending rows are explained. |
@@ -114,6 +116,6 @@ Use synthetic data in two disposable labs. Reach the gateway from the host, make
 | Connected replacement | Prove the Compose control first in CI and exercise the Handy path with the same disposable topology. Capture API identity before and after, a new worker request returning the selected revision, unchanged worker and database IDs, preserved DB marker, restored revision and unchanged baseline export. Report real-engine and fixture evidence separately. |
 | Failure boundaries | A second lab reuses aliases without sharing the network. Reject an unrelated bridge, a stale ID, duplicate alias, wrong daemon, unapproved peer and occupied cleanup target. A failed replacement leaves an actionable receipt and preserves its neighbors. |
 
-**Delivery order.** Agree on shared types first. Implement the provider, app lifecycle, desktop, automation and evidence in parallel. Integrate together on `feature/connected-labs` and push one batch including fixes from #58. Use GitHub CI only, with disposable synthetic data and no private infrastructure. Merge as soon as repository protections permit and have the dedicated fixer watch main. Record actual platform coverage and unverified cases before marking complete.
+**Delivery order.** [PR #59](https://github.com/walid-baharwal/handy/pull/59) integrated the provider, app lifecycle, desktop and automation changes. Follow the [local verification sequence](verification.md) on the merged application. Use disposable synthetic data and no private infrastructure. Commit fixes locally, then publish the verified batch once. Record platform coverage and unverified cases before marking complete.
 
 **Deferred.** Network throttling, temperature, battery policy, advanced I/O shaping, automatic tuning and destructive storage cleanup are outside this phase.

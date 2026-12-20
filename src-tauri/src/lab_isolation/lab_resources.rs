@@ -9,7 +9,7 @@ use uuid::Uuid;
 const MAX_RESOURCES: usize = 1024;
 const CLEANUP_TTL: Duration = Duration::from_secs(120);
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ResourceKind {
     FixtureDirectory,
@@ -22,7 +22,7 @@ pub enum ResourceKind {
     TestPrefix,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ResourceLifetime {
     Disposable,
@@ -45,7 +45,7 @@ pub struct ExactResource {
     pub kind: ResourceKind,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RetentionReason {
     UnconfirmedCreation,
@@ -53,6 +53,7 @@ pub enum RetentionReason {
     BackendUnavailable,
     IdentityChanged,
     NetworkOccupied,
+    MountsUnverified,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -218,6 +219,41 @@ pub fn retain_unconfirmed_creation(
     resource_id: &str,
     observed: Option<ExactResource>,
 ) -> Result<(), LabError> {
+    retain_creation(
+        records,
+        lab_id,
+        revision,
+        resource_id,
+        observed,
+        RetentionReason::UnconfirmedCreation,
+    )
+}
+
+pub fn retain_mounts_unverified(
+    records: &LabRecords,
+    lab_id: &str,
+    revision: u64,
+    resource_id: &str,
+    observed: ExactResource,
+) -> Result<(), LabError> {
+    retain_creation(
+        records,
+        lab_id,
+        revision,
+        resource_id,
+        Some(observed),
+        RetentionReason::MountsUnverified,
+    )
+}
+
+fn retain_creation(
+    records: &LabRecords,
+    lab_id: &str,
+    revision: u64,
+    resource_id: &str,
+    observed: Option<ExactResource>,
+    reason: RetentionReason,
+) -> Result<(), LabError> {
     records.mutate_manifest(lab_id, revision, |resources| {
         let resource = resources
             .get_mut(resource_id)
@@ -226,10 +262,7 @@ pub fn retain_unconfirmed_creation(
             return Err(LabError::ManifestConflict);
         }
         let identity = observed.filter(|identity| exact_matches(lab_id, resource, identity));
-        resource.state = ResourceState::Retained {
-            identity,
-            reason: RetentionReason::UnconfirmedCreation,
-        };
+        resource.state = ResourceState::Retained { identity, reason };
         Ok(())
     })
 }
@@ -346,6 +379,7 @@ pub enum Observation {
     Exact(ExactResource),
     Changed,
     Occupied,
+    MountsUnverified,
     Unavailable,
 }
 
@@ -389,6 +423,9 @@ pub fn apply_cleanup(
         let outcome = match backend.inspect(&target.identity) {
             Observation::Missing => CleanupOutcome::Removed,
             Observation::Occupied => CleanupOutcome::Retained(RetentionReason::NetworkOccupied),
+            Observation::MountsUnverified => {
+                CleanupOutcome::Retained(RetentionReason::MountsUnverified)
+            }
             Observation::Unavailable => {
                 CleanupOutcome::Retained(RetentionReason::BackendUnavailable)
             }

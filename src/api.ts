@@ -13,6 +13,7 @@ import type {
   ExecutionBinding,
   Group,
   HandyCommand,
+  DesktopLogHistoryPage,
   LogCursor,
   LogPage,
   Operation,
@@ -70,8 +71,19 @@ export const api = {
   stopActivation: (activationId: string, expectedSessionId: string, labId: string) =>
     submit("stop_activation", scoped({ activationId }, labId), expectedSessionId),
   operation: (id: string) => invoke<Operation>("get_operation", { id }),
-  logs: (labId: string, cursor?: LogCursor) =>
-    invoke<LogPage>("read_logs", { labId, request: { cursor, maxEntries: 200, maxBytes: 262144 } }),
+  logs: (labId: string, cursor: LogCursor, commandId?: string) =>
+    invoke<LogPage>("read_logs", {
+      labId,
+      request: { cursor, commandId, maxEntries: 200, maxBytes: 262144 },
+    }),
+  logHistory: (
+    labId: string,
+    options: { before?: string; commandId?: string; contains?: string },
+  ) =>
+    invoke<DesktopLogHistoryPage>("read_log_history", {
+      labId,
+      request: { ...options, maxEntries: 200, maxBytes: 262144 },
+    }),
   setMcpAccess: (enabled: boolean) => invoke<ConnectionStatus>("set_mcp_access", { enabled }),
   setDefinitionEdits: (enabled: boolean) =>
     invoke<ConnectionStatus>("set_definition_edits", { enabled }),

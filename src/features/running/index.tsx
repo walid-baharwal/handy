@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { PageHeader } from "../../components/ui";
 import {
   aggregateStatus,
@@ -9,6 +9,8 @@ import {
   type CommonViewProps,
 } from "../../lib/runtime";
 import type { LogEntry } from "../../types";
+import { useLogViewport } from "./logViewport";
+import "./service-console.css";
 
 export function RunningView(
   props: CommonViewProps & {
@@ -16,29 +18,60 @@ export function RunningView(
     selected: string | null;
     onSelect: (id: string | null) => void;
     onClear: () => void;
+    search?: string;
+    onSearch?: (search: string) => void;
+    hasOlder?: boolean;
+    loadingOlder?: boolean;
+    olderError?: string;
+    onLoadOlder?: () => void;
   },
 ) {
-  const [search, setSearch] = useState("");
-  const [isFollowing, setIsFollowing] = useState(true);
+  const [localSearch, setLocalSearch] = useState("");
+  const search = props.search ?? localSearch;
+  const setSearch = props.onSearch ?? setLocalSearch;
   const [copyLabel, setCopyLabel] = useState("Copy");
-  const consoleRef = useRef<HTMLDivElement>(null);
-  const followLogs = useRef(true);
   const copyTimer = useRef<number | undefined>(undefined);
-  const loggedInstances = new Set(props.logs.map((log) => log.instanceId));
+  const selectedCommand = props.selected ? props.config.commands[props.selected] : undefined;
+  const selected = selectedCommand?.id ?? null;
+  const loggedInstances = useMemo(
+    () => new Set(props.logs.map((log) => log.instanceId)),
+    [props.logs],
+  );
   const commands = Object.values(props.config.commands).filter(
     (command) =>
+      selected === command.id ||
       scopedRuntimeEntry(props.runtime, props.labId, command.id) ||
       loggedInstances.has(instanceId(props.labId, command.id)),
   );
-  const selectedInstance = props.selected ? instanceId(props.labId, props.selected) : null;
-  const visibleLogs = props.logs.filter(
-    (log) =>
-      (!selectedInstance || log.instanceId === selectedInstance) &&
-      (!search || log.text.toLowerCase().includes(search.toLowerCase())),
+  const selectedInstance = selected ? instanceId(props.labId, selected) : null;
+  const query = search.trim().toLowerCase();
+  // Native history matches the complete message before returning a bounded preview.
+  const localQuery = props.search === undefined ? query : "";
+  const visibleLogs = useMemo(
+    () =>
+      props.logs.filter(
+        (log) =>
+          (!selectedInstance || log.instanceId === selectedInstance) &&
+          (!localQuery || log.text.toLowerCase().includes(localQuery)),
+      ),
+    [props.logs, selectedInstance, localQuery],
   );
-  const lastVisibleSequence = visibleLogs.at(-1)?.sequence;
+  const console = useLogViewport(
+    visibleLogs,
+    JSON.stringify([props.labId, selected, query]),
+    Boolean(selected),
+    {
+      hasOlder: props.hasOlder ?? false,
+      loadingOlder: props.loadingOlder ?? false,
+      olderError: props.olderError,
+      oldestSequence: props.logs[0]?.sequence,
+      onLoadOlder: props.onLoadOlder,
+    },
+  );
+  let emptyMessage = "No logs for this lab yet.";
+  if (query) emptyMessage = "No logs match your search.";
+  else if (selected) emptyMessage = "No logs for this service yet.";
   const selectedEntry = selectedInstance ? props.runtime.get(selectedInstance) : undefined;
-  const selectedCommand = props.selected ? props.config.commands[props.selected] : undefined;
   const selectedCanStop = canStop(
     selectedEntry?.status,
     selectedCommand?.stopCommand,
@@ -50,12 +83,6 @@ export function RunningView(
   )
     .toLowerCase()
     .replace(" ", "-");
-  const followLatest = () => {
-    followLogs.current = true;
-    setIsFollowing(true);
-    const console = consoleRef.current;
-    if (console) console.scrollTop = console.scrollHeight;
-  };
   const copyVisibleLogs = async () => {
     const text = visibleLogs
       .map((log) => {
@@ -76,26 +103,18 @@ export function RunningView(
 
   useEffect(() => () => window.clearTimeout(copyTimer.current), []);
 
-  useLayoutEffect(() => {
-    followLatest();
-  }, [props.selected, search]);
-
-  useLayoutEffect(() => {
-    const console = consoleRef.current;
-    if (console && followLogs.current) console.scrollTop = console.scrollHeight;
-  }, [lastVisibleSequence]);
-
   return (
     <section className="running-page">
       <PageHeader
         eyebrow="Control room / live output"
-        title="The machine is talking."
-        description="Everything Handy starts in this session, collected without asking you to hunt through terminal tabs."
+        title="Console"
+        description="Live and retained service logs for this lab."
       />
       <div className="running-layout">
-        <aside className="process-list">
+        <aside className="process-list" aria-label="Services with session output">
           <button
-            className={!props.selected ? "selected" : ""}
+            className={!selected ? "selected" : ""}
+            aria-pressed={!selected}
             onClick={() => props.onSelect(null)}
           >
             <span className={`service-light ${allStatus}`} />
@@ -109,13 +128,14 @@ export function RunningView(
             const status = entry?.status ?? "stopped";
             return (
               <button
-                className={props.selected === command.id ? "selected" : ""}
+                className={selected === command.id ? "selected" : ""}
+                aria-pressed={selected === command.id}
                 key={command.id}
                 onClick={() => props.onSelect(command.id)}
               >
                 <span className={`service-light ${status}`} />
                 <div>
-                  <strong>{command.name}</strong>
+                  <strong title={command.name}>{command.name}</strong>
                   <small>
                     {status} · {entry?.health ?? "unknown"} health
                     {status === "running"
@@ -132,69 +152,95 @@ export function RunningView(
         <div className="console-panel">
           <div className="console-toolbar">
             <input
+              type="search"
+              aria-label="Search session logs"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
               placeholder="Search session logs…"
             />
-            <span>{visibleLogs.length} lines</span>
-            <button disabled={isFollowing} onClick={followLatest}>
-              {isFollowing ? "Following" : "Paused"}
+            <span>
+              {visibleLogs.length} {visibleLogs.length === 1 ? "line" : "lines"}
+            </span>
+            {props.hasOlder && (
+              <button
+                aria-busy={props.loadingOlder}
+                disabled={props.loadingOlder}
+                onClick={console.loadOlder}
+              >
+                {props.loadingOlder ? "Loading older…" : "Load older logs"}
+              </button>
+            )}
+            <button
+              className="follow-button"
+              disabled={console.isFollowing}
+              title={console.isFollowing ? "Following live output" : "Live follow paused"}
+              onClick={console.jumpToLatest}
+            >
+              {console.isFollowing ? "Following" : "Jump to latest"}
             </button>
             <button disabled={visibleLogs.length === 0} onClick={copyVisibleLogs}>
               {copyLabel}
             </button>
-            <button disabled={visibleLogs.length === 0} onClick={props.onClear}>
-              Clear
+            <button disabled={props.logs.length === 0} onClick={props.onClear}>
+              Clear lab logs
             </button>
-            {props.selected && (
+            {selected && (
               <button
                 type="button"
-                onClick={() => props.onEstimate({ kind: "command", id: props.selected! })}
+                onClick={() => props.onEstimate({ kind: "command", id: selected })}
               >
                 Estimate
               </button>
             )}
-            {props.selected &&
+            {selected &&
               (selectedCanStop ? (
                 <button
                   className="stop"
-                  onClick={() => props.onStop({ kind: "command", id: props.selected! })}
+                  onClick={() => props.onStop({ kind: "command", id: selected })}
                 >
                   Stop
                 </button>
               ) : isLive(selectedEntry?.status) ? (
                 <button disabled>Running outside Handy</button>
               ) : (
-                <button onClick={() => props.onRun({ kind: "command", id: props.selected! })}>
-                  Run
-                </button>
+                <button onClick={() => props.onRun({ kind: "command", id: selected })}>Run</button>
               ))}
+            {props.olderError && (
+              <p className="older-logs-error" role="status">
+                {props.olderError}
+              </p>
+            )}
           </div>
           <div
             className="console"
-            ref={consoleRef}
-            onScroll={(event) => {
-              const console = event.currentTarget;
-              const next = console.scrollHeight - console.scrollTop - console.clientHeight <= 24;
-              followLogs.current = next;
-              setIsFollowing((current) => (current === next ? current : next));
-            }}
+            role="region"
+            aria-label="Session log output"
+            tabIndex={0}
+            ref={console.viewport}
+            onScroll={console.onScroll}
+            onWheel={(event) => console.onWheel(event.deltaY)}
           >
             {visibleLogs.length === 0 ? (
-              <div className="console-empty">Logs will appear here when a command runs.</div>
+              <div className="console-empty">{emptyMessage}</div>
             ) : (
-              visibleLogs.map((log) => (
-                <div
-                  className={`log-line ${log.stream}${props.selected ? " selected-log" : ""}`}
-                  key={log.sequence}
-                >
-                  <time>{new Date(log.timestamp).toLocaleTimeString()}</time>
-                  {!props.selected && (
-                    <b>{props.config.commands[log.commandId]?.name ?? log.commandId}</b>
-                  )}
-                  <span>{log.text}</span>
-                </div>
-              ))
+              <div className="log-viewport" style={{ height: console.height }}>
+                {console.rows.map(({ log, top }) => (
+                  <div
+                    className={`log-line ${log.stream}${selected ? " selected-log" : ""}`}
+                    data-sequence={log.sequence}
+                    key={log.sequence}
+                    style={{ top }}
+                  >
+                    <time>{new Date(log.timestamp).toLocaleTimeString()}</time>
+                    {!selected && (
+                      <b title={props.config.commands[log.commandId]?.name ?? log.commandId}>
+                        {props.config.commands[log.commandId]?.name ?? log.commandId}
+                      </b>
+                    )}
+                    <span>{log.text}</span>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
         </div>

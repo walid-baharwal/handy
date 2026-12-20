@@ -8,6 +8,8 @@ pub(crate) use tcp_owner::{LISTENER_PROOF_SUPPORTED, LISTENER_PROOF_UNSUPPORTED_
 
 #[path = "container_runtime.rs"]
 mod container_runtime;
+#[path = "gateway_relay.rs"]
+mod gateway_relay;
 use crate::bindings::WorktreeEvidence;
 use crate::definitions::{Program, RuntimeDefinition};
 use crate::events::Changes;
@@ -17,6 +19,7 @@ use crate::model::{Config, HandyCommand, Project};
 use crate::security::Environment;
 pub(crate) use container_runtime::ContainerLaunchSettings;
 use container_runtime::{ContainerEvidence, ContainerRuntime};
+pub(crate) use gateway_relay::host_relay_supported;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -97,6 +100,15 @@ struct LogBuffer {
     entries: VecDeque<LogEntry>,
     bytes: usize,
     next_sequence: u64,
+    evicted_through: u64,
+}
+
+pub(crate) struct LogHistorySnapshot {
+    pub entries: Vec<LogEntry>,
+    pub has_older: bool,
+    pub epoch: u64,
+    pub earliest_sequence: u64,
+    pub watermark: u64,
 }
 
 #[derive(Clone)]
@@ -415,6 +427,7 @@ impl RuntimeManager {
                 entries: VecDeque::new(),
                 bytes: 0,
                 next_sequence: 1,
+                evicted_through: 0,
             }),
         }
     }
@@ -454,6 +467,17 @@ impl RuntimeManager {
             })
             .collect();
         (entries, self.changes.current())
+    }
+
+    pub(crate) fn recorded_lab_entries(&self, lab_id: &str) -> Vec<RuntimeEntry> {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|(key, _)| key.lab_id() == lab_id)
+            .map(|(_, entry)| entry.clone())
+            .collect()
     }
 
     pub fn log_snapshot(&self) -> Vec<LogEntry> {
@@ -1561,6 +1585,16 @@ impl RuntimeManager {
             .map(|entry| entry.status)
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_history_log(&self, lab: &str, command: &str, text: &str) {
+        self.push_log(
+            &InstanceKey::new(lab, command),
+            None,
+            LogStream::Stdout,
+            text.into(),
+        );
+    }
+
     fn push_log(
         &self,
         key: &InstanceKey,
@@ -1594,6 +1628,7 @@ impl RuntimeManager {
         while buffer.bytes > LOG_LIMIT_BYTES {
             if let Some(removed) = buffer.entries.pop_front() {
                 buffer.bytes = buffer.bytes.saturating_sub(log_size(&removed));
+                buffer.evicted_through = removed.sequence;
             }
         }
         drop(buffer);
@@ -1602,6 +1637,51 @@ impl RuntimeManager {
 
     pub fn log_read_snapshot(&self, after: u64) -> (Vec<LogEntry>, u64, u64) {
         self.log_read_snapshot_lab(DEFAULT_LAB_ID, after)
+    }
+
+    pub(crate) fn log_history_snapshot(
+        &self,
+        lab: &str,
+        before: Option<(u64, u64)>,
+        command: Option<&str>,
+        contains: Option<&str>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> LogHistorySnapshot {
+        let buffer = self.logs.lock().unwrap();
+        let epoch = *buffer.lab_floor.get(lab).unwrap_or(&1);
+        let before = before.filter(|(cursor_epoch, _)| *cursor_epoch == epoch);
+        let mut entries = Vec::new();
+        let mut bytes = 0;
+        let mut has_older = false;
+        for entry in buffer.entries.iter().rev() {
+            if entry.lab_id != lab
+                || before.is_some_and(|(_, sequence)| entry.sequence >= sequence)
+                || command.is_some_and(|id| id != entry.command_id)
+                || contains.is_some_and(|needle| {
+                    !entry.text.contains(needle) && !entry.text.to_lowercase().contains(needle)
+                })
+            {
+                continue;
+            }
+            // Raw text is a lower bound on encoded size. Keep one large entry so the
+            // caller can truncate it and advance, while bounding the snapshot allocation.
+            if entries.len() == max_entries
+                || (!entries.is_empty() && bytes + entry.text.len() > max_bytes)
+            {
+                has_older = true;
+                break;
+            }
+            bytes += entry.text.len();
+            entries.push(entry.clone());
+        }
+        LogHistorySnapshot {
+            entries,
+            has_older,
+            epoch,
+            earliest_sequence: epoch.max(buffer.evicted_through + 1),
+            watermark: buffer.next_sequence.saturating_sub(1),
+        }
     }
 
     pub fn log_read_snapshot_lab(&self, lab_id: &str, after: u64) -> (Vec<LogEntry>, u64, u64) {

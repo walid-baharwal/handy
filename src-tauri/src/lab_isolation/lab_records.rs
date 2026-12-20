@@ -40,6 +40,13 @@ pub struct LabRecord {
     pub created_at: u64,
 }
 
+pub(crate) struct RecordedLabResources {
+    pub lab: LabRecord,
+    pub manifest: LabManifest,
+    pub service_ids: std::collections::BTreeSet<String>,
+    pub configured_ports: usize,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LabCreateRequest {
@@ -243,6 +250,47 @@ impl LabRecords {
         );
         self.commit(&mut state, next)?;
         Ok(record)
+    }
+
+    pub(crate) fn recorded_resources(&self, id: &str) -> Result<RecordedLabResources, LabError> {
+        if !valid_lab_id(id) {
+            return Err(LabError::InvalidId);
+        }
+        let state = self.state.lock().unwrap();
+        if state.unconfirmed {
+            return Err(LabError::WriteUnconfirmed);
+        }
+        let document = &state.document;
+        let lab = document.labs.get(id).cloned().ok_or(LabError::UnknownLab)?;
+        let manifest = document
+            .manifests
+            .get(id)
+            .cloned()
+            .ok_or(LabError::Corrupt)?;
+        let bindings = document.process_bindings.get(id);
+        let service_ids = bindings
+            .into_iter()
+            .flat_map(|bindings| bindings.keys())
+            .chain(
+                document
+                    .selections
+                    .get(id)
+                    .into_iter()
+                    .flat_map(|selections| selections.keys()),
+            )
+            .cloned()
+            .collect();
+        let configured_ports = bindings
+            .into_iter()
+            .flat_map(|bindings| bindings.values())
+            .map(|binding| binding.ports.len())
+            .sum();
+        Ok(RecordedLabResources {
+            lab,
+            manifest,
+            service_ids,
+            configured_ports,
+        })
     }
 
     pub fn manifest(&self, id: &str) -> Result<LabManifest, LabError> {

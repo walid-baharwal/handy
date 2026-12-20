@@ -13,33 +13,33 @@ const presets = {
 
 export function ServiceBudgetEditor({
   service,
+  staged,
   name,
   devices,
   onStage,
   onClose,
 }: {
   service: ServicePolicy;
+  staged?: PolicyChange;
   name: string;
   devices: { id: string; name?: string }[];
   onStage: (change: PolicyChange) => void;
   onClose: () => void;
 }) {
-  const [scope, setScope] = useState<Scope>("lab");
+  const request = staged?.request ?? service.request;
+  const limits = staged?.request ? staged.limits : service.limits;
+  const [scope, setScope] = useState<Scope>(staged?.scope ?? "lab");
   const [preset, setPreset] = useState("custom");
-  const [cpu, setCpu] = useState(String(service.request.cpuMillis));
-  const [memory, setMemory] = useState(String(service.request.memoryBytes / MIB));
+  const [cpu, setCpu] = useState(String(request.cpuMillis));
+  const [memory, setMemory] = useState(String(request.memoryBytes / MIB));
   const [disk, setDisk] = useState(
-    service.request.diskBytes == null ? "" : String(service.request.diskBytes / MIB),
+    request.diskBytes == null ? "" : String(request.diskBytes / MIB),
   );
-  const [device, setDevice] = useState(service.request.gpu?.deviceId ?? "");
-  const [vram, setVram] = useState(
-    service.request.gpu == null ? "" : String(service.request.gpu.vramBytes / MIB),
-  );
-  const [maxCpu, setMaxCpu] = useState(
-    service.limits?.cpuMillis == null ? "" : String(service.limits.cpuMillis),
-  );
+  const [device, setDevice] = useState(request.gpu?.deviceId ?? "");
+  const [vram, setVram] = useState(request.gpu == null ? "" : String(request.gpu.vramBytes / MIB));
+  const [maxCpu, setMaxCpu] = useState(limits?.cpuMillis == null ? "" : String(limits.cpuMillis));
   const [maxMemory, setMaxMemory] = useState(
-    service.limits?.memoryBytes == null ? "" : String(service.limits.memoryBytes / MIB),
+    limits?.memoryBytes == null ? "" : String(limits.memoryBytes / MIB),
   );
   const [error, setError] = useState("");
 

@@ -73,6 +73,7 @@ impl CleanupBackend for LabCleanupBackend<'_> {
             }
             DurableDockerObservation::Missing => Observation::Missing,
             DurableDockerObservation::Changed => Observation::Changed,
+            DurableDockerObservation::MountsUnverified => Observation::MountsUnverified,
             DurableDockerObservation::Unavailable => Observation::Unavailable,
         }
     }

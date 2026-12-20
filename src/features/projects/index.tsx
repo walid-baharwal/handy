@@ -1,4 +1,4 @@
-import { Fragment, useState } from "react";
+import { Fragment, useLayoutEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api } from "../../api";
 import { Empty, Glyph, Modal, PageHeader, Status } from "../../components/ui";
@@ -19,6 +19,8 @@ import {
   useDefinitionReview,
   type DefinitionEditorProps,
 } from "../definitions/review";
+
+import "./service-table.css";
 
 export function ProjectsView(
   props: CommonViewProps & {
@@ -56,12 +58,16 @@ export function ProjectsView(
           action={props.onAdd}
         />
       ) : (
-        <div className="table-shell">
-          <table className="control-table">
+        <div className="table-shell service-table-shell">
+          <table className="control-table service-table">
+            <colgroup>
+              <col className="service-label-column" />
+              <col className="service-state-column" />
+              <col />
+            </colgroup>
             <thead>
               <tr>
-                <th scope="col">Stack</th>
-                <th scope="col">Service</th>
+                <th scope="col">Stack / service</th>
                 <th scope="col">State</th>
                 <th scope="col">Controls</th>
               </tr>
@@ -99,8 +105,10 @@ export function ProjectsView(
                             <Glyph name="folder" />
                           </span>
                           <span>
-                            <small>LOCAL STACK · {String(index + 1).padStart(2, "0")}</small>
-                            <strong>{project.name}</strong>
+                            <small>
+                              {commands.length} service{commands.length === 1 ? "" : "s"}
+                            </small>
+                            <strong title={project.name}>{project.name}</strong>
                             <code title={project.baseDir}>
                               {project.baseDir || "Local folder required"}
                             </code>
@@ -108,61 +116,58 @@ export function ProjectsView(
                         </div>
                       </th>
                       <td>
-                        {commands.length} service
-                        {commands.length === 1 ? "" : "s"}
-                      </td>
-                      <td>
                         <Status label={state} />
                       </td>
-                      <td className="table-actions">
-                        <div className="manage-actions">
-                          <button onClick={() => props.onEdit(project)}>Configure</button>
-                          <button onClick={() => props.onExport(project)}>Export project</button>
-                          <button
-                            type="button"
-                            onClick={() => props.onEstimate({ kind: "project", id: project.id })}
-                          >
-                            Estimate
-                          </button>
-                          <button
-                            className="danger-text"
-                            disabled={canStopStack}
-                            title={canStopStack ? "Stop this stack before removing it" : undefined}
-                            onClick={() => props.onDelete(project)}
-                          >
-                            Remove
-                          </button>
+                      <td>
+                        <div className="service-table-controls">
+                          <div className="stack-management">
+                            <button onClick={() => props.onEdit(project)}>Configure</button>
+                            <button onClick={() => props.onExport(project)}>Export project</button>
+                            <button
+                              type="button"
+                              onClick={() => props.onEstimate({ kind: "project", id: project.id })}
+                            >
+                              Estimate
+                            </button>
+                            <button
+                              className="danger-text"
+                              disabled={canStopStack}
+                              title={
+                                canStopStack ? "Stop this stack before removing it" : undefined
+                              }
+                              onClick={() => props.onDelete(project)}
+                            >
+                              Remove
+                            </button>
+                          </div>
+                          {owned ? (
+                            <button
+                              className="stop"
+                              onClick={() => props.onStop({ kind: "project", id: project.id })}
+                            >
+                              Stop stack
+                            </button>
+                          ) : (
+                            <button
+                              className="primary compact"
+                              disabled={
+                                !commands.length ||
+                                (props.labId === DEFAULT_LAB_ID &&
+                                  commands.some((command) =>
+                                    props.unresolvedServices.has(command.id),
+                                  ))
+                              }
+                              onClick={() => props.onRun({ kind: "project", id: project.id })}
+                            >
+                              Run stack
+                            </button>
+                          )}
                         </div>
-                        {owned ? (
-                          <button
-                            className="stop"
-                            onClick={() => props.onStop({ kind: "project", id: project.id })}
-                          >
-                            Stop stack
-                          </button>
-                        ) : (
-                          <button
-                            className="primary compact"
-                            disabled={
-                              !commands.length ||
-                              (props.labId === DEFAULT_LAB_ID &&
-                                commands.some((command) =>
-                                  props.unresolvedServices.has(command.id),
-                                ))
-                            }
-                            onClick={() => props.onRun({ kind: "project", id: project.id })}
-                          >
-                            Run stack
-                          </button>
-                        )}
                       </td>
                     </tr>
                     {commands.length === 0 ? (
                       <tr className="table-child-row">
-                        <td>
-                          <span className="tree-branch" aria-hidden="true" />
-                        </td>
-                        <td className="muted" colSpan={3}>
+                        <td className="muted service-table-empty" colSpan={3}>
                           No commands configured.
                         </td>
                       </tr>
@@ -170,6 +175,9 @@ export function ProjectsView(
                       commands.map((command) => {
                         const entry = scopedRuntimeEntry(props.runtime, props.labId, command.id);
                         const status = entry?.status ?? "stopped";
+                        const commandDescription = props.unresolvedServices.has(command.id)
+                          ? "Local execution required"
+                          : commandSummary(command);
                         const stoppable = canStop(
                           status,
                           command.stopCommand,
@@ -178,83 +186,82 @@ export function ProjectsView(
                         );
                         return (
                           <tr className="table-child-row" key={command.id}>
-                            <td>
-                              <span className="tree-branch" aria-hidden="true" />
-                            </td>
-                            <td>
+                            <th scope="row">
                               <div className="service-name">
                                 <span className={`service-light ${status}`} />
                                 <span>
-                                  <strong>{command.name}</strong>
-                                  <code>
-                                    {props.unresolvedServices.has(command.id)
-                                      ? "Local execution required"
-                                      : commandSummary(command)}
-                                  </code>
+                                  <strong title={command.name}>{command.name}</strong>
+                                  <code title={commandDescription}>{commandDescription}</code>
                                 </span>
                               </div>
-                            </td>
+                            </th>
                             <td>
                               <Status label={status} />
                             </td>
-                            <td className="table-actions">
-                              <button title="View logs" onClick={() => props.onLogs(command.id)}>
-                                Logs
-                              </button>
-                              <button onClick={() => props.onBindings(command.id)}>Bindings</button>
-                              <button onClick={() => props.onVersions(command.id)}>Versions</button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  props.onEstimate({ kind: "command", id: command.id })
-                                }
-                              >
-                                Estimate
-                              </button>
-                              <button onClick={() => props.onReadiness(command.id)}>
-                                Readiness
-                              </button>
-                              {props.labId !== DEFAULT_LAB_ID &&
-                                props.unresolvedServices.has(command.id) && (
+                            <td>
+                              <div className="service-table-controls">
+                                <button title="View logs" onClick={() => props.onLogs(command.id)}>
+                                  Logs
+                                </button>
+                                <button onClick={() => props.onBindings(command.id)}>
+                                  Bindings
+                                </button>
+                                <button onClick={() => props.onVersions(command.id)}>
+                                  Versions
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    props.onEstimate({ kind: "command", id: command.id })
+                                  }
+                                >
+                                  Estimate
+                                </button>
+                                <button onClick={() => props.onReadiness(command.id)}>
+                                  Readiness
+                                </button>
+                                {props.labId !== DEFAULT_LAB_ID &&
+                                  props.unresolvedServices.has(command.id) && (
+                                    <button onClick={() => props.onPortableBindings(command.id)}>
+                                      Local requirements
+                                    </button>
+                                  )}
+                                {props.labId === DEFAULT_LAB_ID &&
+                                props.unresolvedServices.has(command.id) ? (
                                   <button onClick={() => props.onPortableBindings(command.id)}>
                                     Local requirements
                                   </button>
+                                ) : props.pendingTrust.has(command.id) ? (
+                                  <button onClick={() => props.onReviewTrust(command.id)}>
+                                    Review execution
+                                  </button>
+                                ) : stoppable ? (
+                                  <button
+                                    className="stop"
+                                    onClick={() =>
+                                      props.onStop({
+                                        kind: "command",
+                                        id: command.id,
+                                      })
+                                    }
+                                  >
+                                    Stop
+                                  </button>
+                                ) : isLive(status) ? (
+                                  <button disabled>Running outside Handy</button>
+                                ) : (
+                                  <button
+                                    onClick={() =>
+                                      props.onRun({
+                                        kind: "command",
+                                        id: command.id,
+                                      })
+                                    }
+                                  >
+                                    Run
+                                  </button>
                                 )}
-                              {props.labId === DEFAULT_LAB_ID &&
-                              props.unresolvedServices.has(command.id) ? (
-                                <button onClick={() => props.onPortableBindings(command.id)}>
-                                  Local requirements
-                                </button>
-                              ) : props.pendingTrust.has(command.id) ? (
-                                <button onClick={() => props.onReviewTrust(command.id)}>
-                                  Review execution
-                                </button>
-                              ) : stoppable ? (
-                                <button
-                                  className="stop"
-                                  onClick={() =>
-                                    props.onStop({
-                                      kind: "command",
-                                      id: command.id,
-                                    })
-                                  }
-                                >
-                                  Stop
-                                </button>
-                              ) : isLive(status) ? (
-                                <button disabled>Running outside Handy</button>
-                              ) : (
-                                <button
-                                  onClick={() =>
-                                    props.onRun({
-                                      kind: "command",
-                                      id: command.id,
-                                    })
-                                  }
-                                >
-                                  Run
-                                </button>
-                              )}
+                              </div>
                             </td>
                           </tr>
                         );
@@ -292,11 +299,23 @@ export function ProjectEditor({
   );
   const [suggestions, setSuggestions] = useState<CommandSuggestion[]>([]);
   const [projectId] = useState(() => value?.id ?? crypto.randomUUID());
+  const form = useRef<HTMLFormElement>(null);
+  const addCommand = useRef<HTMLButtonElement>(null);
+  const pendingCommandFocus = useRef<string | null>(null);
   const editing = useDefinitionReview(
     editor,
     (draft: { project: Project; commands: HandyCommand[] }, revision) =>
       api.previewProject(draft.project, draft.commands, revision),
   );
+  useLayoutEffect(() => {
+    const command = pendingCommandFocus.current;
+    if (command === null) return;
+    pendingCommandFocus.current = null;
+    const field = form.current?.querySelector<HTMLInputElement>(
+      `[data-command-name="${CSS.escape(command)}"]`,
+    );
+    (field ?? addCommand.current)?.focus();
+  }, [commands]);
 
   async function chooseFolder() {
     const selected = await open({
@@ -320,32 +339,36 @@ export function ProjectEditor({
 
   function addSuggestion(suggestion: CommandSuggestion) {
     if (commands.some((command) => command.command === suggestion.command)) return;
-    setCommands((current) => [
-      ...current,
-      {
-        id: crypto.randomUUID(),
-        projectId,
-        name: suggestion.name,
-        command: suggestion.command,
-        cwd: suggestion.cwd,
-        stopCommand: suggestion.stopCommand,
-        statusCommand: suggestion.statusCommand,
-      },
-    ]);
+    appendCommand({
+      id: crypto.randomUUID(),
+      projectId,
+      name: suggestion.name,
+      command: suggestion.command,
+      cwd: suggestion.cwd,
+      stopCommand: suggestion.stopCommand,
+      statusCommand: suggestion.statusCommand,
+    });
   }
 
   function addManual() {
-    setCommands((current) => [
-      ...current,
-      {
-        id: crypto.randomUUID(),
-        projectId,
-        name: "New command",
-        command: "",
-        cwd: ".",
-        execution: { start: { executable: "", args: [] } },
-      },
-    ]);
+    appendCommand({
+      id: crypto.randomUUID(),
+      projectId,
+      name: "New command",
+      command: "",
+      cwd: ".",
+      execution: { start: { executable: "", args: [] } },
+    });
+  }
+
+  function appendCommand(command: HandyCommand) {
+    pendingCommandFocus.current = command.id;
+    setCommands((current) => [...current, command]);
+  }
+
+  function removeCommand(index: number) {
+    pendingCommandFocus.current = (commands[index + 1] ?? commands[index - 1])?.id ?? "";
+    setCommands((current) => current.filter((_, item) => item !== index));
   }
 
   function submit(event: React.FormEvent) {
@@ -389,7 +412,7 @@ export function ProjectEditor({
 
   return (
     <Modal {...modal}>
-      <form onSubmit={submit}>
+      <form ref={form} onSubmit={submit}>
         {editing.stale && (
           <EditConflict
             revision={editor.configRevision}
@@ -453,17 +476,25 @@ export function ProjectEditor({
             <strong>Commands</strong>
             <small>Each command gets its own status and logs.</small>
           </div>
-          <button type="button" onClick={addManual}>
+          <button ref={addCommand} type="button" onClick={addManual}>
             ＋ Add manually
           </button>
         </div>
         <div className="command-editor-list">
           {commands.map((command, index) => (
-            <div className="command-editor" key={command.id}>
-              <span className="drag-index">{index + 1}</span>
+            <div
+              className="command-editor"
+              key={command.id}
+              role="group"
+              aria-label={`Command ${index + 1}`}
+            >
+              <span className="drag-index" aria-hidden="true">
+                {index + 1}
+              </span>
               <div className="fields">
                 <input
                   aria-label="Command name"
+                  data-command-name={command.id}
                   required
                   value={command.name}
                   onChange={(event) =>
@@ -555,7 +586,7 @@ export function ProjectEditor({
                 type="button"
                 className="icon-danger"
                 aria-label={`Remove ${command.name}`}
-                onClick={() => setCommands(commands.filter((_, item) => item !== index))}
+                onClick={() => removeCommand(index)}
               >
                 ×
               </button>

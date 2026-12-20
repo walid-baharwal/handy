@@ -86,6 +86,50 @@ async fn offline_help_and_machine_errors_do_not_start_the_desktop() {
 }
 
 #[tokio::test]
+async fn native_cli_lab_inspect_preserves_identity_and_opts_into_recorded_resources() {
+    let profile = TempProfile::new();
+    let environment = Arc::new(Environment::from_values(Default::default()));
+    let app = HandyApplication::with_environment(profile.0.clone(), environment).unwrap();
+    let endpoint = LocalEndpoint::start(app.clone(), &profile.0).unwrap();
+    let connection = PathBuf::from(endpoint.set_enabled(true).unwrap().connection_file);
+
+    let legacy = machine(
+        &connection,
+        &["labs", "inspect", "--lab", "default", "--json"],
+        0,
+    )
+    .await;
+    assert_eq!(
+        legacy["data"],
+        serde_json::to_value(app.inspect_lab("default").unwrap()).unwrap()
+    );
+
+    let mut opted_in = machine(
+        &connection,
+        &[
+            "labs",
+            "inspect",
+            "--lab",
+            "default",
+            "--resources",
+            "--json",
+        ],
+        0,
+    )
+    .await;
+    let resources = opted_in["data"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resources")
+        .unwrap();
+    assert_eq!(opted_in["data"], legacy["data"]);
+    assert_eq!(resources["source"], "recordedLocalState");
+    assert_eq!(resources["liveVerified"], false);
+    assert_eq!(resources["status"], "noCurrentClaims");
+    assert!(resources["counts"].is_array());
+}
+
+#[tokio::test]
 async fn native_cli_uses_same_authenticated_receipts_and_revokes_old_connections() {
     let profile = TempProfile::new();
     #[cfg(unix)]

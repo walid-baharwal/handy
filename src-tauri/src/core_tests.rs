@@ -3,6 +3,10 @@
 #[path = "portable_transfer_tests.rs"]
 mod portable_transfer_tests;
 
+#[cfg(target_os = "linux")]
+#[path = "live_container_settings_test.rs"]
+mod live_container_settings_test;
+
 use crate::application::{
     Action, Actor, HandyApplication, LogCursor, LogRequest, Operation, OperationRequest,
 };
@@ -18,13 +22,13 @@ use std::sync::Arc;
 use tokio::time::{sleep, timeout, Duration};
 use uuid::Uuid;
 
-struct Fixture {
-    directory: PathBuf,
-    app: Arc<HandyApplication>,
+pub(crate) struct Fixture {
+    pub(crate) directory: PathBuf,
+    pub(crate) app: Arc<HandyApplication>,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // Short paths also exercise macOS's 104-byte Unix socket path limit.
         let directory = std::env::temp_dir().join(format!("h-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&directory).unwrap();
@@ -72,7 +76,7 @@ impl Fixture {
         Self { directory, app }
     }
 
-    async fn close(self) {
+    pub(crate) async fn close(self) {
         let Fixture { directory, app } = self;
         close_profile(app, &directory).await;
     }
@@ -458,6 +462,65 @@ async fn two_runs_of_the_same_recipe_have_independent_acquisitions_and_one_proce
         Actor::agent(),
     )
     .await;
+    assert_eq!(
+        fixture.app.runtime.entry("db").status,
+        ProcessStatus::Stopped
+    );
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn simultaneous_agents_acquire_one_service_generation_and_release_independently() {
+    let fixture = Fixture::new();
+    let ready = Arc::new(tokio::sync::Barrier::new(3));
+    let [first, second] = [Actor::agent(), Actor::agent()].map(|actor| {
+        let app = fixture.app.clone();
+        let ready = ready.clone();
+        let request = start_request(&app, command_target("db"));
+        tokio::spawn(async move {
+            ready.wait().await;
+            app.submit(request, actor).unwrap()
+        })
+    });
+    ready.wait().await;
+    let (first, second) = tokio::join!(first, second);
+    let first = finished(&fixture.app, &first.unwrap()).await;
+    let second = finished(&fixture.app, &second.unwrap()).await;
+
+    assert_eq!(first.state, "succeeded");
+    assert_eq!(second.state, "succeeded");
+    assert_ne!(first.request_id, second.request_id);
+    assert_ne!(first.actor.session_id, second.actor.session_id);
+    assert_ne!(first.activation_id, second.activation_id);
+    let generation = first.results[0].generation_id.as_deref().unwrap();
+    assert_eq!(second.results[0].generation_id.as_deref(), Some(generation));
+    wait_started(&fixture.directory, "db").await;
+    assert_eq!(
+        std::fs::read_to_string(fixture.directory.join("db.starts"))
+            .unwrap()
+            .matches("started")
+            .count(),
+        1
+    );
+
+    let first_release = release(
+        &fixture.app,
+        first.activation_id.as_deref().unwrap(),
+        first.actor.clone(),
+    )
+    .await;
+    assert_eq!(first_release.results[0].outcome, "retained");
+    let retained = fixture.app.runtime.entry("db");
+    assert_eq!(retained.generation_id.as_deref(), Some(generation));
+    assert_eq!(retained.status, ProcessStatus::Running);
+
+    let second_release = release(
+        &fixture.app,
+        second.activation_id.as_deref().unwrap(),
+        second.actor.clone(),
+    )
+    .await;
+    assert_eq!(second_release.results[0].outcome, "stopped");
     assert_eq!(
         fixture.app.runtime.entry("db").status,
         ProcessStatus::Stopped
@@ -2769,6 +2832,7 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
                     target: "/data".into(),
                     format: "fixture-v1".into(),
                     fresh: false,
+                    volume_id: None,
                 }),
                 ..ContainerSettings::default()
             },
@@ -2857,6 +2921,14 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     };
     let original_api = observed(&key);
     let original_db = observed(&db);
+    let summary = serde_json::to_value(app.inspect_lab_resources(&lab.lab_id).unwrap()).unwrap();
+    assert_eq!(
+        summary["resources"]["images"],
+        json!({
+            "configuredServiceCount": 2, "managedKnownCount": 2, "runningKnownCount": 2,
+            "managedUnknownCount": 0, "distinctManagedImageCount": 1
+        })
+    );
     let docker_container = |id: &str| {
         let state: serde_json::Value =
             serde_json::from_slice(&std::fs::read(fake_config.join("state")).unwrap()).unwrap();
@@ -3010,6 +3082,46 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     assert_eq!(observed(&key), original_api);
     std::fs::write(&config, "approved fixture").unwrap();
 
+    // A failed background read invalidates the cache, not the exact held claim.
+    app.runtime.fixture_pause_container_observation(&db, true);
+    assert!(!app.runtime.entry_instance(&db).container.unwrap().verified);
+    let summary = serde_json::to_value(app.inspect_lab_resources(&lab.lab_id).unwrap()).unwrap();
+    assert_eq!(summary["resources"]["images"]["managedKnownCount"], 1);
+    assert_eq!(summary["resources"]["images"]["runningKnownCount"], 1);
+    assert_eq!(summary["resources"]["images"]["managedUnknownCount"], 1);
+    let preview = app.preview_image_switch(pick(), Actor::desktop()).await;
+    app.runtime.fixture_pause_container_observation(&db, false);
+    let preview = preview.expect("the exact known database attachment can be freshly verified");
+
+    // The final selected image can expose mount requirements only at apply
+    // (for example, when an explicitly approved pull installs its metadata).
+    let declared_volume = fake_config.join("unapproved-image-volume");
+    std::fs::write(&declared_volume, NEW).unwrap();
+    let denied = app
+        .admit_image_operation(
+            ImageSwitchRequest {
+                preview_id: preview.preview_id,
+                expected_session_id: session.clone(),
+                request_id: Uuid::new_v4().to_string(),
+            },
+            Actor::desktop(),
+            false,
+        )
+        .unwrap();
+    let denied = finished(app, &denied).await;
+    let still_running = app.runtime.entry_instance(&key);
+    assert_eq!(
+        still_running.generation_id.as_deref(),
+        Some(original_api.0.as_str()),
+        "unapproved candidate mounts must fail before stopping the prior generation"
+    );
+    assert_eq!(still_running.status, ProcessStatus::Running);
+    assert_eq!(observed(&key), original_api);
+    assert_eq!(observed(&db), original_db);
+    assert_eq!(denied.state, "failed");
+    assert_eq!(denied.error.unwrap().code, "IMAGE_MOUNTS_UNAPPROVED");
+    std::fs::remove_file(declared_volume).unwrap();
+
     let preview = app
         .preview_image_switch(pick(), Actor::desktop())
         .await
@@ -3161,6 +3273,23 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
         .state,
         "succeeded"
     );
+    let declared_volume = fake_config.join("unapproved-image-volume");
+    std::fs::write(&declared_volume, OLD).unwrap();
+    let blocked_start = app
+        .submit_in_lab(
+            start_request(app, group_target("first")),
+            Actor::desktop(),
+            &lab.lab_id,
+        )
+        .unwrap();
+    let blocked_start = finished(app, &blocked_start).await;
+    assert!(blocked_start.results.iter().any(|result| {
+        result.command_id == "db" && result.message.as_deref() == Some("IMAGE_MOUNTS_UNAPPROVED")
+    }));
+    assert!(!app.runtime.entry_instance(&db).managed);
+    assert!(!app.runtime.entry_instance(&key).managed);
+    std::fs::remove_file(declared_volume).unwrap();
+
     let relaunched = app
         .submit_in_lab(
             start_request(app, group_target("first")),

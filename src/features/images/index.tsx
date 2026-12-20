@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Modal } from "../../components/ui";
 import { formatBytes, formatCpu } from "../../lib/resources";
@@ -90,9 +90,9 @@ export function VersionPicker({
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [review, setReview] = useState<SwitchReview>();
-  const [setup, setSetup] = useState<"container" | "registries" | "build" | "localSettings">(
-    initialSetup,
-  );
+  const [setup, setSetup] = useState<
+    "container" | "registries" | "build" | "localSettings" | undefined
+  >(initialSetup);
   const [imageApproval, setImageApproval] = useState<LocalImageApproval>();
   const [notice, setNotice] = useState("");
   const [connectivity, setConnectivity] = useState<ConnectivityView>();
@@ -109,6 +109,11 @@ export function VersionPicker({
       review.preview.generationId !== runtime?.generationId ||
       review.configRevision !== configRevision);
   const limits = review?.preview.appliedLimits;
+  const reviewHeading = useRef<HTMLElement>(null);
+  const previewId = review?.preview.previewId;
+  useEffect(() => {
+    if (previewId) reviewHeading.current?.focus();
+  }, [previewId]);
 
   useEffect(() => {
     let disposed = false;
@@ -401,7 +406,7 @@ export function VersionPicker({
         <form onSubmit={apply}>
           <div className="form-section-head">
             <div>
-              <strong>
+              <strong ref={reviewHeading} tabIndex={-1}>
                 {review.preview.restoring ? "Preview restore" : "Preview version switch"}
               </strong>
               <small>

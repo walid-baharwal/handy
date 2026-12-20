@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { type ReactNode, useId, useLayoutEffect, useRef } from "react";
 
 export function NavButton({
   active,
@@ -58,15 +58,70 @@ export function Modal({
   wide?: boolean;
   children: ReactNode;
 }) {
+  const headingId = useId();
+  const dialog = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const previouslyFocused = document.activeElement;
+    if (!dialog.current?.contains(previouslyFocused)) dialog.current?.focus();
+    return () => {
+      if (previouslyFocused instanceof HTMLElement && previouslyFocused.isConnected) {
+        previouslyFocused.focus();
+      }
+    };
+  }, []);
+  useLayoutEffect(() => {
+    // Replacing an editor step can remove its focused control. Keep keyboard
+    // navigation in the active dialog when the browser falls back to the body.
+    const openDialogs = document.querySelectorAll("[data-handy-modal]");
+    if (
+      document.activeElement === document.body &&
+      openDialogs[openDialogs.length - 1] === dialog.current
+    ) {
+      dialog.current?.focus();
+    }
+  });
+
   return (
     <div
       className="modal-backdrop"
       onMouseDown={(event) => event.target === event.currentTarget && onClose()}
     >
-      <div className={`modal ${wide ? "modal-wide" : ""}`} role="dialog" aria-modal="true">
+      <div
+        ref={dialog}
+        className={`modal ${wide ? "modal-wide" : ""}`}
+        role="dialog"
+        data-handy-modal
+        aria-modal="true"
+        aria-labelledby={headingId}
+        tabIndex={-1}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            onClose();
+          }
+          if (event.key !== "Tab") return;
+          const controls = Array.from(
+            event.currentTarget.querySelectorAll<HTMLElement>(
+              "button, input, select, textarea, a[href], [tabindex]",
+            ),
+          ).filter(
+            (element) =>
+              element.tabIndex >= 0 &&
+              !element.matches(":disabled") &&
+              element.getClientRects().length,
+          );
+          const first = controls[0];
+          const last = controls.at(-1);
+          const focused = document.activeElement;
+          if (event.shiftKey ? focused === first || focused === dialog.current : focused === last) {
+            event.preventDefault();
+            (event.shiftKey ? last : first)?.focus();
+          }
+        }}
+      >
         <header>
           <div>
-            <h2>{title}</h2>
+            <h2 id={headingId}>{title}</h2>
             <p>{subtitle}</p>
           </div>
           <button aria-label="Close dialog" onClick={onClose}>
