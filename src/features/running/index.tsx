@@ -146,6 +146,14 @@ export function RunningView(
             <button disabled={visibleLogs.length === 0} onClick={props.onClear}>
               Clear
             </button>
+            {props.selected && (
+              <button
+                type="button"
+                onClick={() => props.onEstimate({ kind: "command", id: props.selected! })}
+              >
+                Estimate
+              </button>
+            )}
             {props.selected &&
               (selectedCanStop ? (
                 <button

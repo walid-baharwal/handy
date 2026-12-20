@@ -40,6 +40,7 @@ const HELP: &str = "Handy local automation\n\
   switch                Apply a previewed binding switch\n\
   images                List, discover, refresh, preview, switch or restore images\n\
   endpoints             List, inspect or observe approved endpoints\n\
+  resources             Inspect, forecast and review local resource policy\n\
   integration           Review a disposable integration scenario\n\
   mcp                   Forward MCP over standard input and output\n\
 \nHandy must be open with local automation enabled. Help and version work offline.\n\
@@ -56,6 +57,13 @@ enum Command {
     LabSnapshot,
     LabRestorePreview,
     IntegrationPreview,
+    ResourcesStatus,
+    ResourcesUsage,
+    ResourcesPlan,
+    ResourcesPolicy,
+    ResourcesPreview,
+    ResourcesApply,
+    ResourcesStorage,
     LabRestoreApply,
     Status,
     Projects,
@@ -123,6 +131,16 @@ impl Command {
                 subcommand(arguments, "list")?;
                 Ok(Self::Projects)
             }
+            "resources" => match arguments.next().as_deref().and_then(|arg| arg.to_str()) {
+                Some("status") => Ok(Self::ResourcesStatus),
+                Some("usage") => Ok(Self::ResourcesUsage),
+                Some("plan") => Ok(Self::ResourcesPlan),
+                Some("policy") => Ok(Self::ResourcesPolicy),
+                Some("preview") => Ok(Self::ResourcesPreview),
+                Some("apply") => Ok(Self::ResourcesApply),
+                Some("storage") => Ok(Self::ResourcesStorage),
+                _ => Err(Failure::arguments("Usage: handy resources status|usage|plan|policy|preview|apply|storage")),
+            },
             "recipes" => match arguments.next().as_deref().and_then(|argument| argument.to_str()) {
                 Some("list") => Ok(Self::Recipes),
                 Some("export") => Ok(Self::RecipeExport),
@@ -259,6 +277,23 @@ impl Command {
         }
         match self {
             Self::LabCreate => matches!(option, "--name" | "--session" | "--request-id"),
+            Self::ResourcesStatus | Self::ResourcesUsage | Self::ResourcesPolicy => {
+                matches!(option, "--lab" | "--fields")
+            }
+            Self::ResourcesStorage => matches!(option, "--lab" | "--fields" | "--engine-service"),
+            Self::ResourcesPlan => matches!(
+                option,
+                "--lab" | "--project" | "--recipe" | "--service" | "--fields"
+            ),
+            Self::ResourcesPreview => matches!(option, "--file" | "--stdin"),
+            Self::ResourcesApply => matches!(
+                option,
+                "--preview"
+                    | "--session"
+                    | "--config-revision"
+                    | "--policy-revision"
+                    | "--request-id"
+            ),
             Self::LabInspect | Self::LabSnapshot => option == "--lab",
             Self::LabRestorePreview | Self::IntegrationPreview => {
                 matches!(option, "--file" | "--stdin")
@@ -333,6 +368,13 @@ impl Command {
             Self::LabInspect => "handy_lab_inspect",
             Self::LabSnapshot => "handy_lab_snapshot",
             Self::LabRestorePreview => "handy_lab_restore_preview",
+            Self::ResourcesStatus => "handy_resources_status",
+            Self::ResourcesUsage => "handy_resources_usage",
+            Self::ResourcesPlan => "handy_resources_plan",
+            Self::ResourcesPolicy => "handy_resources_policy",
+            Self::ResourcesPreview => "handy_resources_preview",
+            Self::ResourcesApply => "handy_resources_apply",
+            Self::ResourcesStorage => "handy_resources_storage",
             Self::IntegrationPreview => "handy_integration_preview",
             Self::LabRestoreApply => "handy_lab_restore_apply",
             Self::Status => "handy_health",
@@ -669,7 +711,10 @@ fn parse(
         None
     };
 
-    if matches!(command, Command::Start | Command::LaunchPlan) {
+    if matches!(
+        command,
+        Command::Start | Command::LaunchPlan | Command::ResourcesPlan
+    ) {
         let mut targets = [
             ("--project", "project"),
             ("--recipe", "group"),
@@ -734,6 +779,7 @@ fn parse(
             | Command::ImageBuildPreview
             | Command::LabRestorePreview
             | Command::IntegrationPreview
+            | Command::ResourcesPreview
     ) {
         definition_input = match (file, flags.contains_key("--stdin")) {
             (Some(path), false) if path == PathBuf::from("-") => Some(JsonInput::Stdin),
@@ -743,7 +789,7 @@ fn parse(
         };
     } else if matches!(
         command,
-        Command::DefinitionApply | Command::RecipeImportApply
+        Command::DefinitionApply | Command::RecipeImportApply | Command::ResourcesApply
     ) {
         for (flag, key) in [
             ("--preview", "previewId"),
@@ -761,6 +807,38 @@ fn parse(
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or_else(|| Failure::arguments("--config-revision requires the preview revision"))?;
         request.insert("expectedConfigRevision".into(), json!(revision));
+        if command == Command::ResourcesApply {
+            let policy = required(&flags, "--policy-revision")?
+                .parse::<u64>()
+                .map_err(|_| {
+                    Failure::arguments("--policy-revision requires the preview revision")
+                })?;
+            request.insert("expectedPolicyRevision".into(), json!(policy));
+        }
+    } else if matches!(
+        command,
+        Command::ResourcesStatus
+            | Command::ResourcesUsage
+            | Command::ResourcesPlan
+            | Command::ResourcesPolicy
+            | Command::ResourcesStorage
+    ) {
+        if let Some(value) = flags.get("--fields") {
+            let fields: Vec<_> = value.split(',').collect();
+            if fields.len() > 24
+                || fields
+                    .iter()
+                    .any(|field| field.is_empty() || field.len() > 64)
+            {
+                return Err(Failure::arguments(
+                    "--fields requires up to 24 comma-separated field names",
+                ));
+            }
+            request.insert("fields".into(), json!(fields));
+        }
+        if let Some(service) = flags.get("--engine-service") {
+            request.insert("engineServiceId".into(), json!(service));
+        }
     } else if command == Command::LabCreate {
         request.insert("name".into(), json!(required(&flags, "--name")?));
         for (flag, key) in [
@@ -961,6 +1039,7 @@ fn command_help(name: &str) -> Option<&'static str> {
         "switch" => "Usage: handy switch --instance ID --binding ID --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]",
         "labs" => "Usage: handy labs list | inspect [--lab ID] | snapshot [--lab ID] [--json]\n       handy labs create --name NAME --session ID --request-id UUID\n       handy labs restore preview (--file PATH | --stdin)\n       handy labs restore apply --lab ID --preview UUID --session ID",
         "images" => "Usage: handy images list|refresh --service ID [--lab ID] [--source ID] [--pr N] [--commit SHA] [--limit N] [--cursor CURSOR] [--json]\n       handy images preview --service ID [--lab ID] (--candidate ID | --restore) [--session ID] [--allow-pull] [--json]\n       handy images switch|restore --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]\nUse images discover --service ID --source ID [--lab ID] [--commit SHA] [--pr N] [--tag TAG] [--after-tag TAG] to query an approved publication source. Use images build preview (--file JSON | --stdin) to review an exact, credential-free local build. Supply the current session and a full lowercase commit ID from an approved clean worktree. Each Dockerfile stage must use FROM scratch. Approve and run from the desktop. Run images refresh explicitly to update the local catalog. Image pulls require a preview with --allow-pull.",
+        "resources" => "Usage: handy resources status|usage|policy [--lab ID] [--fields FIELD,...] [--json]\n       handy resources storage [--lab ID] [--engine-service ID] [--fields FIELD,...] [--json]\n       handy resources plan (--project ID | --recipe ID | --service ID) [--lab ID] [--fields FIELD,...] [--json]\n       handy resources preview (--file PATH | --stdin) [--json]\n       handy resources apply --preview ID --session ID --config-revision N --policy-revision N --request-id UUID [--json]\nPolicy preview and apply require Allow definition edits. Forecasts are advisory.",
         "integration" => "Usage: handy integration preview (--file PATH | --stdin) [--json]\nReview scoped deployment evidence, fixture data and host capacity.",
         "endpoints" => "Usage: handy endpoints list [--json]\n       handy endpoints inspect|observe --endpoint ID [--json]\nObservation sends a bounded HEAD request to a desktop-approved endpoint.",
         "mcp" => "Usage: handy mcp [--connection PATH]\nConnect an MCP client over standard input and output.",
@@ -1115,6 +1194,7 @@ impl Failure {
             | "INVALID_TARGET"
             | "INVALID_IMAGE_CANDIDATE"
             | "INVALID_ENDPOINT"
+            | "RESOURCE_POLICY_INVALID"
             | "INVALID_PORTABLE_JSON"
             | "UNSUPPORTED_PORTABLE_VERSION"
             | "PORTABLE_LIMIT_EXCEEDED"
@@ -1160,6 +1240,8 @@ impl Failure {
             | "SESSION_CHANGED"
             | "STALE_REVISION"
             | "CONFIG_CONFLICT"
+            | "RESOURCE_POLICY_CONFLICT"
+            | "RESOURCE_LIMIT_UNSUPPORTED"
             | "IDEMPOTENCY_CONFLICT"
             | "ACTIVATION_INACTIVE"
             | "ACTIVATION_NOT_FOUND"
@@ -1440,7 +1522,7 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
 
     if matches!(
         command,
-        Command::DefinitionApply | Command::RecipeImportApply
+        Command::DefinitionApply | Command::RecipeImportApply | Command::ResourcesApply
     ) {
         recovery.session = arguments["expectedSessionId"].as_str().map(str::to_owned);
         recovery.data =
@@ -1452,7 +1534,7 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
             if (command.writes()
                 || matches!(
                     command,
-                    Command::DefinitionApply | Command::RecipeImportApply
+                    Command::DefinitionApply | Command::RecipeImportApply | Command::ResourcesApply
                 ))
                 && (matches!(error.exit, 3 | 6)
                     || matches!(
@@ -1460,6 +1542,7 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
                         "INVALID_RESPONSE"
                             | "RECEIPT_DURABILITY_UNCERTAIN"
                             | "CONFIG_DURABILITY_UNCERTAIN"
+                            | "RESOURCE_POLICY_DURABILITY_UNCERTAIN"
                     )) =>
         {
             return Err(error.with_reply(recovery))
@@ -1470,7 +1553,7 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
         let reply = Reply::read(result).map_err(|error| {
             if matches!(
                 command,
-                Command::DefinitionApply | Command::RecipeImportApply
+                Command::DefinitionApply | Command::RecipeImportApply | Command::ResourcesApply
             ) {
                 error.with_reply(recovery)
             } else {

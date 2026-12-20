@@ -114,6 +114,12 @@ export function GroupsView(
                           <button onClick={() => props.onExport(group)}>Export recipe</button>
                           <button onClick={() => props.onPlan(group)}>Preview launch</button>
                           <button
+                            type="button"
+                            onClick={() => props.onEstimate({ kind: "group", id: group.id })}
+                          >
+                            Estimate
+                          </button>
+                          <button
                             className="danger-text"
                             disabled={active}
                             title={active ? "Stop this recipe before removing it" : undefined}

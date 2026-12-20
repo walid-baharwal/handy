@@ -42,6 +42,12 @@ pub mod readiness_scheduler;
 #[cfg(feature = "core")]
 mod receipt_store;
 #[cfg(feature = "core")]
+pub mod resource_policy;
+#[cfg(feature = "core")]
+pub mod resource_storage;
+#[cfg(feature = "core")]
+pub mod resource_telemetry;
+#[cfg(feature = "core")]
 mod runtime;
 #[cfg(feature = "core")]
 pub mod security;
@@ -87,12 +93,17 @@ mod desktop {
     use crate::lab_isolation::lab_resources::CleanupReview;
     use crate::lab_isolation::lab_snapshots::{LabSnapshot, RestoreIntent, RestoreReview};
 
+    use crate::application::{ResourcePlan, ResourcePolicyView, ResourceStatus, ResourceUsageView};
     use crate::model::{Config, Group, HandyCommand, Project, TargetRef};
     use crate::portable::{
         PortableBindingRequest, PortableBindingView, PortableExportPreview, PortableExportRequest,
         PortableImportApplied, PortableImportPreview, PortableImportRequest, ReuseChoice,
         TargetRef as PortableTargetRef, MAX_PORTABLE_BYTES,
     };
+    use crate::resource_policy::{
+        ResourceApplyRequest, ResourcePolicyApplied, ResourcePolicyPreview, ResourcePreviewRequest,
+    };
+    use crate::resource_storage::StorageInventory;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use tauri::menu::{Menu, MenuItem};
@@ -785,6 +796,69 @@ mod desktop {
         state.core.integration_receipt(&request_id)
     }
 
+    #[tauri::command]
+    async fn resource_status(
+        lab_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<ResourceStatus, AppError> {
+        state.core.resource_status(&lab_id).await
+    }
+
+    #[tauri::command]
+    async fn resource_usage(
+        lab_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<ResourceUsageView, AppError> {
+        state.core.resource_usage(&lab_id).await
+    }
+
+    #[tauri::command]
+    async fn resource_plan(
+        lab_id: String,
+        target: TargetRef,
+        state: State<'_, AppState>,
+    ) -> Result<ResourcePlan, AppError> {
+        state.core.resource_plan(&lab_id, &target).await
+    }
+
+    #[tauri::command]
+    fn resource_policy(
+        lab_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<ResourcePolicyView, AppError> {
+        state.core.resource_policy(&lab_id)
+    }
+
+    #[tauri::command]
+    fn preview_resource_policy(
+        request: ResourcePreviewRequest,
+        state: State<'_, AppState>,
+    ) -> Result<ResourcePolicyPreview, AppError> {
+        state
+            .core
+            .preview_resource_policy(request, Actor::desktop())
+    }
+
+    #[tauri::command]
+    fn apply_resource_policy(
+        request: ResourceApplyRequest,
+        state: State<'_, AppState>,
+    ) -> Result<ResourcePolicyApplied, AppError> {
+        state.core.apply_resource_policy(request, Actor::desktop())
+    }
+
+    #[tauri::command]
+    async fn resource_storage(
+        lab_id: String,
+        engine_service_id: Option<String>,
+        state: State<'_, AppState>,
+    ) -> Result<StorageInventory, AppError> {
+        state
+            .core
+            .resource_storage(&lab_id, engine_service_id.as_deref())
+            .await
+    }
+
     fn show_main(app: &AppHandle) {
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.show();
@@ -896,6 +970,13 @@ mod desktop {
             })
             .invoke_handler(tauri::generate_handler![
                 get_snapshot,
+                resource_status,
+                resource_usage,
+                resource_plan,
+                resource_policy,
+                preview_resource_policy,
+                apply_resource_policy,
+                resource_storage,
                 preview_integration_check,
                 apply_integration_check,
                 get_integration_receipt,

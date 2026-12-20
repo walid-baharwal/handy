@@ -24,6 +24,16 @@ impl ProcessIdentity {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn usage_counters(&self) -> Option<(u64, u64, u64)> {
+        linux::usage(self.pid, self.started?)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn usage_counters(&self) -> Option<(u64, u64, u64)> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn listener_proof(&self, endpoint: SocketAddr) -> Option<Vec<u64>> {
         let started = self.started?;
         if linux::identity(self.pid) != Some((self.pid, started)) {
@@ -63,6 +73,28 @@ mod linux {
         let (_, fields) = stat.rsplit_once(')')?;
         let fields: Vec<_> = fields.split_whitespace().collect();
         Some((fields.get(2)?.parse().ok()?, fields.get(19)?.parse().ok()?))
+    }
+
+    pub(super) fn usage(pid: u32, started: u64) -> Option<(u64, u64, u64)> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        if stat_identity(&stat)? != (pid, started) {
+            return None;
+        }
+        let (_, fields) = stat.rsplit_once(')')?;
+        let fields: Vec<_> = fields.split_whitespace().collect();
+        if matches!(*fields.first()?, "Z" | "X") {
+            return None;
+        }
+        let user = fields.get(11)?.parse::<u64>().ok()?;
+        let system = fields.get(12)?.parse::<u64>().ok()?;
+        let rss = fields.get(21)?.parse::<u64>().ok()?;
+        // These sysconf selectors take no pointers and do not change process state.
+        let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+        let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        if ticks == 0 || page == 0 {
+            return None;
+        }
+        Some((user.checked_add(system)?, ticks, rss.checked_mul(page)?))
     }
 
     pub(super) fn owned_listeners(group: u32, endpoint: SocketAddr) -> Option<Vec<u64>> {

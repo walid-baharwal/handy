@@ -22,6 +22,11 @@ mod portable_application_export;
 mod portable_application_import;
 #[path = "portable_bindings_application.rs"]
 mod portable_bindings_application;
+#[path = "resource_application.rs"]
+mod resource_application;
+pub use resource_application::{
+    ResourcePlan, ResourcePolicyView, ResourceStatus, ResourceUsageView,
+};
 #[path = "readiness_application.rs"]
 mod readiness_application;
 use crate::bindings::{
@@ -296,6 +301,9 @@ struct PendingBinding {
 }
 
 struct Data {
+    resource_policy: crate::resource_policy::ResourcePolicy,
+    unconfirmed_resource_policy: Option<crate::resource_policy::ResourcePolicy>,
+    resource_previews: BTreeMap<String, resource_application::PendingResourcePolicy>,
     lab_records: Arc<LabRecords>,
     integration_previews: BTreeMap<String, integration_application::PendingIntegration>,
     lab_cleanup_previews: BTreeMap<String, CleanupPreview>,
@@ -480,6 +488,7 @@ pub struct HandyApplication {
     data: Mutex<Data>,
     store: DefinitionStore,
     profile_directory: PathBuf,
+    resource_sampler: Arc<crate::resource_telemetry::ResourceSampler>,
     port_allocator: crate::lab_isolation::port_leases::PortAllocator,
     pub runtime: Arc<RuntimeManager>,
     pub changes: Arc<Changes>,
@@ -509,6 +518,7 @@ impl HandyApplication {
                 .map_err(|_| "Lab records could not be opened".to_owned())?,
         );
         let receipts = ReceiptStore::open(&directory)?;
+        let resource_policy = crate::resource_policy::ResourcePolicy::load(&directory)?;
         let changes = Arc::new(Changes::new());
         let (queue, mut receiver) = tokio::sync::mpsc::channel(START_LIMIT + RELEASE_QUEUE_RESERVE);
         let revision = loaded.document.revision;
@@ -521,6 +531,9 @@ impl HandyApplication {
         );
         let app = Arc::new(Self {
             data: Mutex::new(Data {
+                resource_policy,
+                unconfirmed_resource_policy: None,
+                resource_previews: BTreeMap::new(),
                 lab_records,
                 integration_previews: BTreeMap::new(),
                 lab_cleanup_previews: BTreeMap::new(),
@@ -558,6 +571,9 @@ impl HandyApplication {
                 fixture_labs: BTreeSet::new(),
             }),
             store,
+            resource_sampler: Arc::new(crate::resource_telemetry::ResourceSampler::new(
+                directory.clone(),
+            )),
             profile_directory: directory,
             port_allocator: Default::default(),
             runtime,
@@ -575,6 +591,12 @@ impl HandyApplication {
         tokio::spawn(async move {
             while let Some(operation) = receiver.recv().await {
                 let Some(app) = weak.upgrade() else { break };
+                if operation.action == Action::Start {
+                    let sampler = Arc::clone(&app.resource_sampler);
+                    tokio::spawn(async move {
+                        let _ = sampler.sample().await;
+                    });
+                }
                 if let Some(graph) = app.graph_for_start(&operation) {
                     tokio::spawn(app.execute_readiness(operation, graph));
                 } else {
@@ -1176,6 +1198,7 @@ impl HandyApplication {
                     .ok_or_else(|| AppError::new("INVALID_ARGUMENTS", "Start requires target"))?;
                 let mut ids: Vec<_> = resolve_operation_target(&data.config, target)?;
                 ids.sort();
+                self.reconcile_resource_policy(&mut data)?;
                 let graph = self.plan_readiness(&data, &data.definitions, target, lab_id, true)?;
                 if let Some(graph) = &graph {
                     ids = graph.start_order.clone();
@@ -1188,6 +1211,7 @@ impl HandyApplication {
                 }
                 let desired = data.lab_start_selections(lab_id)?;
                 for id in &ids {
+                    resource_application::validate_launch_limits(&data, lab_id, id)?;
                     let service = &data.definitions.definitions.services[id];
                     let key = InstanceKey::new(lab_id, id);
                     let selected_worktree = data

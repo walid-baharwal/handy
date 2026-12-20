@@ -17,6 +17,7 @@ export interface CommonViewProps {
   activations: Activation[];
   runtime: ReadonlyMap<string, RuntimeEntry>;
   onRun: (target: TargetRef) => void;
+  onEstimate: (target: TargetRef) => void;
   onStop: (target: TargetRef) => void;
 }
 

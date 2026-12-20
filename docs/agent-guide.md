@@ -169,3 +169,44 @@ handy recipes import apply --preview PREVIEW_ID --session SESSION_ID \
 Use `--stdin` to pipe a bundle. The desktop also accepts a selected JSON file. A preview assigns fresh IDs by default. Supply `--reuse '[{"bundleId":"service-1","localId":"EXISTING_SERVICE_ID"}]'` to request explicit compatible reuse and include matching project, slot and dependency IDs as needed. The preview lists what remains to configure. After an uncertain apply, retry with the same preview, session, revision and request UUID to recover its stored mapping. A confirmed revision or mapping conflict requires a fresh preview.
 
 In MCP, use `handy_recipe_export` with `target: {kind, id}`, `handy_recipe_import_preview` with `bundleJson` containing the raw JSON text and optional `reuse`, and `handy_recipe_import_apply` with `previewId`, `expectedSessionId`, `expectedConfigRevision` and `requestId`. The server accepts a bounded JSON document from the client. Complete local binding assignments and execution trust in the recipient desktop, then start the recipe explicitly. See the [portable schema and binding guide](portable/README.md).
+
+## Inspect and review resource budgets
+
+Use the existing desktop runtime and choose one lab. The CPU headroom is an estimate in millicores. Memory, swap, storage and VRAM are measured separately in bytes. An unavailable measurement carries a reason. Coverage varies by platform and device. Linux can report GPU devices and dedicated VRAM when the driver exposes those counters. Windows and macOS currently report limited host telemetry.
+
+```sh
+handy resources status --lab LAB_ID --json
+handy resources usage --lab LAB_ID --json
+handy resources plan --lab LAB_ID --recipe RECIPE_ID --json
+handy resources policy --lab LAB_ID --json
+handy resources storage --lab LAB_ID --json
+```
+
+Use exactly one of `--project`, `--recipe` or `--service` with `plan`. The forecast counts transitive dependencies and reports additional demand for the selected lab. Existing managed launches already affect the host sample. Check known shortfalls, unknown values and lifecycle blockers separately. A start forecast is advisory. Usage only attributes samples to verified managed generations. Storage defaults to the profile inventory. To include bounded information from an approved local Docker engine, specify the exact service with `handy resources storage --lab LAB_ID --engine-service SERVICE_ID --json`. Storage inspection and retention guidance are read-only. To retrieve a smaller reply, use `--fields` with supported top-level data fields from the unfiltered response. Scope and revision metadata remain available.
+
+For example, review two lab-specific requests with the current `configRevision` and `policyRevision` from `resources policy`. The example uses 250 millicores and 256 MiB for an API and 500 millicores and 512 MiB for a worker:
+
+```json
+{
+  "labId": "default",
+  "expectedConfigRevision": 7,
+  "expectedPolicyRevision": 2,
+  "changes": [
+    {"serviceId":"API_ID","scope":"lab","request":{"cpuMillis":250,"memoryBytes":268435456}},
+    {"serviceId":"WORKER_ID","scope":"lab","request":{"cpuMillis":500,"memoryBytes":536870912}}
+  ]
+}
+```
+
+Enable **Allow definition edits** in the desktop. Save the request as `budgets.json` or pass it on stdin. Review the returned changes before applying. Use the preview's session ID, its two revisions, and a new request UUID.
+
+```sh
+handy resources preview --file budgets.json --json
+handy resources apply --preview PREVIEW_ID --session SESSION_ID \
+  --config-revision CONFIG_REVISION --policy-revision POLICY_REVISION --request-id REQUEST_UUID --json
+handy resources plan --lab default --recipe RECIPE_ID --json
+```
+
+An omitted or null request and limits remove that override and restore inheritance. A service default applies across labs unless a lab override supplies a different request. An uncertain apply can be retried with the original preview, session, both revisions and request UUID. If the policy or config changed before application, read current values and create a fresh review. Managed Docker support determines hard-limit enforcement. Native processes and remote observations provide no hard-limit enforcement in Handy.
+
+The matching MCP tools are `handy_resources_status`, `handy_resources_usage`, `handy_resources_plan`, `handy_resources_policy`, `handy_resources_preview`, `handy_resources_apply` and `handy_resources_storage`. Reads accept `labId` and optional `fields`. Storage also accepts optional `engineServiceId` for that approved Docker engine. Plan also needs a `target` with `kind` set to `project`, `group` or `command` and its `id`. Preview accepts the batch shown above. Apply uses `previewId`, `expectedSessionId`, `expectedConfigRevision`, `expectedPolicyRevision` and `requestId`.

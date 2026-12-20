@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { bytesFromMiB, formatBytes, formatCpu, MIB, wholeNumber } from "../src/lib/resources.ts";
 import {
   appendBoundedLogs,
   canStop,
@@ -94,4 +95,25 @@ test("recipe controls use acquisitions instead of borrowing another recipe's run
   assert.equal(hasDesktopActivation(target, [{ ...desktop, state: "interrupted" }]), false);
   assert.equal(hasDesktopActivation(target, [{ ...desktop, labId: "other" }]), false);
   assert.equal(hasDesktopActivation({ kind: "group", id: "other" }, [desktop]), false);
+});
+
+test("resource displays keep unavailable metrics distinct from measured zero", () => {
+  assert.equal(formatBytes(null), "Unavailable");
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatCpu(null), "Unavailable");
+  assert.equal(formatCpu(0), "0m");
+});
+
+test("resource request units reject fractional, blank and overflowing inputs", () => {
+  assert.equal(wholeNumber("512", MIB), 512 * MIB);
+  assert.equal(wholeNumber("0"), 0);
+  assert.throws(() => wholeNumber(""));
+  assert.throws(() => wholeNumber("1.5", MIB));
+  assert.throws(() => wholeNumber("9007199254740991", MIB));
+});
+
+test("editable MiB values preserve exact byte amounts returned by policy", () => {
+  assert.equal(bytesFromMiB(String((MIB + 1) / MIB)), MIB + 1);
+  assert.equal(bytesFromMiB("0.5"), MIB / 2);
+  assert.throws(() => bytesFromMiB("0.1"));
 });

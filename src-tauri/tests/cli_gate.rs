@@ -604,3 +604,80 @@ async fn cli_previews_readiness_without_admission_and_observes_a_completed_one_s
     drop(endpoint);
     app.shutdown().await;
 }
+
+#[tokio::test]
+async fn native_cli_resource_policy_requires_current_edit_access_and_replays_exactly() {
+    let profile = TempProfile::new();
+    let app = HandyApplication::open(profile.0.clone()).unwrap();
+    let endpoint = LocalEndpoint::start(app.clone(), &profile.0).unwrap();
+    let connection = PathBuf::from(endpoint.set_enabled(true).unwrap().connection_file);
+    let policy = machine(
+        &connection,
+        &[
+            "resources",
+            "policy",
+            "--lab",
+            "default",
+            "--fields",
+            "policyRevision,configRevision",
+            "--json",
+        ],
+        0,
+    )
+    .await;
+    let input = profile.0.join("review with spaces.json");
+    std::fs::write(
+        &input,
+        serde_json::to_vec(&json!({
+            "labId":"default",
+            "expectedConfigRevision":policy["data"]["configRevision"],
+            "expectedPolicyRevision":policy["data"]["policyRevision"],
+            "changes":[],
+            "reserve":{"cpuPercent":12,"memoryPercent":15,"diskBytes":0},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let preview = [
+        "resources",
+        "preview",
+        "--file",
+        input.to_str().unwrap(),
+        "--json",
+    ];
+    let denied = machine(&connection, &preview, 3).await;
+    assert_eq!(denied["error"]["code"], "DEFINITION_EDITS_DISABLED");
+    endpoint.set_definition_edits(true).unwrap();
+    let first = machine(&connection, &preview, 0).await;
+    let other = machine(&connection, &preview, 0).await;
+    let apply = |review: &Value, key: &str| {
+        vec![
+            "resources".into(),
+            "apply".into(),
+            "--preview".into(),
+            review["data"]["previewId"].as_str().unwrap().to_string(),
+            "--session".into(),
+            review["sessionId"].as_str().unwrap().to_string(),
+            "--config-revision".into(),
+            review["data"]["configRevision"].to_string(),
+            "--policy-revision".into(),
+            review["data"]["policyRevision"].to_string(),
+            "--request-id".into(),
+            key.to_string(),
+            "--json".into(),
+        ]
+    };
+    let first_args = apply(&first, &Uuid::new_v4().to_string());
+    let first_args: Vec<_> = first_args.iter().map(String::as_str).collect();
+    endpoint.set_definition_edits(false).unwrap();
+    let denied_apply = machine(&connection, &first_args, 3).await;
+    assert_eq!(denied_apply["error"]["code"], "DEFINITION_EDITS_DISABLED");
+    endpoint.set_definition_edits(true).unwrap();
+    let saved = machine(&connection, &first_args, 0).await;
+    assert_eq!(machine(&connection, &first_args, 0).await, saved);
+    let stale_args = apply(&other, &Uuid::new_v4().to_string());
+    let stale_args: Vec<_> = stale_args.iter().map(String::as_str).collect();
+    machine(&connection, &stale_args, 4).await;
+    drop(endpoint);
+    app.shutdown().await;
+}

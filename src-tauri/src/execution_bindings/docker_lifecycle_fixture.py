@@ -29,6 +29,12 @@ state_path = root / "state"
 containers = json.loads(state_path.read_text()) if state_path.exists() else {}
 if args == ["info", "--format", "{{.ID}}"]:
     print("fixture-daemon-other" if mode == "changed_engine" else "fixture-daemon")
+elif args == ["info", "--format", "{{json .}}"]:
+    print(json.dumps({"OSType": "linux", "CpuCfsQuota": mode != "unsupported_limits",
+                      "MemoryLimit": mode != "unsupported_limits"}))
+elif args[:5] == ["stats", "--no-stream", "--no-trunc", "--format", "{{json .}}"]:
+    assert args[5] == "--" and args[6] in containers
+    print(json.dumps({"ID": args[6], "CPUPerc": "12.50%", "MemUsage": "1.5MiB / 5MiB"}))
 elif args[:3] == ["container", "ls", "--all"]:
     assert args[3:5] == ["--no-trunc", "--filter"] and args[6:] == ["--format", "{{.ID}}"]
     container_id = args[5].removeprefix("id=")
@@ -53,9 +59,20 @@ elif args[:2] == ["container", "run"]:
     assert args[7] == args[9] == "--label"
     marker = args.index("--")
     assert args[marker + 1] in (old, new)
-    for index in range(7, marker, 2):
-        assert args[index] == "--label"
-    labels = dict(args[index].split("=", 1) for index in range(8, marker, 2))
+    labels = {}
+    limits = {}
+    for flag, value in zip(args[7:marker:2], args[8:marker:2]):
+        if flag == "--label":
+            key, label = value.split("=", 1)
+            labels[key] = label
+        elif flag == "--cpus":
+            whole, fraction = value.split(".")
+            assert len(fraction) == 3
+            limits["NanoCpus"] = int(whole) * 10**9 + int(fraction) * 10**6
+        elif flag == "--memory":
+            limits["Memory"] = int(value)
+        else:
+            raise AssertionError(flag)
     generation = labels["io.handy.generation"]
     assert args[6] == "handy-" + generation
     if mode == "mixed_lab" or mode.startswith("portable_"):
@@ -71,6 +88,7 @@ elif args[:2] == ["container", "run"]:
         "Id": container_id,
         "Image": args[marker + 1],
         "Config": {"Labels": labels},
+        "HostConfig": limits if mode != "unapplied_limits" else {},
         "State": {"Running": running,
                   "Status": "running" if running else "exited",
                   "ExitCode": 7 if mode == "one_shot_failure" else 0},
