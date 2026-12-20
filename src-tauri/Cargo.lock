@@ -1242,6 +1242,7 @@ dependencies = [
  "dirs",
  "fix-path-env",
  "fs2",
+ "gio",
  "interprocess",
  "libc",
  "regex",

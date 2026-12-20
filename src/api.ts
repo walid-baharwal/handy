@@ -88,6 +88,7 @@ export const api = {
   setDefinitionEdits: (enabled: boolean) =>
     invoke<ConnectionStatus>("set_definition_edits", { enabled }),
   clearLogs: (labId: string) => invoke<number>("clear_logs", { labId }),
+  quit: () => invoke<void>("quit_handy"),
   onChange: (handler: () => void): Promise<UnlistenFn> => listen("application-changed", handler),
 };
 

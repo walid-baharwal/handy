@@ -852,6 +852,7 @@ async fn portable_container_inputs_transfer_as_unresolved_scoped_roles() {
             .map(|index| {
                 let source = directory.join(format!("fixture-private-config-{index}.json"));
                 std::fs::write(&source, "{}").unwrap();
+                let source = source.canonicalize().unwrap();
                 json!({"source":source,"target":format!("/service-config/private-{index}.json")})
             })
             .collect();

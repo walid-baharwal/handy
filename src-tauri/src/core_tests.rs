@@ -2791,6 +2791,8 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     );
     let config = fixture.directory.join("approved-api.txt");
     std::fs::write(&config, "approved fixture").unwrap();
+    // macOS temporary paths can pass through /var, a symlink to /private/var.
+    let config = config.canonicalize().unwrap();
     let configure = |lab_id: &str, service_id: &str, settings, candidate: Option<&str>| {
         ContainerSettingsRequest {
             lab_id: lab_id.into(),
