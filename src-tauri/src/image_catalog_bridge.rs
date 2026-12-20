@@ -624,6 +624,10 @@ impl HandyApplication {
             }
             validate_compose_candidate(compose.as_ref(), &artifact)?;
             let settings = self.checked_launch_settings(&data, &key, &binding, &artifact)?;
+            if previous.input_revision != settings.as_ref().map(|settings| settings.input_revision)
+            {
+                return Err(image_error(ImageCatalogError::StalePreview));
+            }
             let current_id = entry.container.and_then(|container| container.runtime_id);
             (
                 binding,
@@ -1212,7 +1216,10 @@ impl HandyApplication {
             })?;
             let binding = scope_binding(&data, &intent.scope)?;
             let settings = self.checked_launch_settings(&data, key, &binding, &intent.artifact)?;
-            if settings.as_ref().map(|settings| settings.revision) != intent.settings_revision {
+            if settings.as_ref().map(|settings| settings.revision) != intent.settings_revision
+                || previous.input_revision
+                    != settings.as_ref().map(|settings| settings.input_revision)
+            {
                 return Err(image_error(ImageCatalogError::StalePreview));
             }
             if let Some(previous_artifact) = current.as_ref() {
@@ -1314,6 +1321,7 @@ impl HandyApplication {
             one_shot: previous.one_shot,
             gateway_lease: previous.gateway_lease.clone(),
             resolved_inputs,
+            input_revision: previous.input_revision,
         };
         let launch_result = self
             .runtime

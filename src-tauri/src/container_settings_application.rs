@@ -143,6 +143,8 @@ pub struct ContainerSettingsPreview {
 pub(crate) struct ApprovedContainerSettings {
     pub(crate) settings: ContainerSettings,
     pub(super) revision: u64,
+    #[serde(default)]
+    pub(super) input_revision: Uuid,
     binding: SettingsBinding,
     inputs: FrozenLocalInputs,
     volume_token: Option<Uuid>,
@@ -405,6 +407,7 @@ impl HandyApplication {
                 revision: previous
                     .as_ref()
                     .map_or(1, |current| current.revision.saturating_add(1)),
+                input_revision: Uuid::new_v4(),
                 binding: SettingsBinding::from(&binding),
                 inputs,
                 volume_token,
@@ -416,6 +419,7 @@ impl HandyApplication {
                 .filter(|current| current.same_inputs(&record))
             {
                 record.approved_images = current.approved_images.clone();
+                record.input_revision = current.input_revision;
             } else {
                 record_changes(previous.as_ref(), &record, &mut changes);
             }
@@ -744,7 +748,21 @@ impl HandyApplication {
                 _ => true,
             };
             let runtime = self.runtime.entry_instance(&key);
-            if changed_inputs && (runtime.managed || runtime.cleanup_pending) {
+            // Definition commit holds data until the settings are persisted. An
+            // admission holding this instance lock must finish before a change;
+            // an admission that acquires it later reads the committed settings.
+            let admitting = changed_inputs
+                && data
+                    .readiness_locks
+                    .get(&key)
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some_and(|lock| lock.try_lock().is_err());
+            if changed_inputs
+                && (runtime.managed
+                    || runtime.cleanup_pending
+                    || runtime.status == ProcessStatus::Starting
+                    || admitting)
+            {
                 return Err(AppError::new(
                     "SERVICE_IN_USE",
                     "Release the selected lab instance before changing its local settings",
@@ -912,4 +930,142 @@ fn retry_manifest<T>(
         }
     }
     Err(local_volume_pending())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::core_tests::Fixture;
+
+    async fn local_service_fixture() -> Fixture {
+        let fixture = Fixture::new();
+        let config = fixture.directory.join("fake-docker-config");
+        std::fs::create_dir(&config).unwrap();
+        std::fs::write(config.join("mode"), "mixed_lab").unwrap();
+        let executable = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/execution_bindings/docker_lifecycle_fixture.py");
+        fixture
+            .app
+            .save_container_binding(
+                "db",
+                Some(ContainerBinding {
+                    compose: None,
+                    docker_executable: executable,
+                    docker_config: config,
+                    docker_context: "fixture".into(),
+                    artifact: ImageArtifactRef::Local {
+                        image_id: format!("sha256:{}", "1".repeat(64)),
+                        platform: "linux/amd64".into(),
+                        exact_build: None,
+                    },
+                    candidates: Vec::new(),
+                    connectivity: None,
+                    list_local_images: false,
+                }),
+                fixture.app.snapshot().config_revision,
+            )
+            .await
+            .unwrap();
+        fixture
+    }
+
+    async fn volume_settings(fixture: &Fixture) -> DefinitionApplyRequest {
+        let preview = fixture
+            .app
+            .preview_container_settings(ContainerSettingsRequest {
+                lab_id: DEFAULT_LAB_ID.into(),
+                service_id: "db".into(),
+                expected_config_revision: fixture.app.snapshot().config_revision,
+                settings: Some(ContainerSettings {
+                    data: Some(ContainerDataSettings {
+                        target: "/data".into(),
+                        format: "fixture-v1".into(),
+                        fresh: false,
+                        volume_id: None,
+                    }),
+                    ..ContainerSettings::default()
+                }),
+                approved_candidate_id: None,
+                approve_restore: false,
+            })
+            .await
+            .unwrap();
+        DefinitionApplyRequest {
+            preview_id: preview.preview_id,
+            expected_session_id: preview.session_id,
+            expected_config_revision: preview.config_revision,
+            request_id: Uuid::new_v4().to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn local_settings_apply_waits_for_instance_admission() {
+        let fixture = local_service_fixture().await;
+        let apply = volume_settings(&fixture).await;
+        let key = InstanceKey::new(DEFAULT_LAB_ID, "db");
+        let lock = fixture.app.instance_lifecycle_lock(&key);
+        let admitting = lock.lock().await;
+        assert!(!fixture.app.runtime.entry_instance(&key).managed);
+
+        let error = fixture
+            .app
+            .apply_definition(apply.clone(), Actor::desktop())
+            .unwrap_err();
+        assert_eq!(error.code, "SERVICE_IN_USE");
+        assert!(fixture
+            .app
+            .container_settings(DEFAULT_LAB_ID, "db")
+            .unwrap()
+            .settings
+            .is_none());
+
+        drop(admitting);
+        fixture
+            .app
+            .apply_definition(apply, Actor::desktop())
+            .unwrap();
+        assert!(fixture
+            .app
+            .container_settings(DEFAULT_LAB_ID, "db")
+            .unwrap()
+            .settings
+            .is_some());
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn earlier_container_preparation_reuses_the_volume_generation() {
+        let fixture = local_service_fixture().await;
+        let apply = volume_settings(&fixture).await;
+        let app = &fixture.app;
+        app.apply_definition(apply, Actor::desktop()).unwrap();
+        let key = InstanceKey::new(DEFAULT_LAB_ID, "db");
+        let (engine, prepared, artifact) = app
+            .prepare_container_start(DEFAULT_LAB_ID, "db")
+            .await
+            .unwrap()
+            .unwrap();
+        let earlier_preparation = prepared.clone();
+        let lock = app.instance_lifecycle_lock(&key);
+        let guard = lock.lock().await;
+        assert!(matches!(
+            app.launch_configured_container(&key, engine.clone(), prepared, &artifact, false,)
+                .await,
+            Ok(crate::runtime::StartDisposition::Managed)
+        ));
+        let initial = app.runtime.entry_instance(&key);
+        assert!(initial.generation_id.is_some());
+        assert!(matches!(
+            app.launch_configured_container(&key, engine, earlier_preparation, &artifact, false,)
+                .await,
+            Ok(crate::runtime::StartDisposition::Managed)
+        ));
+        assert_eq!(
+            app.runtime.entry_instance(&key).generation_id,
+            initial.generation_id
+        );
+        assert!(app.runtime.release_managed_instance(&key).await.unwrap());
+        drop(guard);
+        fixture.close().await;
+    }
 }

@@ -27,6 +27,7 @@ pub(crate) struct ContainerLaunchSettings {
     pub(crate) one_shot: bool,
     pub(crate) gateway_lease: Option<Arc<PortLease>>,
     pub(crate) resolved_inputs: Option<Arc<ResolvedLocalInputs>>,
+    pub(crate) input_revision: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -176,6 +177,7 @@ impl RuntimeManager {
                 one_shot,
                 gateway_lease: None,
                 resolved_inputs: None,
+                input_revision: None,
             },
         )
         .await
@@ -193,6 +195,7 @@ impl RuntimeManager {
             one_shot,
             gateway_lease,
             resolved_inputs,
+            input_revision,
         } = settings;
         let generation = Uuid::new_v4();
         let existing = {
@@ -232,6 +235,7 @@ impl RuntimeManager {
                 || existing.settings.prepared != prepared
                 || existing.settings.environment.values != environment.values
                 || existing.settings.one_shot != one_shot
+                || existing.settings.input_revision != input_revision
                 || existing
                     .settings
                     .gateway_lease
@@ -362,6 +366,7 @@ impl RuntimeManager {
             one_shot,
             gateway_lease,
             resolved_inputs,
+            input_revision,
         };
         let mut state = self.state.lock().unwrap();
         match launch {

@@ -3,6 +3,10 @@
 #[path = "portable_transfer_tests.rs"]
 mod portable_transfer_tests;
 
+#[cfg(target_os = "linux")]
+#[path = "live_container_settings_test.rs"]
+mod live_container_settings_test;
+
 use crate::application::{
     Action, Actor, HandyApplication, LogCursor, LogRequest, Operation, OperationRequest,
 };
@@ -18,13 +22,13 @@ use std::sync::Arc;
 use tokio::time::{sleep, timeout, Duration};
 use uuid::Uuid;
 
-struct Fixture {
-    directory: PathBuf,
-    app: Arc<HandyApplication>,
+pub(crate) struct Fixture {
+    pub(crate) directory: PathBuf,
+    pub(crate) app: Arc<HandyApplication>,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // Short paths also exercise macOS's 104-byte Unix socket path limit.
         let directory = std::env::temp_dir().join(format!("h-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&directory).unwrap();
@@ -72,7 +76,7 @@ impl Fixture {
         Self { directory, app }
     }
 
-    async fn close(self) {
+    pub(crate) async fn close(self) {
         let Fixture { directory, app } = self;
         close_profile(app, &directory).await;
     }
@@ -2769,6 +2773,7 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
                     target: "/data".into(),
                     format: "fixture-v1".into(),
                     fresh: false,
+                    volume_id: None,
                 }),
                 ..ContainerSettings::default()
             },

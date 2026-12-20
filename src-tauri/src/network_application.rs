@@ -175,7 +175,7 @@ impl HandyApplication {
         artifact: &ImageArtifactRef,
         one_shot: bool,
     ) -> Result<StartDisposition, String> {
-        let (member, settings) = {
+        let (binding, member, settings) = {
             let data = self.data.lock().unwrap();
             let bindings = &data.definitions.local.containers;
             let binding = bindings.get(key.command_id()).ok_or_else(|| {
@@ -189,7 +189,7 @@ impl HandyApplication {
             let settings = self
                 .checked_launch_settings(&data, key, binding, artifact)
                 .map_err(format_network_error)?;
-            (member.cloned(), settings)
+            (binding.clone(), member.cloned(), settings)
         };
         if member.is_none() && settings.is_none() {
             let environment = self.runtime.environment.clone();
@@ -224,10 +224,17 @@ impl HandyApplication {
             prepared
         };
         let identity = prepared.network_identity().cloned();
+        let input_revision = settings.as_ref().map(|settings| settings.input_revision);
         let launch = if let Some(frozen) = self.runtime.frozen_container(key) {
-            if frozen.prepared != prepared
+            let comparable = prepared
+                .with_local_settings(frozen.prepared.local_settings().clone())
+                .map_err(|_| {
+                    "LOCAL_INPUT_UNAVAILABLE: the approved inputs cannot be reused".to_owned()
+                })?;
+            if frozen.prepared != comparable
                 || frozen.one_shot != one_shot
                 || !Arc::ptr_eq(&frozen.docker, &docker)
+                || frozen.input_revision != input_revision
             {
                 return Err("INSTANCE_CONFLICT: the running instance uses different frozen container settings".into());
             }
@@ -251,8 +258,20 @@ impl HandyApplication {
                 one_shot,
                 gateway_lease,
                 resolved_inputs,
+                input_revision,
             }
         };
+        {
+            let data = self.data.lock().unwrap();
+            let unchanged = data.definitions.local.containers.get(key.command_id())
+                == Some(&binding)
+                && super::container_settings_application::scoped_container_settings(&data, key)
+                    .map(|settings| settings.input_revision)
+                    == input_revision;
+            if !unchanged {
+                return Err("LOCAL_INPUT_CHANGED: review the current container binding and local settings before launch".into());
+            }
+        }
         let started = self
             .runtime
             .launch_container_with_settings(key, launch)
