@@ -7,6 +7,7 @@ No test hooks, configuration-file edits, Vite server or alternative runtime are 
 
 import argparse
 import definition_scenario
+import agent_scenario
 import hashlib
 import json
 import os
@@ -630,10 +631,34 @@ def run(args):
 
         report["portableTransfer"].update(importedReusedReceipt=True, startBlockedForBindings=True)
         report["checks"].append("Packaged CLI moved a sanitized recipe to a fresh profile, required edit access, replayed its exact ID mapping and blocked execution with unresolved bindings")
+        pregrant = subprocess.run([str(args.binary), "--connection", str(connection_file), "control", "list", "--json"], capture_output=True, text=True, timeout=45)
+        assert pregrant.returncode == 3 and json.loads(pregrant.stdout)["error"]["code"] == "FULL_AGENT_CONTROL_DISABLED", pregrant.stdout
+        ui.click("Full agent control", role=Atspi.Role.TOGGLE_BUTTON)
+        wait_for("full control enabled", lambda: ui.find(Atspi.Role.TOGGLE_BUTTON, "Full agent control").get_state_set().contains(Atspi.StateType.CHECKED))
+        owner_workspace = recipient / "owner-fixture"
+        owner_workspace.mkdir()
+        report["agentControl"] = agent_scenario.exercise(args.binary, connection_file, owner_workspace)
+        report["checks"].append("Owner-granted CLI created, trusted, ran, released, updated and removed a fixture without implicit execution")
+        ui.click("Full agent control", role=Atspi.Role.TOGGLE_BUTTON)
+        wait_for("full control revoked", lambda: not ui.find(Atspi.Role.TOGGLE_BUTTON, "Full agent control").get_state_set().contains(Atspi.StateType.CHECKED))
+        revoked = subprocess.run([str(args.binary), "--connection", str(connection_file), "control", "list", "--json"], capture_output=True, text=True, timeout=45)
+        assert revoked.returncode == 3 and json.loads(revoked.stdout)["error"]["code"] == "FULL_AGENT_CONTROL_DISABLED", revoked.stdout
+        report["checks"].append("Revoked full control denied subsequent CLI discovery")
+        ui.click("Full agent control", role=Atspi.Role.TOGGLE_BUTTON)
+        wait_for("recipient full control enabled", lambda: ui.find(Atspi.Role.TOGGLE_BUTTON, "Full agent control").get_state_set().contains(Atspi.StateType.CHECKED))
         client.close()
         client = None
-        tray.quit()
+        quit_command = [str(args.binary), "--connection", str(connection_file), "control", "quit_handy", "--stdin", "--json"]
+        unconfirmed = subprocess.run(quit_command, input="{}", capture_output=True, text=True, timeout=20)
+        assert unconfirmed.returncode == 2 and json.loads(unconfirmed.stdout)["error"]["code"] == "CONTROL_CONFIRMATION_REQUIRED", unconfirmed.stdout
+        assert app.poll() is None, "Unconfirmed quit stopped the desktop"
+        quit_result = subprocess.run(quit_command + ["--confirm"], input="{}", capture_output=True, text=True, timeout=20)
+        quit_response = json.loads(quit_result.stdout)
+        assert ((quit_result.returncode == 0 and quit_response.get("data", {}).get("accepted") is True)
+                or (quit_result.returncode == 3 and quit_response.get("error", {}).get("code") == "HANDY_UNAVAILABLE")), (quit_result.returncode, quit_result.stdout, quit_result.stderr)
         assert app.wait(timeout=15) == 0
+        assert not connection_file.exists(), "Quit left the automation connection file behind"
+        report["checks"].append("Confirmed owner-granted CLI quit exited the isolated desktop cleanly")
         report["passed"] = True
     except Exception:
         if "application" in locals():

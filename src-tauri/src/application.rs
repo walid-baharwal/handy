@@ -106,6 +106,8 @@ impl From<String> for AppError {
 pub struct Actor {
     pub kind: String,
     pub session_id: String,
+    #[serde(skip)]
+    full_definition_control: bool,
 }
 
 impl Actor {
@@ -113,13 +115,20 @@ impl Actor {
         Self {
             kind: "ui".into(),
             session_id: "desktop".into(),
+            full_definition_control: false,
         }
     }
     pub fn agent() -> Self {
         Self {
             kind: "mcp".into(),
             session_id: Uuid::new_v4().to_string(),
+            full_definition_control: false,
         }
+    }
+
+    pub(crate) fn for_full_definition_control(mut self) -> Self {
+        self.full_definition_control = true;
+        self
     }
 }
 
@@ -303,6 +312,7 @@ impl Activation {
 struct PendingDefinitionPreview {
     deadline: Instant,
     scope: String,
+    full_control: bool,
     response: DefinitionPreview,
     document: DefinitionDocument,
 }
@@ -1134,9 +1144,40 @@ impl HandyApplication {
 
     pub fn submit_in_lab(
         self: &Arc<Self>,
+        request: OperationRequest,
+        actor: Actor,
+        lab_id: &str,
+    ) -> Result<Operation, AppError> {
+        self.submit_in_lab_inner(request, actor, lab_id, false)
+    }
+
+    // Only the full-control router may admit a target stop for a desktop claim.
+    // Keep the requesting agent as the receipt actor; never impersonate the UI.
+    pub(crate) fn submit_desktop_target_for_agent(
+        self: &Arc<Self>,
+        request: OperationRequest,
+        actor: Actor,
+        lab_id: &str,
+    ) -> Result<Operation, AppError> {
+        if actor.kind != "mcp"
+            || request.action != Action::Stop
+            || request.target.is_none()
+            || request.activation_id.is_some()
+        {
+            return Err(AppError::new(
+                "INVALID_ARGUMENTS",
+                "Expected an agent target stop",
+            ));
+        }
+        self.submit_in_lab_inner(request, actor, lab_id, true)
+    }
+
+    fn submit_in_lab_inner(
+        self: &Arc<Self>,
         mut request: OperationRequest,
         actor: Actor,
         lab_id: &str,
+        allow_desktop_target: bool,
     ) -> Result<Operation, AppError> {
         validate_lab(lab_id)?;
         let mut data = self.data.lock().unwrap();
@@ -1307,7 +1348,7 @@ impl HandyApplication {
             }
             Action::Stop => {
                 let selected = match (&request.target, &request.activation_id) {
-                    (Some(target), None) if actor.kind == "ui" => {
+                    (Some(target), None) if actor.kind == "ui" || allow_desktop_target => {
                         let mut matching = data.activations.values().filter(|activation| {
                             activation.lab_id == lab_id
                                 && activation.target == *target
@@ -2045,6 +2086,15 @@ impl HandyApplication {
         expected_revision: u64,
         mutate: impl FnOnce(&mut Config) -> Result<(), String>,
     ) -> Result<Config, AppError> {
+        self.edit_as(expected_revision, &Actor::desktop(), mutate)
+    }
+
+    fn edit_as(
+        &self,
+        expected_revision: u64,
+        actor: &Actor,
+        mutate: impl FnOnce(&mut Config) -> Result<(), String>,
+    ) -> Result<Config, AppError> {
         let mut data = self.data.lock().unwrap();
         self.reconcile_definition_commit(&mut data)?;
         if expected_revision != data.config_revision {
@@ -2114,7 +2164,7 @@ impl HandyApplication {
             }
         }
         let mut document = data.definitions.clone();
-        document.sync_desktop_config(next.clone(), data.config_revision + 1);
+        document.sync_actor_config(next.clone(), data.config_revision + 1, actor);
         self.require_edit_safe(&data, &document)?;
         self.commit_definitions(&mut data, document, None)?;
         Ok(next)
@@ -2192,6 +2242,15 @@ impl HandyApplication {
         change: BindingChangeRequest,
         expected_config_revision: u64,
     ) -> Result<DefinitionPreview, AppError> {
+        self.preview_binding_change_as(change, expected_config_revision, &Actor::desktop())
+    }
+
+    pub(crate) fn preview_binding_change_as(
+        &self,
+        change: BindingChangeRequest,
+        expected_config_revision: u64,
+        actor: &Actor,
+    ) -> Result<DefinitionPreview, AppError> {
         let mut data = self.data.lock().unwrap();
         self.reconcile_definition_commit(&mut data)?;
         self.check_definition_revision(&data, expected_config_revision)?;
@@ -2266,8 +2325,7 @@ impl HandyApplication {
         let view = candidate.view(false);
         let previous = next.local.bindings.worktrees.insert(id.clone(), candidate);
         self.ensure_lab_worktree_retargets(&data, &next)?;
-        let mut preview =
-            self.create_definition_preview(&mut data, next, Vec::new(), &Actor::desktop())?;
+        let mut preview = self.create_definition_preview(&mut data, next, Vec::new(), actor)?;
         let mut before = previous.map_or(Value::Null, |binding| json!(binding.view(false)));
         let mut after =
             json!({"binding":view,"serviceId":change.service_id,"recipeId":change.recipe_id});
@@ -2861,11 +2919,67 @@ impl HandyApplication {
         Ok(disposition)
     }
 
+    pub(crate) fn project_control_view(
+        &self,
+        id: &str,
+    ) -> Result<(Project, Vec<(HandyCommand, DefinitionTrustReview)>, u64), AppError> {
+        let data = self.data.lock().unwrap();
+        let project = data
+            .config
+            .projects
+            .get(id)
+            .cloned()
+            .ok_or_else(|| AppError::new("TARGET_NOT_FOUND", "Unknown project definition"))?;
+        let services = project
+            .command_ids
+            .iter()
+            .map(|service_id| {
+                Ok((
+                    data.config.commands[service_id].clone(),
+                    self.definition_trust_review(&data, service_id)?,
+                ))
+            })
+            .collect::<Result<_, AppError>>()?;
+        Ok((project, services, data.config_revision))
+    }
+
+    pub(crate) fn project_edit_baseline(
+        &self,
+        project_id: &str,
+        expected_revision: u64,
+    ) -> Result<Vec<HandyCommand>, AppError> {
+        let data = self.data.lock().unwrap();
+        self.check_definition_revision(&data, expected_revision)?;
+        let Some(project) = data.config.projects.get(project_id) else {
+            return Ok(Vec::new());
+        };
+        Ok(project
+            .command_ids
+            .iter()
+            .map(|id| data.config.commands[id].clone())
+            .collect())
+    }
+
     pub fn preview_desktop_project(
+        &self,
+        project: Project,
+        commands: Vec<DesktopServiceChange>,
+        expected_config_revision: u64,
+    ) -> Result<DefinitionPreview, AppError> {
+        self.preview_project_as(
+            project,
+            commands,
+            expected_config_revision,
+            &Actor::desktop(),
+        )
+    }
+
+    pub(crate) fn preview_project_as(
         &self,
         mut project: Project,
         commands: Vec<DesktopServiceChange>,
         expected_config_revision: u64,
+        actor: &Actor,
     ) -> Result<DefinitionPreview, AppError> {
         let mut data = self.data.lock().unwrap();
         self.reconcile_definition_commit(&mut data)?;
@@ -2887,6 +3001,29 @@ impl HandyApplication {
             return Err(AppError::new(
                 "VALIDATION_ERROR",
                 "Each project command requires a distinct ID and its own project",
+            ));
+        }
+        if commands.iter().any(|entry| {
+            config
+                .commands
+                .get(&entry.command.id)
+                .is_some_and(|existing| existing.project_id != project.id)
+        }) {
+            return Err(AppError::new(
+                "VALIDATION_ERROR",
+                "A service belongs to another project",
+            ));
+        }
+        if actor.kind != "ui"
+            && !project
+                .command_ids
+                .iter()
+                .map(String::as_str)
+                .eq(commands.iter().map(|entry| entry.command.id.as_str()))
+        {
+            return Err(AppError::new(
+                "VALIDATION_ERROR",
+                "Project commandIds must match the ordered command inputs",
             ));
         }
         if let Some(existing) = config.projects.get(&project.id) {
@@ -2911,10 +3048,10 @@ impl HandyApplication {
         data.definitions.validate_compatibility(&config)?;
         let revision = data.config_revision + 1;
         let mut next = data.definitions.clone();
-        next.sync_desktop_config(config, revision);
+        next.sync_actor_config(config, revision, actor);
         for entry in &commands {
             if let Some(execution) = &entry.execution {
-                next.set_desktop_process(&entry.command.id, execution.clone(), revision)?;
+                next.set_actor_process(&entry.command.id, execution.clone(), revision, actor)?;
             }
         }
         next.validate()?;
@@ -2963,8 +3100,7 @@ impl HandyApplication {
                 });
             }
         }
-        let mut preview =
-            self.create_definition_preview(&mut data, next, targets, &Actor::desktop())?;
+        let mut preview = self.create_definition_preview(&mut data, next, targets, actor)?;
         preview.validation.diff.extend(extra);
         data.previews.get_mut(&preview.preview_id).unwrap().response = preview.clone();
         Ok(preview)
@@ -2975,19 +3111,20 @@ impl HandyApplication {
         recipe: Group,
         expected_config_revision: u64,
     ) -> Result<DefinitionPreview, AppError> {
+        self.preview_recipe_as(recipe, expected_config_revision, &Actor::desktop())
+    }
+
+    pub(crate) fn preview_recipe_as(
+        &self,
+        recipe: Group,
+        expected_config_revision: u64,
+        actor: &Actor,
+    ) -> Result<DefinitionPreview, AppError> {
         let mut data = self.data.lock().unwrap();
         self.reconcile_definition_commit(&mut data)?;
         self.check_definition_revision(&data, expected_config_revision)?;
-        let actor = Actor::desktop();
-        let (next, target) = data.definitions.edit(
-            DefinitionChange::Recipe {
-                id: Some(recipe.id),
-                name: Some(recipe.name),
-                targets: Some(recipe.targets),
-            },
-            &actor,
-        )?;
-        self.create_definition_preview(&mut data, next, vec![target], &actor)
+        let (next, target) = data.definitions.edit_explicit_recipe(recipe, actor)?;
+        self.create_definition_preview(&mut data, next, vec![target], actor)
     }
 
     pub fn review_definition_trust(&self, id: &str) -> Result<DefinitionTrustReview, AppError> {
@@ -2999,6 +3136,31 @@ impl HandyApplication {
         id: &str,
         expected_config_revision: u64,
         execution_revision: u64,
+    ) -> Result<DefinitionTrustReview, AppError> {
+        self.approve_definition_trust_inner(id, expected_config_revision, execution_revision, None)
+    }
+
+    pub(crate) fn approve_known_definition_trust(
+        &self,
+        id: &str,
+        expected_config_revision: u64,
+        execution_revision: u64,
+        expected_execution: &ProcessExecution,
+    ) -> Result<DefinitionTrustReview, AppError> {
+        self.approve_definition_trust_inner(
+            id,
+            expected_config_revision,
+            execution_revision,
+            Some(expected_execution),
+        )
+    }
+
+    fn approve_definition_trust_inner(
+        &self,
+        id: &str,
+        expected_config_revision: u64,
+        execution_revision: u64,
+        expected_execution: Option<&ProcessExecution>,
     ) -> Result<DefinitionTrustReview, AppError> {
         let mut data = self.data.lock().unwrap();
         self.reconcile_definition_commit(&mut data)?;
@@ -3020,6 +3182,26 @@ impl HandyApplication {
                 "BINDING_UNRESOLVED",
                 "Provide local launch settings before approving execution",
             ));
+        }
+        if let Some(expected) = expected_execution {
+            match &record.execution {
+                LocalExecution::Process(saved) if saved == expected => {}
+                LocalExecution::Process(_) => {
+                    return Err(AppError::new(
+                        "EXECUTION_REVIEW_MISMATCH",
+                        "The supplied execution does not match the saved executable, arguments, status and cleanup",
+                    ));
+                }
+                LocalExecution::Legacy { .. } => {
+                    return Err(AppError::new(
+                        "DESKTOP_EXECUTION_REVIEW_REQUIRED",
+                        "Review and approve legacy shell execution in the Handy desktop",
+                    ));
+                }
+                LocalExecution::Unresolved => {
+                    unreachable!("unresolved execution was rejected above")
+                }
+            }
         }
         if !record.approved() {
             record.approved_revision = Some(execution_revision);
@@ -3139,6 +3321,7 @@ impl HandyApplication {
             PendingDefinitionPreview {
                 deadline: now + std::time::Duration::from_secs(600),
                 scope: actor.kind.clone(),
+                full_control: actor.full_definition_control,
                 response: preview.clone(),
                 document: next,
             },
@@ -3196,7 +3379,11 @@ impl HandyApplication {
         let preview = data
             .previews
             .get(&request.preview_id)
-            .filter(|preview| preview.deadline > Instant::now() && preview.scope == actor.kind)
+            .filter(|preview| {
+                preview.deadline > Instant::now()
+                    && preview.scope == actor.kind
+                    && preview.full_control == actor.full_definition_control
+            })
             .ok_or_else(|| {
                 AppError::new(
                     "PREVIEW_EXPIRED",
@@ -3420,11 +3607,21 @@ impl HandyApplication {
 
     pub fn save_project(
         &self,
-        mut project: Project,
+        project: Project,
         commands: Vec<HandyCommand>,
         revision: u64,
     ) -> Result<Config, AppError> {
-        self.edit(revision, |config| {
+        self.save_project_as(project, commands, revision, &Actor::desktop())
+    }
+
+    pub(crate) fn save_project_as(
+        &self,
+        mut project: Project,
+        commands: Vec<HandyCommand>,
+        revision: u64,
+        actor: &Actor,
+    ) -> Result<Config, AppError> {
+        self.edit_as(revision, actor, |config| {
             if !std::path::Path::new(&project.base_dir).is_dir() {
                 return Err("Choose an existing project folder".into());
             }
@@ -3438,7 +3635,21 @@ impl HandyApplication {
             if unique.len() != commands.len() {
                 return Err("Duplicate command IDs".into());
             }
+            if commands.iter().any(|command| {
+                config
+                    .commands
+                    .get(&command.id)
+                    .is_some_and(|existing| existing.project_id != project.id)
+            }) {
+                return Err("A service belongs to another project".into());
+            }
             if let Some(existing) = config.projects.get(&project.id) {
+                if actor.kind != "ui" && existing.command_ids.iter().any(|id| !unique.contains(id))
+                {
+                    return Err(
+                        "Use a project preview to explicitly remove existing services".into(),
+                    );
+                }
                 for id in &existing.command_ids {
                     let old = &config.commands[id];
                     let changed = existing.base_dir != project.base_dir
@@ -3474,6 +3685,31 @@ impl HandyApplication {
     }
 
     pub fn delete_project(&self, id: &str, revision: u64) -> Result<Config, AppError> {
+        self.delete_project_inner(id, revision, false)
+    }
+
+    pub(crate) fn delete_exact_project(&self, id: &str, revision: u64) -> Result<Config, AppError> {
+        self.delete_project_inner(id, revision, true)
+    }
+
+    fn delete_project_inner(
+        &self,
+        id: &str,
+        revision: u64,
+        require_exact: bool,
+    ) -> Result<Config, AppError> {
+        if id.is_empty() {
+            return Err(AppError::new(
+                "INVALID_ARGUMENTS",
+                "An exact project ID is required",
+            ));
+        }
+        if require_exact && !self.data.lock().unwrap().config.projects.contains_key(id) {
+            return Err(AppError::new(
+                "TARGET_NOT_FOUND",
+                "Unknown project definition",
+            ));
+        }
         self.edit(revision, |config| {
             let ids = config
                 .projects
@@ -3519,6 +3755,31 @@ impl HandyApplication {
     }
 
     pub fn delete_group(&self, id: &str, revision: u64) -> Result<Config, AppError> {
+        self.delete_group_inner(id, revision, false)
+    }
+
+    pub(crate) fn delete_exact_group(&self, id: &str, revision: u64) -> Result<Config, AppError> {
+        self.delete_group_inner(id, revision, true)
+    }
+
+    fn delete_group_inner(
+        &self,
+        id: &str,
+        revision: u64,
+        require_exact: bool,
+    ) -> Result<Config, AppError> {
+        if id.is_empty() {
+            return Err(AppError::new(
+                "INVALID_ARGUMENTS",
+                "An exact group ID is required",
+            ));
+        }
+        if require_exact && !self.data.lock().unwrap().config.groups.contains_key(id) {
+            return Err(AppError::new(
+                "TARGET_NOT_FOUND",
+                "Unknown group definition",
+            ));
+        }
         self.edit(revision, |config| {
             if config.groups.contains_key(id)
                 && config

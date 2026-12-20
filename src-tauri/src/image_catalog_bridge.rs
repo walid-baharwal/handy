@@ -36,6 +36,12 @@ pub struct ContainerBinding {
     pub list_local_images: bool,
 }
 
+pub(crate) struct PreparedContainerBinding {
+    service_id: String,
+    binding: Option<ContainerBinding>,
+    expected_config_revision: u64,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ComposeSourceBinding {
@@ -999,13 +1005,26 @@ impl HandyApplication {
         ))
     }
 
-    /// Machine-local desktop setting. Do not expose this through automation.
     pub async fn save_container_binding(
         &self,
         service_id: &str,
         binding: Option<ContainerBinding>,
         expected_config_revision: u64,
     ) -> Result<(), AppError> {
+        let prepared = self
+            .prepare_container_binding(service_id, binding, expected_config_revision)
+            .await?;
+        self.commit_container_binding(prepared)
+    }
+
+    /// The engine preflight runs without an authorization lock. Callers with
+    /// revocable authority must hold it when committing this frozen request.
+    pub(crate) async fn prepare_container_binding(
+        &self,
+        service_id: &str,
+        binding: Option<ContainerBinding>,
+        expected_config_revision: u64,
+    ) -> Result<PreparedContainerBinding, AppError> {
         if let Some(binding) = &binding {
             if !binding.validate() {
                 return Err(AppError::new(
@@ -1042,6 +1061,23 @@ impl HandyApplication {
                     .map_err(image_error)?;
             }
         }
+        Ok(PreparedContainerBinding {
+            service_id: service_id.to_owned(),
+            binding,
+            expected_config_revision,
+        })
+    }
+
+    pub(crate) fn commit_container_binding(
+        &self,
+        prepared: PreparedContainerBinding,
+    ) -> Result<(), AppError> {
+        let PreparedContainerBinding {
+            service_id,
+            binding,
+            expected_config_revision,
+        } = prepared;
+        let service_id = service_id.as_str();
         let mut data = self.data.lock().unwrap();
         self.reconcile_definition_commit(&mut data)?;
         self.check_definition_revision(&data, expected_config_revision)?;
@@ -1564,7 +1600,7 @@ fn registry_error(error: RegistryError) -> AppError {
 }
 
 impl HandyApplication {
-    /// Machine-local registry details are shown only in desktop settings.
+    /// Returns the machine-local registry definition for settings editors.
     pub fn list_image_registry_sources(
         &self,
         scope: ImageCatalogScope,
@@ -1913,7 +1949,7 @@ impl HandyApplication {
         Ok(result)
     }
 
-    /// The desktop approves and submits builds. Automation can create reviews.
+    /// Approves one exact reviewed recipe before a separate build admission.
     pub fn approve_image_build(&self, request: ImageBuildApprovalRequest) -> Result<(), AppError> {
         if request.expected_session_id != self.changes.session_id {
             return Err(image_error(ImageCatalogError::SessionChanged));

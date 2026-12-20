@@ -379,6 +379,11 @@ export default function App() {
             <div className="mcp-controls">
               <div className="mcp-copy">
                 <strong>Local automation {mcp.enabled ? "enabled" : "disabled"}</strong>
+                {mcp.enabled && mcp.fullAgentControlEnabled && (
+                  <small className="full-agent-status" role="status">
+                    Full agent control active
+                  </small>
+                )}
                 <small>
                   {mcp.enabled
                     ? "The Handy CLI and MCP can inspect and operate this runtime."
@@ -440,7 +445,7 @@ export default function App() {
                     type="button"
                     role="switch"
                     aria-checked={mcp.definitionEditsEnabled === true}
-                    disabled={mcpBusy}
+                    disabled={mcpBusy || mcp.fullAgentControlEnabled}
                     onClick={async () => {
                       setMcpBusy(true);
                       try {
@@ -454,11 +459,49 @@ export default function App() {
                   >
                     Allow definition edits
                   </button>
-                  <small>{mcp.definitionEditsEnabled ? "Allowed until restart" : "Off"}</small>
+                  <small>
+                    {mcp.fullAgentControlEnabled
+                      ? "Included in full control"
+                      : mcp.definitionEditsEnabled
+                        ? "Allowed until restart"
+                        : "Off"}
+                  </small>
                 </div>
               )}
               {mcp.enabled && (
-                <code className="connection-path">Connection file: {mcp.connectionFile}</code>
+                <>
+                  <div className="activation-row">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={mcp.fullAgentControlEnabled === true}
+                      aria-describedby="full-agent-control-warning"
+                      disabled={mcpBusy}
+                      onClick={async () => {
+                        setMcpBusy(true);
+                        try {
+                          setMcp(await api.setFullAgentControl(!mcp.fullAgentControlEnabled));
+                        } catch (cause) {
+                          showError(cause);
+                        } finally {
+                          setMcpBusy(false);
+                        }
+                      }}
+                    >
+                      Full agent control
+                      <span aria-hidden="true">
+                        {" "}
+                        · {mcp.fullAgentControlEnabled ? "ON" : "OFF"}
+                      </span>
+                    </button>
+                    <small id="full-agent-control-warning">
+                      All connected agents can run commands, edit or delete definitions, use local
+                      paths, approve execution and changes, and apply reviewed cleanup. Full control
+                      turns off when you rotate or disable access or restart Handy.
+                    </small>
+                  </div>
+                  <code className="connection-path">Connection file: {mcp.connectionFile}</code>
+                </>
               )}
             </details>
             <details className="shell-disclosure">

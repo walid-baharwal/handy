@@ -118,13 +118,27 @@ impl HandyApplication {
         &self,
         request: IntegrationApply,
     ) -> Result<IntegrationReceipt, AppError> {
+        self.apply_integration_with(request, Actor::desktop(), |admit| admit())
+            .await
+    }
+
+    pub(crate) async fn apply_integration_with(
+        &self,
+        request: IntegrationApply,
+        actor: Actor,
+        authorize_admission: impl FnOnce(
+                &dyn Fn() -> Result<(IntegrationReceipt, Option<String>), AppError>,
+            ) -> Result<(IntegrationReceipt, Option<String>), AppError>
+            + Send,
+    ) -> Result<IntegrationReceipt, AppError> {
         let _guard = self.integration_gate.try_lock().map_err(|_| {
             AppError::new(
                 "INTEGRATION_BUSY",
                 "Another integration check is already running",
             )
         })?;
-        let (mut receipt, gateway) = self.admit_integration(&request)?;
+        let (mut receipt, gateway) =
+            authorize_admission(&|| self.admit_integration(&request, actor.clone()))?;
         if receipt.state != IntegrationState::Running || gateway.is_none() {
             return Ok(receipt);
         }
@@ -173,6 +187,7 @@ impl HandyApplication {
     fn admit_integration(
         &self,
         request: &IntegrationApply,
+        actor: Actor,
     ) -> Result<(IntegrationReceipt, Option<String>), AppError> {
         let request_id = normalize_uuid(
             &request.request_id,
@@ -250,7 +265,7 @@ impl HandyApplication {
             session_id: session,
             config_revision: data.config_revision,
             manifest_revision,
-            actor: Actor::desktop(),
+            actor,
             started_at: timestamp_millis(),
             completed_at: None,
             state: IntegrationState::Running,

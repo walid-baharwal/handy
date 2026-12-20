@@ -161,6 +161,7 @@ export interface ConnectionStatus {
   enabled: boolean;
   connectionFile: string;
   definitionEditsEnabled?: boolean;
+  fullAgentControlEnabled?: boolean;
 }
 
 export interface DefinitionPreview {

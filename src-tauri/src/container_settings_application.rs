@@ -282,6 +282,15 @@ impl HandyApplication {
         &self,
         request: ContainerSettingsRequest,
     ) -> Result<ContainerSettingsPreview, AppError> {
+        self.preview_container_settings_for_actor(request, Actor::desktop())
+            .await
+    }
+
+    pub(crate) async fn preview_container_settings_for_actor(
+        &self,
+        request: ContainerSettingsRequest,
+        actor: Actor,
+    ) -> Result<ContainerSettingsPreview, AppError> {
         let key = InstanceKey::new(&request.lab_id, &request.service_id);
         let scope = ImageCatalogScope {
             lab_id: request.lab_id.clone(),
@@ -481,8 +490,7 @@ impl HandyApplication {
             kind: DefinitionKind::Service,
             id: request.service_id.clone(),
         };
-        let mut preview =
-            self.create_definition_preview(&mut data, next, vec![target], &Actor::desktop())?;
+        let mut preview = self.create_definition_preview(&mut data, next, vec![target], &actor)?;
         for change in &changes {
             preview.validation.diff.push(DefinitionDiff {
                 field: "localContainerSettings".into(),

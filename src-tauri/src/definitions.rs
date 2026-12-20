@@ -314,6 +314,11 @@ impl DefinitionDocument {
     }
 
     pub(crate) fn sync_desktop_config(&mut self, config: Config, revision: u64) {
+        self.sync_actor_config(config, revision, &Actor::desktop());
+    }
+
+    pub(crate) fn sync_actor_config(&mut self, config: Config, revision: u64, actor: &Actor) {
+        let desktop = actor.kind == "ui";
         let previous_view = self.compatibility_view();
         let previous_roots = self.local.roots.clone();
         let previous_approved_roots = self.local.approved_roots.clone();
@@ -409,18 +414,26 @@ impl DefinitionDocument {
                             status: command.status_command,
                             cleanup: command.stop_command,
                         },
-                        "desktop",
+                        if desktop {
+                            "desktop"
+                        } else {
+                            actor.kind.as_str()
+                        },
                         revision,
-                        !self.local.portable_services.contains_key(&command.id),
+                        desktop && !self.local.portable_services.contains_key(&command.id),
                     ),
                 );
             } else if location_changed {
                 if let Some(record) = self.local.execution.get_mut(&command.id) {
-                    let reviewed_desktop_legacy = record.approved()
+                    let reviewed_desktop_legacy = desktop
+                        && record.approved()
                         && record.origin != "mcp"
                         && matches!(record.execution, LocalExecution::Legacy { .. });
                     record.execution_revision = revision;
                     record.approved_revision = reviewed_desktop_legacy.then_some(revision);
+                    if !desktop {
+                        record.origin = actor.kind.clone();
+                    }
                 }
             }
             service.project_id = command.project_id;
@@ -430,11 +443,12 @@ impl DefinitionDocument {
         self.revision = revision;
     }
 
-    pub(crate) fn set_desktop_process(
+    pub(crate) fn set_actor_process(
         &mut self,
         id: &str,
         process: ProcessExecution,
         revision: u64,
+        actor: &Actor,
     ) -> Result<(), AppError> {
         validate_process(&process)?;
         self.validate_service_paths(id)?;
@@ -447,7 +461,16 @@ impl DefinitionDocument {
         {
             self.local.execution.insert(
                 id.into(),
-                ExecutionRecord::new(execution, "desktop", revision, true),
+                ExecutionRecord::new(
+                    execution,
+                    if actor.kind == "ui" {
+                        "desktop"
+                    } else {
+                        actor.kind.as_str()
+                    },
+                    revision,
+                    actor.kind == "ui",
+                ),
             );
         }
         Ok(())
@@ -696,6 +719,31 @@ impl DefinitionDocument {
         change: DefinitionChange,
         actor: &Actor,
     ) -> Result<(Self, DefinitionRef), AppError> {
+        self.edit_inner(change, actor, false)
+    }
+
+    pub(crate) fn edit_explicit_recipe(
+        &self,
+        recipe: Group,
+        actor: &Actor,
+    ) -> Result<(Self, DefinitionRef), AppError> {
+        self.edit_inner(
+            DefinitionChange::Recipe {
+                id: Some(recipe.id),
+                name: Some(recipe.name),
+                targets: Some(recipe.targets),
+            },
+            actor,
+            true,
+        )
+    }
+
+    fn edit_inner(
+        &self,
+        change: DefinitionChange,
+        actor: &Actor,
+        allow_new_recipe_id: bool,
+    ) -> Result<(Self, DefinitionRef), AppError> {
         let mut next = self.clone();
         next.revision = self
             .revision
@@ -802,7 +850,7 @@ impl DefinitionDocument {
                 let supplied_id = id.is_some();
                 let id = definition_id(id)?;
                 let previous = self.definitions.recipes.get(&id);
-                if supplied_id && previous.is_none() && actor.kind != "ui" {
+                if supplied_id && previous.is_none() && actor.kind != "ui" && !allow_new_recipe_id {
                     return Err(AppError::new(
                         "TARGET_NOT_FOUND",
                         "Unknown recipe definition",

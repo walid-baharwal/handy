@@ -169,6 +169,26 @@ impl HandyMcp {
                 "MCP access was disabled or rotated in Handy",
             ));
         }
+        if name == "handy_control" {
+            // Discovery is generated exclusively from the static action catalog;
+            // its example schemas contain objects named `id`, not runtime routes.
+            let static_catalog = arguments.get("action").and_then(Value::as_str) == Some("list");
+            let result = crate::agent_control::invoke(
+                &self.app,
+                &self.access,
+                &self.generation,
+                self.actor.clone(),
+                arguments,
+            )
+            .await?;
+            if !static_catalog && !crate::security::safe_agent_routes(&result) {
+                return Err(AppError::new(
+                    "UNSAFE_IDENTIFIER",
+                    "A saved identifier cannot be exposed to automation",
+                ));
+            }
+            return Ok(result);
+        }
         let compact = arguments.get("compact").map_or(Ok(false), |value| {
             value
                 .as_bool()
@@ -340,15 +360,8 @@ impl HandyMcp {
                     let request: LabRestoreApply = typed_input(arguments)?;
                     let result = self
                         .app
-                        .apply_lab_restore_with(request, |store, intent| {
-                            self.access.with_definition_edits(&self.generation, || {
-                                store.apply_desired_restore(intent).map_err(|_| {
-                                    AppError::new(
-                                        "LAB_REVIEW_CHANGED",
-                                        "The selected lab metadata could not be confirmed",
-                                    )
-                                })
-                            })
+                        .apply_lab_restore_with(request, |commit| {
+                            self.access.with_definition_edits(&self.generation, commit)
                         })
                         .await?;
                     typed_result(result)?
@@ -927,6 +940,7 @@ pub fn tools() -> Vec<Tool> {
         ("handy_lab_snapshot", "Export a lab's desired references and observed version evidence without raw paths or authority.", lab, true),
         ("handy_lab_restore_preview", "Preview exact metadata changes against available local inputs. Never launches services.", lab_restore_preview, true),
         ("handy_lab_restore_apply", "Apply exact lab selections without starting anything. Requires Allow definition edits.", lab_restore_apply, false),
+        ("handy_control", "Discover or invoke explicitly allowed desktop actions. Requires owner-enabled Full agent control; destructive actions require confirm=true.", json!({"type":"object","properties":{"action":{"type":"string"},"input":{"type":"object"},"confirm":{"type":"boolean"}},"required":["action","input"],"additionalProperties":false}), false),
         ("handy_endpoint_list", "List connections approved as read-only endpoints in the desktop.", empty.clone(), true),
         ("handy_endpoint_inspect", "Read the sanitized scope of one desktop-approved endpoint.", endpoint.clone(), true),
         ("handy_endpoint_observe", "Send one bounded HEAD request to an approved endpoint and report status and timing. Redirects are disallowed.", endpoint, true),
@@ -986,7 +1000,7 @@ impl ServerHandler for HandyMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("handy", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Handy must already be running. Read handy_snapshot first and after reconnect. Use stable requestId UUIDs for retries; track operation IDs. Disconnecting never releases services. Stop explicit activation IDs only. Definition preview and apply require desktop edit access. Applying never grants execution trust.")
+            .with_instructions("Handy must already be running. Read handy_snapshot first and after reconnect. Use stable requestId UUIDs for retries; track operation IDs. Disconnecting never releases services. Prefer exact activation IDs; owner-enabled Full agent control actions and confirmations are discoverable through handy_control list. Definition preview and apply require desktop edit access. Applying never grants execution trust.")
     }
 
     async fn list_tools(
