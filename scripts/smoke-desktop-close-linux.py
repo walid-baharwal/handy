@@ -90,7 +90,27 @@ def main():
                 application = wait_for("native Handy application", lambda: smoke["packaged_application"](desktop, app.pid))
                 return app, smoke["NativeUI"](application, args.xdotool), wait_for("visible window", visible)[0]
 
+            def status(connection):
+                result = subprocess.run([str(args.binary), "--connection", str(connection), "status", "--json"],
+                                        capture_output=True, text=True, timeout=15)
+                assert result.returncode == 0 and json.loads(result.stdout)["ok"], "Automation unavailable after close"
+                return json.loads(result.stdout)["sessionId"]
+
+            def open_tray(tray):
+                service, path = wait_for("native tray item", lambda: tray.items[-1] if tray.items else None)
+                gio, glib = smoke["Gio"], smoke["GLib"]
+                menu = tray.connection.call_sync(service, path, "org.freedesktop.DBus.Properties", "Get",
+                    glib.Variant("(ss)", ("org.kde.StatusNotifierItem", "Menu")), None, gio.DBusCallFlags.NONE, 3000, None).unpack()[0]
+                layout = tray.connection.call_sync(service, menu, "com.canonical.dbusmenu", "GetLayout",
+                    glib.Variant("(iias)", (0, -1, ["label"])), None, gio.DBusCallFlags.NONE, 3000, None).unpack()[1]
+                item = next(item for item in layout[2] if item[1].get("label") == "Open Handy")
+                tray.connection.call_sync(service, menu, "com.canonical.dbusmenu", "Event",
+                    glib.Variant("(isvu)", (item[0], "clicked", glib.Variant("s", ""), 0)), None, gio.DBusCallFlags.NONE, 3000, None)
+
             app, ui, window = launch()
+            connection = root / "data/app.handy.desktop/ipc/connection.json"
+            wait_for("automation initially off", lambda: ui.find(smoke["BUTTON_ROLE"], "Enable local automation"))
+            assert not connection.exists(), "Fresh profile unexpectedly enabled automation"
             service = root / "service.py"
             marker = root / "fixture.pid"
             service.write_text("import os, pathlib, time\n"
@@ -107,7 +127,8 @@ def main():
             ui.click("Apply changes")
             ui.click("Run stack")
             wait_for("owned service started", marker.exists)
-            managed_process = os.pidfd_open(int(marker.read_text()))
+            initial_pid = int(marker.read_text())
+            managed_process = os.pidfd_open(initial_pid)
             service_exit = select.poll()
             service_exit.register(managed_process, select.POLLIN)
             close_window(window)
@@ -117,21 +138,74 @@ def main():
             assert app.poll() is None, "Close stopped the Handy runtime"
             assert window in visible(), "Close hid the only Handy window without a tray host"
             assert not service_exit.poll(0), "Close stopped the managed service"
+            second = subprocess.run([str(args.binary)], capture_output=True, text=True, timeout=15)
+            assert second.returncode == 0, "Second invocation did not reopen the existing no-tray instance"
+            assert app.poll() is None and int(marker.read_text()) == initial_pid and not service_exit.poll(0), "Second invocation replaced the managed service"
+            assert window in visible(), "Second invocation did not restore the no-tray window"
+            assert not connection.exists(), "Relaunch unexpectedly enabled automation"
+            ui.click("Enable local automation")
+            wait_for("automation connection", connection.exists)
+            original_session = status(connection)
+            close_window(window)
+            assert app.poll() is None and window in visible() and not service_exit.poll(0)
+            second_with_access = subprocess.run([str(args.binary)], capture_output=True, text=True, timeout=15)
+            assert second_with_access.returncode == 0, "Second no-tray invocation failed with automation enabled"
+            assert window in visible() and int(marker.read_text()) == initial_pid and not service_exit.poll(0)
+            assert status(connection) == original_session
             ui.click("Handy app", role=smoke["Atspi"].Role.UNKNOWN)
             ui.click("Quit Handy")
             assert app.wait(timeout=15) == 0, "Explicit no-tray quit failed"
             assert service_exit.poll(5_000), "Explicit Quit left the managed service running"
-            print("No tray host: Close kept Handy recoverable and in-window Quit exited cleanly.")
+            print("No tray host: Close kept Handy recoverable, automation connected, and in-window Quit exited cleanly.")
+            os.close(managed_process)
+            managed_process = None
+            marker.unlink()
 
             tray = smoke["TrayHost"]()
-            app, _, window = launch()
+            app, ui, window = launch()
             wait_for("native tray registration", lambda: tray.items)
+            wait_for("automation restored", lambda: ui.find(smoke["BUTTON_ROLE"], "Disable access"))
+            wait_for("automation connection restored", connection.exists)
+            ui.click("Run stack")
+            wait_for("owned service restarted", marker.exists)
+            second_pid = int(marker.read_text())
+            managed_process = os.pidfd_open(second_pid)
+            initial_session = status(connection)
+            service_exit = select.poll()
+            service_exit.register(managed_process, select.POLLIN)
             close_window(window)
             wait_for("close-to-tray", lambda: window not in visible())
             assert app.poll() is None, "Close stopped Handy despite a live tray host"
+            assert not service_exit.poll(0), "Close stopped the managed service"
+            assert status(connection) == initial_session
+            assert window not in visible(), "CLI status unexpectedly raised the hidden window"
+            second = subprocess.run([str(args.binary)], capture_output=True, text=True, timeout=15)
+            assert second.returncode == 0, "Second invocation did not reopen the tray instance"
+            wait_for("second invocation reopened window", lambda: window in visible())
+            assert status(connection) == initial_session
+            close_window(window)
+            wait_for("second close-to-tray", lambda: window not in visible())
+            open_tray(tray)
+            wait_for("tray reopened window", lambda: window in visible())
+            assert status(connection) == initial_session
+            assert int(marker.read_text()) == second_pid and not service_exit.poll(0), "Reopen replaced the service"
+            ui.click("Disable access")
+            wait_for("automation disabled", lambda: ui.find(smoke["BUTTON_ROLE"], "Enable local automation"))
+            assert not connection.exists(), "Explicit disable left automation available"
+            close_window(window)
+            wait_for("closed without automation", lambda: window not in visible())
+            second_without_access = subprocess.run([str(args.binary)], capture_output=True, text=True, timeout=15)
+            assert second_without_access.returncode == 0, "Second invocation failed while automation was disabled"
+            wait_for("window reopened without automation", lambda: window in visible())
+            assert app.poll() is None and int(marker.read_text()) == second_pid and not service_exit.poll(0)
+            assert not connection.exists(), "Relaunch enabled automation unexpectedly"
+            ui.click("Enable local automation")
+            wait_for("automation re-enabled", connection.exists)
+            assert status(connection) == initial_session
             tray.quit()
             assert app.wait(timeout=15) == 0, "Tray Quit failed"
-            print("Confirmed tray host: Close hid the window and tray Quit exited cleanly.")
+            assert service_exit.poll(5_000), "Tray Quit left the managed service running"
+            print("Confirmed tray host: Close preserved service and automation; Open restored window; Quit exited cleanly.")
         finally:
             if managed_process is not None:
                 try:

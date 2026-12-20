@@ -34,12 +34,22 @@ async fn bridge_without_desktop_does_not_initialize_profile() {
 }
 
 #[tokio::test]
-async fn rotated_credentials_are_revoked_and_reopening_disables_access() {
+async fn rotated_credentials_are_revoked_and_reopening_issues_a_fresh_credential() {
     let profile = TempProfile::new();
     let app = HandyApplication::open(profile.0.clone()).unwrap();
     let endpoint = LocalEndpoint::start(app.clone(), &profile.0).unwrap();
     assert!(!endpoint.status().enabled);
     let connection_file = PathBuf::from(endpoint.set_enabled(true).unwrap().connection_file);
+    endpoint.set_definition_edits(true).unwrap();
+    let preference_file = profile.0.join("ipc/access.v1.json");
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(&preference_file).unwrap()).unwrap();
+    assert_eq!(
+        settings,
+        serde_json::json!({
+            "enabled":true, "definitionEdits":true, "fullAgentControl":false
+        })
+    );
     let old_credentials = profile.0.join("ipc/previous.json");
     fs::copy(&connection_file, &old_credentials).unwrap();
     assert!(connect(&connection_file).await.is_ok());
@@ -62,6 +72,9 @@ async fn rotated_credentials_are_revoked_and_reopening_disables_access() {
         assert!(socket_metadata.file_type().is_socket());
         assert_eq!(socket_metadata.mode() & 0o777, 0o600);
         assert_eq!(file_metadata.mode() & 0o077, 0);
+        let policy_metadata = fs::metadata(&preference_file).unwrap();
+        assert_eq!(policy_metadata.mode() & 0o077, 0);
+        assert_eq!(policy_metadata.uid(), directory_metadata.uid());
         assert_eq!(socket_metadata.uid(), directory_metadata.uid());
         assert_eq!(file_metadata.uid(), directory_metadata.uid());
     }
@@ -91,15 +104,115 @@ async fn rotated_credentials_are_revoked_and_reopening_disables_access() {
 
     // Restore only the connection file to model a desktop that exited before deleting it.
     fs::write(&connection_file, current_credentials).unwrap();
+    let crash_credentials = profile.0.join("ipc/before-reopen.json");
+    fs::copy(&connection_file, &crash_credentials).unwrap();
     let reopened = HandyApplication::open(profile.0.clone()).unwrap();
     let endpoint = LocalEndpoint::start(reopened.clone(), &profile.0).unwrap();
-    assert!(!endpoint.status().enabled);
-    assert!(!connection_file.exists());
+    assert!(endpoint.status().enabled && endpoint.status().definition_edits_enabled);
+    assert!(!endpoint.status().full_agent_control_enabled);
     assert!(connect(&old_credentials).await.is_err());
-    endpoint.set_enabled(true).unwrap();
+    assert!(connect(&crash_credentials).await.is_err());
+    assert!(
+        fs::read(&crash_credentials).unwrap() != fs::read(&connection_file).unwrap(),
+        "Reopen reused the stale connection descriptor"
+    );
     assert!(connect(&connection_file).await.is_ok());
+    endpoint.set_enabled(false).unwrap();
+    assert!(!connection_file.exists());
     drop(endpoint);
     reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn malformed_saved_policy_and_failed_credential_publication_leave_access_off() {
+    let profile = TempProfile::new();
+    let app = HandyApplication::open(profile.0.clone()).unwrap();
+    let endpoint = LocalEndpoint::start(app.clone(), &profile.0).unwrap();
+    let status = endpoint.set_enabled(true).unwrap();
+    let connection = PathBuf::from(status.connection_file);
+    drop(endpoint);
+    let preference_file = profile.0.join("ipc/access.v1.json");
+    fs::write(
+        &preference_file,
+        r#"{"enabled":true,"definitionEdits":true}"#,
+    )
+    .unwrap();
+    let endpoint = LocalEndpoint::start(app.clone(), &profile.0).unwrap();
+    let status = endpoint.status();
+    assert!(
+        !status.enabled && !status.definition_edits_enabled && !status.full_agent_control_enabled
+    );
+    assert!(endpoint.startup_warning().is_some());
+    assert!(!connection.exists());
+    fs::create_dir(&connection).unwrap();
+    assert!(endpoint.set_enabled(true).is_err());
+    assert!(!endpoint.status().enabled);
+    assert!(connect(&connection).await.is_err());
+    fs::remove_dir(&connection).unwrap();
+    drop(endpoint);
+    let endpoint = LocalEndpoint::start(app.clone(), &profile.0).unwrap();
+    assert!(!endpoint.status().enabled && !connection.exists());
+    drop(endpoint);
+    assert!(app.shutdown().await);
+}
+
+#[tokio::test]
+async fn a_failed_tier_downgrade_revokes_live_access_before_returning_an_error() {
+    let profile = TempProfile::new();
+    let app = HandyApplication::open(profile.0.clone()).unwrap();
+    let endpoint = LocalEndpoint::start(app.clone(), &profile.0).unwrap();
+    let connection = PathBuf::from(endpoint.set_enabled(true).unwrap().connection_file);
+    endpoint.set_full_agent_control(true).unwrap();
+    let saved = profile.0.join("ipc/access.v1.json");
+    fs::remove_file(&saved).unwrap();
+    fs::create_dir(&saved).unwrap();
+    assert!(endpoint.set_full_agent_control(false).is_err());
+    let status = endpoint.status();
+    assert!(
+        !status.enabled && !status.definition_edits_enabled && !status.full_agent_control_enabled
+    );
+    assert!(!connection.exists());
+    drop(endpoint);
+    let endpoint = LocalEndpoint::start(app.clone(), &profile.0).unwrap();
+    assert!(!endpoint.status().enabled && endpoint.startup_warning().is_some());
+    drop(endpoint);
+    assert!(app.shutdown().await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restored_policy_symlinks_and_public_files_are_ignored() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let profile = TempProfile::new();
+    let app = HandyApplication::open(profile.0.clone()).unwrap();
+    let endpoint = LocalEndpoint::start(app.clone(), &profile.0).unwrap();
+    let status = endpoint.set_enabled(true).unwrap();
+    drop(endpoint);
+    let saved = profile.0.join("ipc/access.v1.json");
+    fs::set_permissions(&saved, fs::Permissions::from_mode(0o644)).unwrap();
+    let endpoint = LocalEndpoint::start(app.clone(), &profile.0).unwrap();
+    assert!(!endpoint.status().enabled && endpoint.startup_warning().is_some());
+    drop(endpoint);
+
+    let other = profile.0.join("copied-policy.json");
+    fs::rename(&saved, &other).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&other, &saved).unwrap();
+    let endpoint = LocalEndpoint::start(app.clone(), &profile.0).unwrap();
+    assert!(!endpoint.status().enabled && endpoint.startup_warning().is_some());
+    assert!(!PathBuf::from(status.connection_file).exists());
+
+    // Previous fixed staging names in a restored profile cannot be followed on a fresh grant.
+    let unrelated = profile.0.join("unrelated.txt");
+    fs::write(&unrelated, "unchanged").unwrap();
+    symlink(&unrelated, profile.0.join("ipc/connection.tmp")).unwrap();
+    symlink(&unrelated, profile.0.join("ipc/access.v1.tmp")).unwrap();
+    assert!(endpoint.set_enabled(true).unwrap().enabled);
+    assert_eq!(fs::read_to_string(&unrelated).unwrap(), "unchanged");
+    assert!(fs::symlink_metadata(&saved).unwrap().is_file());
+    drop(endpoint);
+    assert!(app.shutdown().await);
 }
 
 #[cfg(unix)]

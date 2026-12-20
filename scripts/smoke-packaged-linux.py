@@ -414,7 +414,7 @@ def run(args):
                                                     lab / "0.starts", ui, application, text, wait_for)
         ui.click("Automation settings", role=Atspi.Role.UNKNOWN)
         ui.click("Allow definition edits", role=Atspi.Role.TOGGLE_BUTTON)
-        wait_for("definition edits enabled", lambda: "Allowed until restart" in text(application))
+        wait_for("definition edits enabled", lambda: ui.find(Atspi.Role.TOGGLE_BUTTON, "Allow definition edits").get_state_set().contains(Atspi.StateType.CHECKED))
         ui.click("02 Recipes")
         ui.click("New recipe")
         ui.fill("Group name", "Unsaved desktop draft")
@@ -557,6 +557,11 @@ def run(args):
         (evidence / "cli-logs.json").write_text(json.dumps(cli_logs, indent=2) + "\n")
         (evidence / "log-pages.json").write_text(json.dumps(pages, indent=2) + "\n")
         report["checks"].append("Bounded log cursors advanced and inherited fixture secret was absent from UI and MCP logs")
+        old_connection = json.loads(connection_file.read_text())
+        stale_file = root / "stale-connection.json"
+        stale_fd = os.open(stale_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(stale_fd, "w") as f:
+            json.dump(old_connection, f)
         client.close()
         client = None
         tray.quit()
@@ -565,8 +570,18 @@ def run(args):
         app = subprocess.Popen([str(args.binary)], stdout=native_log, stderr=native_log)
         application = wait_for("reopened packaged UI", lambda: packaged_application(desktop, app.pid))
         ui = NativeUI(application, args.xdotool)
-        ui.click("Enable local automation")
+        wait_for("automation restored", lambda: ui.find(BUTTON_ROLE, "Disable access"))
         wait_for("reopened automation enabled", connection_file.exists)
+        fresh_connection = json.loads(connection_file.read_text())
+        assert fresh_connection["token"] != old_connection["token"], "Restart reused an automation credential"
+        stale = subprocess.run([str(args.binary), "--connection", str(stale_file), "status", "--json"], capture_output=True, text=True, timeout=15)
+        stale_file.unlink()
+        expected_stale_code = ("MCP_ACCESS_DENIED" if fresh_connection["endpoint"] == old_connection["endpoint"] else "HANDY_UNAVAILABLE")
+        assert stale.returncode == 3 and json.loads(stale.stdout)["error"]["code"] == expected_stale_code, "Old automation connection was not rejected as expected"
+        ui.click("Automation settings", role=Atspi.Role.UNKNOWN)
+        wait_for("manual edits restored", lambda: ui.find(Atspi.Role.TOGGLE_BUTTON, "Allow definition edits").get_state_set().contains(Atspi.StateType.CHECKED))
+        assert not ui.find(Atspi.Role.TOGGLE_BUTTON, "Full agent control").get_state_set().contains(Atspi.StateType.CHECKED)
+        report["checks"].append("Restart restored ordinary and manual-edit access with a fresh credential; old credential was rejected")
         client = McpClient(args.binary, connection_file, native_log)
         reopened = client.tool("handy_snapshot")
         assert reopened["config"] == both["config"]
@@ -589,6 +604,8 @@ def run(args):
         app = subprocess.Popen([str(args.binary)], env=recipient_env, stdout=native_log, stderr=native_log)
         application = wait_for("fresh recipient packaged UI", lambda: packaged_application(desktop, app.pid))
         ui = NativeUI(application, args.xdotool)
+        wait_for("fresh profile has automation disabled", lambda: ui.find(BUTTON_ROLE, "Enable local automation"))
+        assert not connection_file.exists(), "Fresh profile inherited automation access"
         ui.click("Enable local automation")
         wait_for("recipient automation enabled", connection_file.exists)
         client = McpClient(args.binary, connection_file, native_log)
@@ -601,7 +618,7 @@ def run(args):
         assert denied["error"]["code"] == "DEFINITION_EDITS_DISABLED", denied
         ui.click("Automation settings", role=Atspi.Role.UNKNOWN)
         ui.click("Allow definition edits", role=Atspi.Role.TOGGLE_BUTTON)
-        wait_for("recipient edit access enabled", lambda: "Allowed until restart" in text(application))
+        wait_for("recipient edit access enabled", lambda: ui.find(Atspi.Role.TOGGLE_BUTTON, "Allow definition edits").get_state_set().contains(Atspi.StateType.CHECKED))
         preview = cli(*input_args)
         review = preview["data"]
         assert review["additions"] and not review["reused"] and review["missingBindings"]
@@ -652,6 +669,7 @@ def run(args):
         unconfirmed = subprocess.run(quit_command, input="{}", capture_output=True, text=True, timeout=20)
         assert unconfirmed.returncode == 2 and json.loads(unconfirmed.stdout)["error"]["code"] == "CONTROL_CONFIRMATION_REQUIRED", unconfirmed.stdout
         assert app.poll() is None, "Unconfirmed quit stopped the desktop"
+        recipient_credential = json.loads(connection_file.read_text())["token"]
         quit_result = subprocess.run(quit_command + ["--confirm"], input="{}", capture_output=True, text=True, timeout=20)
         quit_response = json.loads(quit_result.stdout)
         assert ((quit_result.returncode == 0 and quit_response.get("data", {}).get("accepted") is True)
@@ -659,6 +677,30 @@ def run(args):
         assert app.wait(timeout=15) == 0
         assert not connection_file.exists(), "Quit left the automation connection file behind"
         report["checks"].append("Confirmed owner-granted CLI quit exited the isolated desktop cleanly")
+        app = subprocess.Popen([str(args.binary)], env=recipient_env, stdout=native_log, stderr=native_log)
+        application = wait_for("recipient reopened", lambda: packaged_application(desktop, app.pid))
+        ui = NativeUI(application, args.xdotool)
+        wait_for("recipient automation restored", lambda: ui.find(BUTTON_ROLE, "Disable access"))
+        wait_for("recipient fresh credential", connection_file.exists)
+        assert json.loads(connection_file.read_text())["token"] != recipient_credential
+        ui.click("Automation settings", role=Atspi.Role.UNKNOWN)
+        wait_for("full control restored", lambda: ui.find(Atspi.Role.TOGGLE_BUTTON, "Full agent control").get_state_set().contains(Atspi.StateType.CHECKED))
+        ui.click("Full agent control", role=Atspi.Role.TOGGLE_BUTTON)
+        wait_for("restored full grant disabled", lambda: not ui.find(Atspi.Role.TOGGLE_BUTTON, "Full agent control").get_state_set().contains(Atspi.StateType.CHECKED))
+        wait_for("manual edit grant remains", lambda: ui.find(Atspi.Role.TOGGLE_BUTTON, "Allow definition edits").get_state_set().contains(Atspi.StateType.CHECKED))
+        ui.click("Disable access")
+        wait_for("automation explicitly disabled", lambda: ui.find(BUTTON_ROLE, "Enable local automation"))
+        assert not connection_file.exists()
+        tray.quit()
+        assert app.wait(timeout=15) == 0
+        app = subprocess.Popen([str(args.binary)], env=recipient_env, stdout=native_log, stderr=native_log)
+        application = wait_for("disabled recipient reopened", lambda: packaged_application(desktop, app.pid))
+        ui = NativeUI(application, args.xdotool)
+        wait_for("disabled automation persists", lambda: ui.find(BUTTON_ROLE, "Enable local automation"))
+        assert not connection_file.exists()
+        tray.quit()
+        assert app.wait(timeout=15) == 0
+        report["checks"].append("Full and manual grants survived same-profile restart; explicit disable survived restart without cross-profile inheritance")
         report["passed"] = True
     except Exception:
         if "application" in locals():
@@ -668,6 +710,8 @@ def run(args):
                            stderr=native_log)
         raise
     finally:
+        if "stale_file" in locals():
+            stale_file.unlink(missing_ok=True)
         if app and app.poll() is None:
             try:
                 if client is None:

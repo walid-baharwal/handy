@@ -66,6 +66,198 @@ pub mod security;
 #[cfg(feature = "core")]
 mod store;
 
+#[cfg(any(feature = "desktop", all(test, feature = "core")))]
+mod desktop_automation {
+    use crate::events::Changes;
+    use crate::ipc::{ConnectionStatus, LocalEndpoint};
+    use std::sync::Mutex;
+
+    pub(super) struct AutomationLifecycle(Mutex<AutomationState>);
+
+    struct AutomationState {
+        quitting: bool,
+        startup_warning: Option<String>,
+    }
+
+    impl AutomationLifecycle {
+        pub(super) fn new(startup_warning: Option<&str>) -> Self {
+            Self(Mutex::new(AutomationState {
+                quitting: false,
+                startup_warning: startup_warning.map(str::to_owned),
+            }))
+        }
+
+        pub(super) fn update(
+            &self,
+            changes: &Changes,
+            change: impl FnOnce() -> Result<ConnectionStatus, String>,
+        ) -> Result<ConnectionStatus, String> {
+            let mut state = self.0.lock().unwrap();
+            if state.quitting {
+                return Err(
+                    "Wait for Handy to finish quitting before changing automation access".into(),
+                );
+            }
+            let result = change();
+            if result.is_ok() {
+                state.startup_warning = None;
+            }
+            // A failed preference write can still revoke the live credential.
+            changes.notify();
+            result
+        }
+
+        pub(super) fn begin_shutdown(
+            &self,
+            endpoint: &LocalEndpoint,
+            changes: &Changes,
+        ) -> Option<Result<ConnectionStatus, String>> {
+            let mut state = self.0.lock().unwrap();
+            if state.quitting {
+                return None;
+            }
+            state.quitting = true;
+            let status = endpoint.revoke_for_shutdown();
+            if let Err(error) = &status {
+                state.startup_warning = Some(error.clone());
+            }
+            changes.notify();
+            Some(status)
+        }
+
+        pub(super) fn is_quitting(&self) -> bool {
+            self.0.lock().unwrap().quitting
+        }
+
+        pub(super) fn cancel_shutdown(&self) {
+            self.0.lock().unwrap().quitting = false;
+        }
+
+        pub(super) fn startup_warning(&self) -> Option<String> {
+            self.0.lock().unwrap().startup_warning.clone()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::application::HandyApplication;
+        use std::path::Path;
+        use uuid::Uuid;
+
+        #[tokio::test]
+        async fn desktop_quit_revokes_live_access_but_restores_selected_tiers_on_reopen() {
+            let profile = std::env::temp_dir().join(format!("h-{}", Uuid::new_v4().simple()));
+            let core = HandyApplication::open(profile.clone()).unwrap();
+            let endpoint = LocalEndpoint::start(core.clone(), &profile).unwrap();
+            let lifecycle = AutomationLifecycle::new(None);
+            assert!(!endpoint.status().enabled);
+            let status = lifecycle
+                .update(&core.changes, || endpoint.set_enabled(true))
+                .unwrap();
+            let path = status.connection_file;
+            let previous = std::fs::read(&path).unwrap();
+            lifecycle
+                .update(&core.changes, || endpoint.set_definition_edits(true))
+                .unwrap();
+            lifecycle
+                .update(&core.changes, || endpoint.set_full_agent_control(true))
+                .unwrap();
+
+            let revoked = lifecycle
+                .begin_shutdown(&endpoint, &core.changes)
+                .unwrap()
+                .unwrap();
+            assert!(!revoked.enabled);
+            assert!(!Path::new(&path).exists());
+            assert!(lifecycle.begin_shutdown(&endpoint, &core.changes).is_none());
+            assert!(lifecycle
+                .update(&core.changes, || panic!("quit should block access edits"))
+                .is_err());
+            drop(endpoint);
+            crate::core_tests::shutdown_owner(core, &profile).await;
+
+            let core = HandyApplication::open(profile.clone()).unwrap();
+            let endpoint = LocalEndpoint::start(core.clone(), &profile).unwrap();
+            let restored = endpoint.status();
+            assert!(
+                restored.enabled
+                    && restored.definition_edits_enabled
+                    && restored.full_agent_control_enabled
+            );
+            assert!(
+                std::fs::read(&path).unwrap() != previous,
+                "reopen must issue a fresh connection"
+            );
+            drop(endpoint);
+            crate::core_tests::close_profile(core, &profile).await;
+        }
+
+        #[tokio::test]
+        async fn legacy_live_connection_without_a_saved_choice_does_not_restore_access() {
+            let profile = std::env::temp_dir().join(format!("h-{}", Uuid::new_v4().simple()));
+            let core = HandyApplication::open(profile.clone()).unwrap();
+            let ipc = profile.join("ipc");
+            std::fs::create_dir_all(&ipc).unwrap();
+            let old_connection = ipc.join("connection.json");
+            crate::store::write_private_json(&old_connection, &serde_json::json!({
+                "endpoint": "legacy-fixture", "token": "synthetic-old-token", "runtimeSessionId": "legacy-session",
+            })).unwrap();
+
+            assert!(
+                HandyApplication::open(profile.clone()).is_err(),
+                "profile lock must survive the migration"
+            );
+            let endpoint = LocalEndpoint::start(core.clone(), &profile).unwrap();
+            let status = endpoint.status();
+            assert!(
+                !status.enabled
+                    && !status.definition_edits_enabled
+                    && !status.full_agent_control_enabled
+            );
+            assert!(!old_connection.exists());
+            drop(endpoint);
+            crate::core_tests::close_profile(core, &profile).await;
+        }
+
+        #[tokio::test]
+        async fn failed_automation_update_notifies_and_success_clears_startup_warning() {
+            let profile = std::env::temp_dir().join(format!("h-{}", Uuid::new_v4().simple()));
+            let core = HandyApplication::open(profile.clone()).unwrap();
+            let endpoint = LocalEndpoint::start(core.clone(), &profile).unwrap();
+            let lifecycle = AutomationLifecycle::new(Some("Automation could not be restored"));
+            let before = core.changes.current().revision;
+            assert!(lifecycle
+                .update(&core.changes, || Err(
+                    "simulated preference write error".into()
+                ))
+                .is_err());
+            assert!(core.changes.current().revision > before);
+            assert!(lifecycle.startup_warning().is_some());
+            lifecycle
+                .update(&core.changes, || endpoint.set_enabled(true))
+                .unwrap();
+            assert!(lifecycle.startup_warning().is_none());
+            lifecycle
+                .begin_shutdown(&endpoint, &core.changes)
+                .unwrap()
+                .unwrap();
+            assert!(lifecycle.is_quitting());
+            lifecycle.cancel_shutdown();
+            assert!(!lifecycle.is_quitting());
+            assert!(!endpoint.status().enabled);
+            assert!(
+                lifecycle
+                    .update(&core.changes, || endpoint.set_enabled(true))
+                    .unwrap()
+                    .enabled
+            );
+            drop(endpoint);
+            crate::core_tests::close_profile(core, &profile).await;
+        }
+    }
+}
+
 #[cfg(feature = "desktop")]
 mod desktop {
     use crate::application::LabProcessBindingRequest;
@@ -131,7 +323,7 @@ mod desktop {
     struct AppState {
         core: Arc<HandyApplication>,
         endpoint: LocalEndpoint,
-        quitting: AtomicBool,
+        automation: super::desktop_automation::AutomationLifecycle,
         shutdown_complete: AtomicBool,
     }
 
@@ -141,7 +333,15 @@ mod desktop {
         state: State<'_, AppState>,
     ) -> Result<serde_json::Value, AppError> {
         let lab_id = lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID);
-        let (snapshot, executions) = state.core.compact_desktop_snapshot_for_lab(lab_id)?;
+        let (mut snapshot, executions) = state.core.compact_desktop_snapshot_for_lab(lab_id)?;
+        if let Some(warning) = state.automation.startup_warning() {
+            if let Some(existing) = &mut snapshot.startup_warning {
+                existing.push('\n');
+                existing.push_str(&warning);
+            } else {
+                snapshot.startup_warning = Some(warning);
+            }
+        }
         let mut snapshot = serde_json::to_value(snapshot).unwrap();
         snapshot["mcp"] = serde_json::to_value(state.endpoint.status()).unwrap();
         snapshot["desktopExecutions"] = serde_json::to_value(executions).unwrap();
@@ -184,9 +384,9 @@ mod desktop {
         enabled: bool,
         state: State<'_, AppState>,
     ) -> Result<ConnectionStatus, String> {
-        let status = state.endpoint.set_enabled(enabled);
-        state.core.changes.notify();
-        status
+        state
+            .automation
+            .update(&state.core.changes, || state.endpoint.set_enabled(enabled))
     }
 
     #[tauri::command]
@@ -194,9 +394,9 @@ mod desktop {
         enabled: bool,
         state: State<'_, AppState>,
     ) -> Result<ConnectionStatus, String> {
-        let status = state.endpoint.set_definition_edits(enabled)?;
-        state.core.changes.notify();
-        Ok(status)
+        state.automation.update(&state.core.changes, || {
+            state.endpoint.set_definition_edits(enabled)
+        })
     }
 
     #[tauri::command]
@@ -204,9 +404,9 @@ mod desktop {
         enabled: bool,
         state: State<'_, AppState>,
     ) -> Result<ConnectionStatus, String> {
-        let status = state.endpoint.set_full_agent_control(enabled)?;
-        state.core.changes.notify();
-        Ok(status)
+        state.automation.update(&state.core.changes, || {
+            state.endpoint.set_full_agent_control(enabled)
+        })
     }
 
     #[tauri::command]
@@ -953,7 +1153,7 @@ mod desktop {
 
         const TRAY: &str = "org.kde.StatusNotifierWatcher";
         let finish = move |has_host| {
-            if window.state::<AppState>().quitting.load(Ordering::SeqCst) {
+            if window.state::<AppState>().automation.is_quitting() {
                 return;
             }
             if has_host && window.app_handle().tray_by_id("handy").is_some() {
@@ -1002,10 +1202,16 @@ mod desktop {
 
     fn begin_quit(app: &AppHandle) {
         let state = app.state::<AppState>();
-        if state.quitting.swap(true, Ordering::SeqCst) {
+        let Some(revocation) = state
+            .automation
+            .begin_shutdown(&state.endpoint, &state.core.changes)
+        else {
             return;
+        };
+        if let Err(error) = revocation {
+            // The accepted token was revoked even when unlinking the file failed.
+            eprintln!("Handy local automation cleanup: {error}");
         }
-        let _ = state.endpoint.set_enabled(false);
         let core = state.core.clone();
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -1015,12 +1221,10 @@ mod desktop {
                     .store(true, Ordering::SeqCst);
                 app.exit(0);
             } else {
-                app.state::<AppState>()
-                    .quitting
-                    .store(false, Ordering::SeqCst);
+                app.state::<AppState>().automation.cancel_shutdown();
                 show_main(&app);
                 app.dialog()
-                    .message("One or more managed services still need cleanup. Check the Console in each lab, release any remaining activations, then try Quit again.")
+                    .message("One or more managed services still need cleanup. Check the Console in each lab, release any remaining activations, then try Quit again. Local automation is paused for this session until you enable it again.")
                     .title("Handy could not quit")
                     .kind(MessageDialogKind::Error)
                     .show(|_| {});
@@ -1030,17 +1234,54 @@ mod desktop {
 
     #[cfg_attr(mobile, tauri::mobile_entry_point)]
     pub fn run() {
+        let context = tauri::generate_context!();
+        let Some(directory) = dirs::data_dir().map(|base| base.join(&context.config().identifier))
+        else {
+            eprintln!("Could not locate Handy's application data directory");
+            std::process::exit(1);
+        };
+        let owner = match crate::ipc::InstanceGuard::acquire(&directory) {
+            Ok(owner) => owner,
+            Err(error) if error == crate::ipc::ALREADY_RUNNING => {
+                let reopened = tauri::async_runtime::block_on(
+                    crate::ipc::activate_running_profile(&directory),
+                );
+                if reopened.is_ok() {
+                    return;
+                }
+                // The old desktop might have finished quitting while activation was retried.
+                match crate::ipc::InstanceGuard::acquire(&directory) {
+                    Ok(owner) => owner,
+                    Err(_) => {
+                        eprintln!("{}", reopened.unwrap_err());
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("Could not open Handy's application data: {error}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(error) = fix_path_env::fix() {
+            eprintln!("Could not load the user's shell PATH: {error}");
+        }
         tauri::Builder::default()
             .plugin(tauri_plugin_dialog::init())
-            .setup(|app| {
-                let directory = app.path().app_data_dir()?;
+            .setup(move |app| {
                 let (quit_sender, mut agent_quits) = tokio::sync::mpsc::channel(1);
+                let (activate_sender, mut activations) = tokio::sync::mpsc::channel(1);
                 let (core, endpoint) = tauri::async_runtime::block_on(async {
-                    let core = HandyApplication::open(directory.clone())?;
-                    let endpoint = LocalEndpoint::start_with_agent_quit(
+                    let core = HandyApplication::open_with_owner(
+                        directory.clone(),
+                        Arc::new(crate::security::Environment::capture()),
+                        owner,
+                    )?;
+                    let endpoint = LocalEndpoint::start_with_desktop_controls(
                         core.clone(),
                         &directory,
                         Some(quit_sender),
+                        Some(activate_sender),
                     )?;
                     Ok::<_, String>((core, endpoint))
                 })
@@ -1070,16 +1311,26 @@ mod desktop {
                         monitor.reconcile().await;
                     }
                 });
+                let automation =
+                    super::desktop_automation::AutomationLifecycle::new(endpoint.startup_warning());
                 app.manage(AppState {
                     core,
                     endpoint,
-                    quitting: AtomicBool::new(false),
+                    automation,
                     shutdown_complete: AtomicBool::new(false),
                 });
                 let quit_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     while agent_quits.recv().await.is_some() {
                         begin_quit(&quit_app);
+                    }
+                });
+                let activate_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    while activations.recv().await.is_some() {
+                        if !activate_app.state::<AppState>().automation.is_quitting() {
+                            show_main(&activate_app);
+                        }
                     }
                 });
                 let open = MenuItem::with_id(app, "open", "Open Handy", true, None::<&str>)?;
@@ -1196,9 +1447,19 @@ mod desktop {
                 stop_activation,
                 clear_logs
             ])
-            .build(tauri::generate_context!())
+            .build(context)
             .expect("error while building Handy")
             .run(|app, event| {
+                #[cfg(target_os = "macos")]
+                if let tauri::RunEvent::Reopen { .. } = event {
+                    if app
+                        .try_state::<AppState>()
+                        .is_some_and(|state| !state.automation.is_quitting())
+                    {
+                        show_main(app);
+                    }
+                    return;
+                }
                 if let tauri::RunEvent::ExitRequested { api, .. } = event {
                     if !app
                         .state::<AppState>()
