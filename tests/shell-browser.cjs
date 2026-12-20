@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const { mkdir } = require("node:fs/promises");
 const { join } = require("node:path");
 const { chromium } = require(process.env.HANDY_PLAYWRIGHT ?? "playwright");
+const { version } = require("../package.json");
 
 const url = process.env.HANDY_UI_URL ?? "http://127.0.0.1:4181/";
 const screenshots = process.env.HANDY_BROWSER_SCREENSHOTS;
@@ -78,6 +79,11 @@ async function checkShell() {
     for (const [width, height] of [[880, 600], [1180, 760]]) {
       await page.setViewportSize({ width, height });
       await page.goto(url);
+      if (width >= 1180) {
+        const status = page.locator(".sidebar-foot");
+        await status.waitFor({ state: "visible" });
+        assert.equal(await status.locator("b").textContent(), `v${version}`);
+      }
       const environment = page.getByRole("group", { name: "Run environment controls" });
       const lab = environment.getByRole("combobox", { name: "Run environment", exact: true });
       await lab.selectOption("fixture");

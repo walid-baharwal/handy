@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { bytesFromMiB, formatBytes, formatCpu, MIB, wholeNumber } from "../src/lib/resources.ts";
 import {
@@ -11,6 +12,22 @@ import {
   mergeLogs,
 } from "../src/lib/runtime.ts";
 import type { Activation, LogEntry, RuntimeEntry } from "../src/types.ts";
+
+test("frontend, Cargo, and Tauri agree on the package version", () => {
+  const packageVersion = JSON.parse(
+    readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+  ).version;
+  const cargoManifest = readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8");
+  const cargoPackage = cargoManifest.split(/^\[package\]$/m)[1]?.split(/^\[/m)[0];
+  const cargoVersion = cargoPackage?.match(/^version\s*=\s*"([^"]+)"\s*$/m)?.[1];
+  const tauriVersion = JSON.parse(
+    readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"),
+  ).version;
+
+  assert.equal(typeof packageVersion, "string");
+  assert.equal(cargoVersion, packageVersion, "Cargo version");
+  assert.equal(tauriVersion, packageVersion, "Tauri version");
+});
 
 function log(sequence: number, text: string): LogEntry {
   return {
