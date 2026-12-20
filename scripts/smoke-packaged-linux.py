@@ -117,7 +117,7 @@ class NativeUI:
                     if not matches:
                         continue
                     if ("EditableText" in node.get_interfaces()
-                            or (node.get_role() in (Atspi.Role.ENTRY, Atspi.Role.TEXT)
+                            or (node.get_role() in (Atspi.Role.ENTRY, Atspi.Role.TEXT, Atspi.Role.EMBEDDED)
                                 and node.get_state_set().contains(Atspi.StateType.EDITABLE))):
                         entries.append(node)
                 except GLib.Error:
