@@ -2,7 +2,7 @@
 
 [Roadmap](../DEVELOPMENT_PLAN.md) · [Historical package test](../packaged-mcp-smoke.md) · [CI workflow](../../.github/workflows/ci.yml)
 
-Use this guide at each checkpoint. Run automated verification in PR CI rather than duplicating local tests, builds or smokes. Track failures and repair them through focused follow-up PRs.
+Use this guide locally before publishing a batch. Start from disposable profiles and keep fixtures, credentials and private evidence out of Git. Make focused commits on the local branch as repairs land. Run the affected checks after each repair and the complete local suite on the integrated candidate.
 
 ## Local prerequisites
 
@@ -15,7 +15,7 @@ Run from the repository root. Check the [development instructions](../../README.
 
 ## Common checks
 
-These commands describe the check coverage; run them through PR CI rather than duplicating them locally. The formatting command checks without rewriting. A missing tool is a setup failure, distinct from a test failure.
+Run these commands from the repository root. The formatting command checks without rewriting. A missing tool is a setup failure, distinct from a test failure.
 
 ```sh
 git status --short --branch
@@ -42,9 +42,10 @@ Include new tests in the commands CI actually runs. Currently `test:frontend` na
 ## Merge and resume
 
 - [ ] Check the real remote, working tree and branch. Fetch current `origin/main` once implementation begins. Compare the base tree and feature delta. Integrate new upstream code only when needed. Preserve existing checkpoints and unrelated edits. Never replace the branch with stale local `main`.
-- [ ] Commit changes in coherent units and verify the diff contains intended files and sanitized evidence. Run checks in PR CI rather than duplicating local builds or tests. Resolve material findings through focused follow-up work.
+- [ ] Commit locally in coherent units. Verify the diff contains intended files and sanitized evidence. Reproduce and fix regressions before publishing. Preserve the first failing result and subsequent passing evidence.
+- [ ] Verify the final tree using the common checks, extracted RPM, desktop, CLI, MCP and disposable connected-lab cases. Record blockers separately. Never substitute a simulated engine result for live validation. Hold the push if required local checks are failing or blocked.
 - [ ] Push the feature branch and open or update its PR against `main`. State the behavior, known validation, migrations and rollback limits. Link the relevant phase and check the remote head SHA. PR CI covers Ubuntu, Windows, Intel macOS and Apple Silicon; report pending or failed checks accurately.
-- [ ] Merge with a merge commit as soon as GitHub permits, without waiting for optional PR CI and without bypassing required protections. Reconfirm the exact head before merging. Track main CI independently; investigate failures and repair them through a focused PR without blocking the next increment.
+- [ ] Publish all validated commits in one push and one PR. Reconfirm the exact head before merging and respect repository protections. Keep later fixes together for local verification instead of opening one PR per failure.
 - [ ] Update the roadmap handoff at each checkpoint. Record branch and tested SHA, cases passed/failed/unrun, evidence paths, PR, merge SHA, CI link, blocker and next unchecked item. Leave private values out. If interrupted after a push or merge, check GitHub before repeating anything.
 
 ## Recovery rules
