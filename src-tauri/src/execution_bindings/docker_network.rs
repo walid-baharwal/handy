@@ -85,7 +85,7 @@ pub fn valid_alias(alias: &str) -> bool {
         && bytes
             .iter()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
-        && !matches!(alias, "localhost" | "host" | "gateway" | "none")
+        && !matches!(alias, "localhost" | "host" | "none")
 }
 
 pub fn valid_peer_settings(peers: &[PeerSetting]) -> bool {
