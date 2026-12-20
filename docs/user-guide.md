@@ -40,10 +40,20 @@ Use **Recipes → Export recipe** to share definitions and **Import recipe** to 
 - Use **Search session logs** to find text in the retained output for the selected lab and service filter. Select **Copy** to copy the matching lines currently loaded in Console, including any older pages you loaded.
 - Handy retains up to **32 MiB of log entries across the current desktop session**, evicting the oldest entries first. Quit ends that in-memory session. Use **Clear lab logs** to clear the selected lab's retained entries, or copy the loaded lines first if you need them later.
 
+## Manage agent access
+
+Choose **Enable local automation** to let local CLI and MCP clients use the running desktop. **Automation settings** contains **Allow definition edits** and **Full agent control**. Full control grants definition editing and access to the listed desktop actions, including potentially destructive operations. Enable it only for agents you trust and turn it off when the task finishes.
+
+Your choices stay on across restarts. **Rotate access** replaces the credential and makes agents reconnect with the same grants. **Disable access** revokes automation and clears both grants. See [agent control](agent-control.md#access) for the permission levels and action confirmation rules.
+
 ## Close or quit safely
 
-On Linux, closing the window hides Handy when a system tray is available. Use the tray's **Open Handy** item to bring it back. With no available tray, Handy asks the desktop to minimize the window. Return to it from the desktop overview or task switcher. Closing the window leaves managed services running.
+Closing the window with **×** keeps Handy running, along with its services and any enabled automation. On Linux, closing hides Handy when a system tray is available. Use the tray's **Open Handy** item to bring it back. With no available tray, Handy asks the desktop to minimize the window. Return to it from the taskbar, desktop overview, or task switcher.
 
-When you want to stop the runtime, open **Handy app → Quit Handy** inside Handy, or use **Quit Handy** in the tray menu. Handy disables local automation and releases managed services across all labs before exiting. If cleanup needs attention, Handy brings its window forward and shows an error. Open **Console** and **Runtime activity** in the affected lab, address the remaining activation or cleanup, then try **Quit Handy** again. Externally started services stay running.
+On Fedora, selecting **Handy** again from Activities search or the application launcher opens the existing window, whether it was hidden or minimized. The same Handy runtime keeps its services and connections. This works with automation off.
+
+When you want to stop the runtime, open **Handy app → Quit Handy** inside Handy, or use **Quit Handy** in the tray menu. Handy closes the current automation connection and releases managed services across all labs before exiting. Saved automation grants remain in effect when you reopen Handy, with fresh credentials. Externally started services stay running.
+
+If cleanup needs attention, Handy brings its window forward and shows an error. Open **Console** and **Runtime activity** in the affected lab, address the remaining activation or cleanup, then try **Quit Handy** again. If you need agents during recovery, choose **Enable local automation** to resume the paused connection with the saved grants.
 
 Wait for Handy to exit before copying its profile or upgrading. See [backups and upgrading](../README.md#backups-and-upgrading).

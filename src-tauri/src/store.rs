@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Sidecar receipts contain IDs and outcomes only, never execution environments or shell text.
+#[cfg(test)]
 pub fn write_private_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
     replace_private_json(path, value).map_err(|error| error.message)
 }
@@ -21,17 +22,25 @@ pub(crate) fn write_selected_json(
     if !path.is_absolute() || path.file_name().is_none() {
         return Err("Choose an absolute path to a file".into());
     }
-    let temporary = path.with_file_name(format!(".handy-export-{}.tmp", uuid::Uuid::new_v4()));
+    replace_private_json_unique(path, value).map_err(|error| error.message)
+}
+
+/// Stage an independent owner-private file before replacing the destination.
+pub(crate) fn replace_private_json_unique(
+    path: &Path,
+    value: &impl serde::Serialize,
+) -> Result<(), PrivateWriteError> {
+    let temporary = path.with_file_name(format!(".handy-write-{}.tmp", uuid::Uuid::new_v4()));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
-    let file = open_private(&temporary, options).map_err(|error| error.message)?;
+    let file = open_private(&temporary, options)?;
     let result = write_then_replace(file, &temporary, path, |file| {
         serde_json::to_writer(file, value)
     });
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
-    result.map_err(|error| error.message)
+    result
 }
 
 pub(crate) struct PrivateWriteError {

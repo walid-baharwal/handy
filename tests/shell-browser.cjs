@@ -14,15 +14,20 @@ function installFixture() {
   const sessionId = "fixture-shell";
   const actor = { kind: "ui", sessionId };
   const target = { kind: "command", id: serviceId };
-  let automation = false;
-  let edits = false;
-  let fullControl = false;
+  const stored = JSON.parse(sessionStorage.getItem("handyFixtureAutomation") ?? "{}");
+  let automation = stored.automation ?? false;
+  let edits = stored.edits ?? false;
+  let fullControl = stored.fullControl ?? false;
   const automationStatus = () => ({
     enabled: automation,
     connectionFile: "/tmp/fixture/connection.json",
     definitionEditsEnabled: edits || fullControl,
     fullAgentControlEnabled: fullControl,
   });
+  const saveAutomation = () => {
+    sessionStorage.setItem("handyFixtureAutomation", JSON.stringify({ automation, edits, fullControl }));
+    return automationStatus();
+  };
   window.shellFixtureRequests = [];
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   window.__TAURI_INTERNALS__ = {
@@ -65,15 +70,17 @@ function installFixture() {
           };
         case "set_mcp_access":
           automation = args.enabled;
-          fullControl = false;
-          if (!automation) edits = false;
-          return automationStatus();
+          if (!automation) {
+            edits = false;
+            fullControl = false;
+          }
+          return saveAutomation();
         case "set_definition_edits":
           edits = args.enabled;
-          return automationStatus();
+          return saveAutomation();
         case "set_full_agent_control":
           fullControl = args.enabled;
-          return automationStatus();
+          return saveAutomation();
         default:
           throw Error(`Unhandled fixture command: ${command}`);
       }
@@ -187,6 +194,13 @@ async function checkShell() {
       await tab(/Resources/).waitFor();
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
     }
+    const handyApp = page.getByText("Handy app", { exact: true });
+    await handyApp.click();
+    await button("Quit Handy").waitFor();
+    await page.getByText(/Closing the window keeps services and enabled automation running/).waitFor();
+    await page.getByText(/Reopen Handy from the app launcher/).waitFor();
+    await page.getByText(/Quit stops managed services across all labs and exits/).waitFor();
+    await handyApp.click();
     await page.getByText("Automation settings", { exact: true }).click();
     const full = page.getByRole("switch", { name: "Full agent control", exact: true });
     const edits = page.getByRole("switch", { name: "Allow definition edits", exact: true });
@@ -204,6 +218,7 @@ async function checkShell() {
     assert.match(warning, /all connected agents/i);
     assert.match(warning, /approve/i);
     assert.match(warning, /cleanup/i);
+    assert.match(warning, /stays on across restarts/i);
     await full.click();
     await page.waitForFunction(() =>
       document.querySelector('[role="switch"][aria-describedby]')?.getAttribute("aria-checked") === "true",
@@ -236,10 +251,28 @@ async function checkShell() {
     await edits.click();
     await full.click();
     await button("Rotate access").click();
-    assert.equal(await full.getAttribute("aria-checked"), "false");
+    assert.equal(await full.getAttribute("aria-checked"), "true");
     assert.equal(await edits.getAttribute("aria-checked"), "true");
+
+    await page.reload();
+    await active.waitFor({ state: "visible" });
+    await page.getByText("Automation settings", { exact: true }).click();
+    assert.equal(await full.getAttribute("aria-checked"), "true");
+    assert.equal(await edits.isDisabled(), true);
+    await full.click();
+    assert.equal(await edits.getAttribute("aria-checked"), "true");
+    assert.equal(await edits.isDisabled(), false);
+    await full.click();
     await button("Disable access").click();
     await full.waitFor({ state: "hidden" });
+    await page.reload();
+    await button("Enable local automation").waitFor();
+    assert.equal(await active.count(), 0);
+    await page.getByText("Automation settings", { exact: true }).click();
+    await button("Enable local automation").click();
+    await full.waitFor();
+    assert.equal(await full.getAttribute("aria-checked"), "false");
+    assert.equal(await edits.getAttribute("aria-checked"), "false");
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

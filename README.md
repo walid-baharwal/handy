@@ -101,6 +101,8 @@ Handy stores its definitions in `config.v2.json` under Tauri's application data 
 
 Select **Enable local automation** in the desktop application, then connect an agent using `handy mcp`. The command forwards to the running desktop. The **Runtime activity** panel shows active launches, operation progress, and errors for desktop and agent actions in the selected lab. See the [agent guide](docs/agent-guide.md) for setup and retries, and the [agent control reference](docs/agent-control.md) for permissions and command coverage.
 
+Handy keeps the owner's automation grants across restarts. **Rotate access** replaces the credential while keeping the grants, and connected clients must reconnect. **Disable access** revokes automation and clears both **Allow definition edits** and **Full agent control**.
+
 ## Transfer a recipe
 
 Use **Recipes → Export recipe** in the desktop or `handy recipes export --recipe ID --json`. Review the selected services, omissions and local requirements before sharing the bundle. In the recipient profile, preview the import, review the new or reused IDs, then apply. Configure local resources and review execution before starting the recipe. See the [portable format](docs/portable/README.md) and [agent guide](docs/agent-guide.md#transfer-a-portable-recipe).
@@ -134,7 +136,9 @@ Cleanup removes only resources Handy can identify and verify as its own. Docker 
 
 ## Backups and upgrading
 
-On Fedora, Handy normally stores its profile at `$XDG_DATA_HOME/app.handy.desktop`, or `~/.local/share/app.handy.desktop` when `XDG_DATA_HOME` is unset. Quit from **Handy app → Quit Handy** before backing up. Once Handy has exited, copy the entire profile directory so configuration, receipt database, migration marker and backups stay together.
+On Fedora, Handy normally stores its profile at `$XDG_DATA_HOME/app.handy.desktop`, or `~/.local/share/app.handy.desktop` when `XDG_DATA_HOME` is unset. Quit from **Handy app → Quit Handy** before backing up. Once Handy has exited, copy the profile as described below so configuration, receipt database, migration marker and backups stay together.
+
+Exclude `ipc/connection.json` from backups and restores. It holds the live session credential. The separate `ipc/access.v1.json` stores the owner's automation choices. Restoring it can enable automation and its saved grants the next time Handy starts. To restore with automation off, leave that file out of the restored profile before the first launch. You can also choose **Disable access** before backing up.
 
 When opening a legacy profile, Handy imports `operations.v1.json` receipts into a local SQLite database and keeps `operations.v1.backup.json` as a private copy. It replaces the old journal with a migration marker. Keep the marker and its matching database together. If migration is interrupted, reopen Handy and retain the profile files for recovery. If Handy reports a missing or mismatched database, restore a complete matching profile backup.
 

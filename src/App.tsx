@@ -384,15 +384,16 @@ export default function App() {
                     Full agent control active
                   </small>
                 )}
-                <small>
+                <small id="automation-access-help">
                   {mcp.enabled
-                    ? "The Handy CLI and MCP can inspect and operate this runtime."
+                    ? "Access stays on across restarts. Disable access clears all automation grants."
                     : "Enable to allow access from the Handy CLI and MCP."}
                 </small>
               </div>
               <div className="mcp-actions">
                 <button
                   disabled={mcpBusy}
+                  aria-describedby="automation-access-help"
                   onClick={async () => {
                     setMcpBusy(true);
                     try {
@@ -409,6 +410,7 @@ export default function App() {
                 {mcp.enabled && (
                   <button
                     disabled={mcpBusy}
+                    aria-describedby="automation-rotate-help"
                     onClick={async () => {
                       setMcpBusy(true);
                       try {
@@ -461,9 +463,9 @@ export default function App() {
                   </button>
                   <small>
                     {mcp.fullAgentControlEnabled
-                      ? "Included in full control"
+                      ? "Included in full control. Turn it off to change the separate edit grant."
                       : mcp.definitionEditsEnabled
-                        ? "Allowed until restart"
+                        ? "Allowed across restarts"
                         : "Off"}
                   </small>
                 </div>
@@ -497,9 +499,14 @@ export default function App() {
                     <small id="full-agent-control-warning">
                       All connected agents can run commands, edit or delete definitions, use local
                       paths, approve execution and changes, and apply reviewed cleanup. Full control
-                      turns off when you rotate or disable access or restart Handy.
+                      stays on across restarts and credential rotation until you turn it off or
+                      choose Disable access.
                     </small>
                   </div>
+                  <small id="automation-rotate-help">
+                    Rotate access keeps your grants and replaces the credential. Agents must
+                    reconnect.
+                  </small>
                   <code className="connection-path">Connection file: {mcp.connectionFile}</code>
                 </>
               )}
@@ -511,7 +518,11 @@ export default function App() {
                   Quit Handy
                 </button>
               </div>
-              <small>Quitting stops managed services across all labs.</small>
+              <small>
+                Closing the window keeps services and enabled automation running. Reopen Handy from
+                the app launcher, tray, or taskbar. Quit stops managed services across all labs and
+                exits after cleanup. Saved automation grants apply the next time Handy opens.
+              </small>
             </details>
             {(currentActivations.length > 0 || operations.length > 0) && (
               <details className="shell-disclosure" key={labId}>

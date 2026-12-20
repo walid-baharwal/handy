@@ -541,6 +541,14 @@ impl HandyApplication {
         environment: Arc<Environment>,
     ) -> Result<Arc<Self>, String> {
         let owner = crate::ipc::InstanceGuard::acquire(&directory)?;
+        Self::open_with_owner(directory, environment, owner)
+    }
+
+    pub(crate) fn open_with_owner(
+        directory: PathBuf,
+        environment: Arc<Environment>,
+        owner: crate::ipc::InstanceGuard,
+    ) -> Result<Arc<Self>, String> {
         let (store, loaded) = DefinitionStore::open(&directory)?;
         let lab_records = Arc::new(
             LabRecords::open(&directory)

@@ -29,7 +29,7 @@ Use the absolute executable path for an MCP host or agent runner that does not i
 
 ## Connect to the desktop
 
-Open **Handy** from the application menu. Ask the desktop owner to choose **Enable local automation** if it is off. The CLI and MCP connect to that running desktop under the same local account. Access starts disabled each time Handy starts. **Automation settings** shows the connection file path while access is enabled and contains the separate **Allow definition edits** control. Enable definition edits only for reviewed definition, import or policy work that requires it. Ordinary inspection and lifecycle calls use the main automation permission.
+Open **Handy** from the application menu. Ask the desktop owner to choose **Enable local automation** if it is off. The CLI and MCP connect to that running desktop under the same local account. Automation is off in a new profile. Handy remembers the owner's access and grant choices across restarts. **Automation settings** shows the connection file path while access is enabled and contains **Allow definition edits** and **Full agent control**. Ordinary inspection and lifecycle calls use the main automation permission. Use the lowest grant that covers the reviewed work.
 
 The default Linux connection file is `${XDG_DATA_HOME:-$HOME/.local/share}/app.handy.desktop/ipc/connection.json`. When the agent and desktop use different data-directory settings, set `CONNECTION` to the path shown in **Automation settings**. Pass only the path. The file contains the local access credential, so keep its contents out of prompts, terminal output and shared artifacts.
 
@@ -37,7 +37,7 @@ The default Linux connection file is `${XDG_DATA_HOME:-$HOME/.local/share}/app.h
 handy --connection "$CONNECTION" status --json
 ```
 
-For a local MCP client, configure the installed executable with arguments `mcp` or `mcp --connection /absolute/path/to/connection.json` and use stdio transport. If the desktop is closed, access is disabled or access was rotated, reconnect after the owner enables access or confirms the current connection. Use **Disable access** to revoke automation. These controls do not release existing activations.
+For a local MCP client, configure the installed executable with arguments `mcp` or `mcp --connection /absolute/path/to/connection.json` and use stdio transport. Reconnect after **Rotate access** or after reopening Handy. Both issue fresh credentials when automation is enabled and keep the owner's grants. **Disable access** revokes automation and clears both grants, so the owner chooses any extra grants again when enabling it. Existing activations stay in place when access is rotated or disabled.
 
 Start with read-only discovery, then use an explicit target, session and request UUID for any authorized lifecycle change.
 
@@ -75,7 +75,7 @@ Review the diff with the owner, including any services the preview removes. Once
 
 Full-control `save_project`, `save_group`, `submit_binding_operation`, and `configure_lab_process` also require `--confirm` after owner approval. Consult `data.actions[].destructive` in `handy control list --json` for each action on the running desktop.
 
-Full agent control applies to the current desktop authorization. Ask the owner to turn it off when the task completes. After authorization is revoked or rotated, reconnect using the current connection file and owner approval.
+Full agent control stays enabled across restarts and credential rotation. Ask the owner to turn it off when the task completes. The separately chosen definition-edit grant still applies when Full agent control is turned off. To revoke all automation access and grants, use **Disable access**.
 
 ### Replace a legacy service with structured execution
 

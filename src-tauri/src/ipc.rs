@@ -1,11 +1,16 @@
 use crate::agent_control_quit::AgentQuit;
 use crate::application::{Actor, AppError, HandyApplication};
 use crate::mcp::HandyMcp;
+#[path = "ipc_activation.rs"]
+mod launcher_activation;
+#[path = "ipc_preferences.rs"]
+mod preferences;
 use fs2::FileExt;
 use interprocess::local_socket::{
     tokio::{prelude::*, Stream},
     ListenerOptions,
 };
+use preferences::{trusted_directory, AccessPreferences, PreferencesFile};
 use rmcp::{transport::async_rw::AsyncRwTransport, ServiceExt};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -13,7 +18,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Duration};
 use uuid::Uuid;
@@ -29,6 +34,14 @@ pub struct InstanceGuard {
     _file: File,
 }
 
+pub(crate) const ALREADY_RUNNING: &str =
+    "HANDY_ALREADY_RUNNING: use the existing desktop/tray instance";
+
+#[cfg(feature = "desktop")]
+pub(crate) async fn activate_running_profile(directory: &Path) -> Result<(), String> {
+    launcher_activation::request(directory).await
+}
+
 impl InstanceGuard {
     pub fn acquire(directory: &Path) -> Result<Self, String> {
         fs::create_dir_all(directory).map_err(|error| error.to_string())?;
@@ -39,8 +52,12 @@ impl InstanceGuard {
             .truncate(false)
             .open(directory.join("instance.lock"))
             .map_err(|error| error.to_string())?;
-        file.try_lock_exclusive().map_err(|_| {
-            "HANDY_ALREADY_RUNNING: use the existing desktop/tray instance".to_owned()
+        FileExt::try_lock_exclusive(&file).map_err(|error| {
+            if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+                ALREADY_RUNNING.to_owned()
+            } else {
+                error.to_string()
+            }
         })?;
         Ok(Self { _file: file })
     }
@@ -52,8 +69,7 @@ pub struct Access(Arc<Mutex<AutomationAccess>>, AgentQuit);
 #[derive(Default)]
 struct AutomationAccess {
     token: Option<String>,
-    definition_edits: bool,
-    full_agent_control: bool,
+    preferences: AccessPreferences,
 }
 
 impl AutomationAccess {
@@ -69,7 +85,7 @@ impl AutomationAccess {
     }
 
     fn permits_definition_edits(&self) -> bool {
-        self.definition_edits || self.full_agent_control
+        self.preferences.definition_edits || self.preferences.full_agent_control
     }
 }
 
@@ -96,7 +112,7 @@ impl Access {
         action: impl FnOnce() -> Result<T, AppError>,
     ) -> Result<T, AppError> {
         self.with_current_token(token, |access| {
-            if !access.full_agent_control {
+            if !access.preferences.full_agent_control {
                 return Err(AppError::new(
                     "FULL_AGENT_CONTROL_DISABLED",
                     "Enable Full agent control in Handy",
@@ -167,9 +183,13 @@ pub struct ConnectionStatus {
 pub struct LocalEndpoint {
     pub access: Access,
     connection_file: PathBuf,
+    preferences_file: PreferencesFile,
+    startup_warning: Option<String>,
     endpoint: String,
     session_id: String,
     task: JoinHandle<()>,
+    _activation: Option<launcher_activation::Publication>,
+    _owner: Arc<HandyApplication>,
     #[cfg(unix)]
     _socket_directory: Option<SocketDirectory>,
 }
@@ -226,7 +246,13 @@ fn private_directory(path: &Path) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::fs::MetadataExt;
         use std::process::{Command, Stdio};
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("Refusing a redirected IPC directory".into());
+        }
         let output = Command::new("whoami.exe")
             .args(["/user", "/fo", "csv", "/nh"])
             .output()
@@ -279,12 +305,33 @@ impl LocalEndpoint {
         directory: &Path,
         agent_quit: Option<mpsc::Sender<()>>,
     ) -> Result<Self, String> {
+        Self::start_with_desktop_controls(app, directory, agent_quit, None)
+    }
+
+    pub(crate) fn start_with_desktop_controls(
+        app: Arc<HandyApplication>,
+        directory: &Path,
+        agent_quit: Option<mpsc::Sender<()>>,
+        activate: Option<mpsc::Sender<()>>,
+    ) -> Result<Self, String> {
         let directory = directory.join("ipc");
         private_directory(&directory)?;
         let connection_file = directory.join("connection.json");
-        // Access is disabled on every runtime start; stale credentials never open a new owner.
-        if connection_file.exists() {
-            fs::remove_file(&connection_file).map_err(|error| error.to_string())?;
+        let preferences_file = PreferencesFile::new(&directory);
+        let (preferences, mut startup_warning) = match preferences_file.load() {
+            Ok(preferences) => (preferences, None),
+            Err(warning) => (AccessPreferences::default(), Some(warning)),
+        };
+        let old_credential_removed = remove_credential(&connection_file);
+        if let Err(warning) = &old_credential_removed {
+            startup_warning.get_or_insert_with(|| {
+                let retry = if preferences.enabled {
+                    " A successful enable will restore the saved access levels."
+                } else {
+                    ""
+                };
+                format!("{warning}. Local automation was left off.{retry}")
+            });
         }
         #[cfg(unix)]
         let (endpoint, socket_directory) = unix_endpoint(&directory)?;
@@ -323,43 +370,86 @@ impl LocalEndpoint {
             fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600))
                 .map_err(|error| error.to_string())?;
         }
-        let access = Access(Arc::default(), AgentQuit(agent_quit));
-        let server_access = access.clone();
         let session_id = app.changes.session_id.clone();
-        let slots = Arc::new(Semaphore::new(32));
+        // The saved choice may enable access, but only a newly issued token works.
+        let token = if preferences.enabled && old_credential_removed.is_ok() {
+            match publish_credential(&connection_file, &endpoint, &session_id) {
+                Ok(token) => Some(token),
+                Err(warning) => {
+                    startup_warning.get_or_insert_with(|| {
+                        format!("{warning}. Local automation was left off. A successful enable will restore the saved access levels.")
+                    });
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let (activation, publication) = match activate
+            .map(|sender| launcher_activation::Activation::publish(&directory, &endpoint, sender))
+        {
+            Some(Ok((activation, publication))) => (Some(activation), Some(publication)),
+            Some(Err(warning)) => {
+                startup_warning.get_or_insert(warning);
+                (None, None)
+            }
+            None => (None, None),
+        };
+        let owner = app.clone();
+        let access = Access(
+            Arc::new(Mutex::new(AutomationAccess { token, preferences })),
+            AgentQuit(agent_quit),
+        );
+        let server_access = access.clone();
+        let pending_handshakes = Arc::new(Semaphore::new(32));
+        let mcp_connections = Arc::new(Semaphore::new(32));
         let task = tokio::spawn(async move {
             loop {
                 let Ok(stream) = listener.accept().await else {
                     break;
                 };
-                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                let Ok(handshake) = pending_handshakes.clone().try_acquire_owned() else {
                     drop(stream);
                     continue;
                 };
                 let app = app.clone();
                 let access = server_access.clone();
+                let activation = activation.clone();
+                let mcp_connections = mcp_connections.clone();
                 tokio::spawn(async move {
-                    let _permit = permit;
-                    let _ = serve_connection(stream, app, access).await;
+                    let _ = serve_connection(
+                        stream,
+                        app,
+                        access,
+                        activation,
+                        handshake,
+                        mcp_connections,
+                    )
+                    .await;
                 });
             }
         });
         Ok(Self {
             access,
             connection_file,
+            preferences_file,
+            startup_warning,
             endpoint,
             session_id,
             task,
+            _activation: publication,
+            _owner: owner,
             #[cfg(unix)]
             _socket_directory: socket_directory,
         })
     }
 
     fn status_for(&self, access: &AutomationAccess) -> ConnectionStatus {
+        let enabled = access.token.is_some();
         ConnectionStatus {
-            enabled: access.token.is_some(),
-            definition_edits_enabled: access.permits_definition_edits(),
-            full_agent_control_enabled: access.full_agent_control,
+            enabled,
+            definition_edits_enabled: enabled && access.permits_definition_edits(),
+            full_agent_control_enabled: enabled && access.preferences.full_agent_control,
             connection_file: self.connection_file.display().to_string(),
         }
     }
@@ -368,47 +458,130 @@ impl LocalEndpoint {
         self.status_for(&self.access.0.lock().unwrap())
     }
 
+    pub fn startup_warning(&self) -> Option<&str> {
+        self.startup_warning.as_deref()
+    }
+
     pub fn set_definition_edits(&self, enabled: bool) -> Result<ConnectionStatus, String> {
-        let mut access = self.access.0.lock().unwrap();
-        if enabled && access.token.is_none() {
-            return Err("Enable local automation before allowing definition edits".into());
-        }
-        access.definition_edits = enabled;
-        Ok(self.status_for(&access))
+        self.set_tier(
+            enabled,
+            "Enable local automation before allowing definition edits",
+            |preferences| preferences.definition_edits = enabled,
+        )
     }
 
     pub fn set_full_agent_control(&self, enabled: bool) -> Result<ConnectionStatus, String> {
+        self.set_tier(
+            enabled,
+            "Enable local automation before allowing full agent control",
+            |preferences| preferences.full_agent_control = enabled,
+        )
+    }
+
+    fn set_tier(
+        &self,
+        enabled: bool,
+        unavailable: &str,
+        update: impl FnOnce(&mut AccessPreferences),
+    ) -> Result<ConnectionStatus, String> {
         let mut access = self.access.0.lock().unwrap();
         if enabled && access.token.is_none() {
-            return Err("Enable local automation before allowing full agent control".into());
+            return Err(unavailable.into());
         }
-        access.full_agent_control = enabled;
+        let mut next = access.preferences;
+        update(&mut next);
+        if next != access.preferences {
+            self.persist_preferences(&mut access, next)?;
+        }
         Ok(self.status_for(&access))
     }
 
     pub fn set_enabled(&self, enabled: bool) -> Result<ConnectionStatus, String> {
         let mut access = self.access.0.lock().unwrap();
-        let prior_definition_edits = access.definition_edits;
-        *access = AutomationAccess::default();
-        if self.connection_file.exists() {
-            fs::remove_file(&self.connection_file)
-                .map_err(|_| "Could not remove MCP credentials")?;
+        access.token = None;
+        let removed = remove_credential(&self.connection_file);
+        if !enabled {
+            access.preferences = AccessPreferences::default();
+            self.preferences_file
+                .save(&access.preferences)
+                .or_else(|_| self.preferences_file.clear())
+                .map_err(|_| preference_storage_failure(false))?;
+            removed?;
+            return Ok(self.status_for(&access));
         }
-        if enabled {
-            let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-            crate::store::write_private_json(
-                &self.connection_file,
-                &Connection {
-                    endpoint: self.endpoint.clone(),
-                    token: token.clone(),
-                    runtime_session_id: self.session_id.clone(),
+        removed?;
+        // Publish the file first with no accepted token. The access lock keeps
+        // any connecting client behind the owner's consent transaction.
+        let token = publish_credential(&self.connection_file, &self.endpoint, &self.session_id)?;
+        if !access.preferences.enabled {
+            self.persist_preferences(
+                &mut access,
+                AccessPreferences {
+                    enabled: true,
+                    ..AccessPreferences::default()
                 },
             )?;
-            access.token = Some(token);
-            access.definition_edits = prior_definition_edits;
         }
+        access.token = Some(token);
         Ok(self.status_for(&access))
     }
+
+    pub fn revoke_for_shutdown(&self) -> Result<ConnectionStatus, String> {
+        let mut access = self.access.0.lock().unwrap();
+        access.token = None;
+        remove_credential(&self.connection_file)?;
+        Ok(self.status_for(&access))
+    }
+
+    fn persist_preferences(
+        &self,
+        access: &mut AutomationAccess,
+        next: AccessPreferences,
+    ) -> Result<(), String> {
+        if self.preferences_file.save(&next).is_err() {
+            // A replace might have happened before sync failed. Do not keep
+            // either an uncertain policy or an accepted session.
+            *access = AutomationAccess::default();
+            let cleared = self.preferences_file.clear().is_ok();
+            let _ = remove_credential(&self.connection_file);
+            return Err(preference_storage_failure(cleared));
+        }
+        access.preferences = next;
+        Ok(())
+    }
+}
+
+fn preference_storage_failure(cleared: bool) -> String {
+    if cleared {
+        "Could not save automation settings. Local automation is disabled.".into()
+    } else {
+        "Local automation is revoked for this session, but the saved settings could not be cleared. Restore profile write access and disable automation before restarting.".into()
+    }
+}
+
+fn remove_credential(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("Could not remove MCP credentials".into()),
+    }
+}
+
+fn publish_credential(path: &Path, endpoint: &str, session_id: &str) -> Result<String, String> {
+    if !path.parent().is_some_and(trusted_directory) {
+        return Err("Automation settings directory is not private".into());
+    }
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let connection = Connection {
+        endpoint: endpoint.into(),
+        token: token.clone(),
+        runtime_session_id: session_id.into(),
+    };
+    if crate::store::replace_private_json_unique(path, &connection).is_err() {
+        let _ = remove_credential(path);
+        return Err("Could not publish MCP credentials".into());
+    }
+    Ok(token)
 }
 
 impl Drop for LocalEndpoint {
@@ -423,6 +596,9 @@ async fn serve_connection(
     stream: Stream,
     app: Arc<HandyApplication>,
     access: Access,
+    activation: Option<launcher_activation::Activation>,
+    handshake: OwnedSemaphorePermit,
+    mcp_connections: Arc<Semaphore>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     check_peer(&stream)?;
     let (reader, mut writer) = tokio::io::split(stream);
@@ -437,10 +613,22 @@ async fn serve_connection(
         return Err("Invalid IPC authentication".into());
     }
     let token = String::from_utf8(token)?.trim_end().to_owned();
+    if token.starts_with(launcher_activation::PREFIX) {
+        let reply = if activation.is_some_and(|activation| activation.request_window(&token)) {
+            launcher_activation::ACK
+        } else {
+            b"DENIED\n"
+        };
+        writer.write_all(reply).await?;
+        writer.flush().await?;
+        return Ok(());
+    }
     if !access.authorized(&token) {
         writer.write_all(b"DENIED\n").await?;
         return Err("MCP access denied".into());
     }
+    let _connection = mcp_connections.try_acquire_owned()?;
+    drop(handshake);
     writer.write_all(b"OK\n").await?;
     writer.flush().await?;
     let handler = HandyMcp {
@@ -529,7 +717,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_agent_control_is_explicit_and_does_not_survive_revocation() {
+    async fn explicit_full_agent_control_survives_rotation_but_not_revocation() {
         let directory = std::env::temp_dir().join(format!("h-{}", Uuid::new_v4().simple()));
         let app = HandyApplication::open(directory.clone()).unwrap();
         let endpoint = LocalEndpoint::start(app.clone(), &directory).unwrap();
@@ -566,16 +754,13 @@ mod tests {
 
         endpoint.set_full_agent_control(true).unwrap();
         let rotated = endpoint.set_enabled(true).unwrap();
-        assert!(!rotated.full_agent_control_enabled && !rotated.definition_edits_enabled);
+        assert!(rotated.full_agent_control_enabled && rotated.definition_edits_enabled);
         let second = live_token(rotated);
         assert_eq!(
             access.require_full_agent_control(&first).unwrap_err().code,
             "ACCESS_REVOKED"
         );
-        assert_eq!(
-            access.require_full_agent_control(&second).unwrap_err().code,
-            "FULL_AGENT_CONTROL_DISABLED"
-        );
+        assert!(access.require_full_agent_control(&second).is_ok());
 
         endpoint.set_definition_edits(true).unwrap();
         endpoint.set_full_agent_control(true).unwrap();
@@ -593,6 +778,16 @@ mod tests {
 
         let before_restart = live_token(endpoint.set_enabled(true).unwrap());
         endpoint.set_full_agent_control(true).unwrap();
+        let stopped = endpoint.revoke_for_shutdown().unwrap();
+        assert!(!stopped.enabled && !stopped.full_agent_control_enabled);
+        assert!(!Path::new(&stopped.connection_file).exists());
+        assert_eq!(
+            access
+                .require_full_agent_control(&before_restart)
+                .unwrap_err()
+                .code,
+            "ACCESS_REVOKED"
+        );
         drop(endpoint);
         assert_eq!(
             access
@@ -605,8 +800,27 @@ mod tests {
         let reopened = HandyApplication::open(directory.clone()).unwrap();
         let endpoint = LocalEndpoint::start(reopened.clone(), &directory).unwrap();
         let status = endpoint.status();
-        assert!(!status.enabled && !status.full_agent_control_enabled);
-        assert!(!status.definition_edits_enabled);
+        assert!(status.enabled && status.full_agent_control_enabled);
+        assert!(status.definition_edits_enabled);
+        assert!(endpoint
+            .access
+            .require_full_agent_control(&live_token(status))
+            .is_ok());
+        let narrowed = endpoint.set_full_agent_control(false).unwrap();
+        assert!(narrowed.enabled && !narrowed.definition_edits_enabled);
+        let disabled = endpoint.set_enabled(false).unwrap();
+        assert!(!disabled.enabled && !disabled.full_agent_control_enabled);
+        drop(endpoint);
+        crate::core_tests::shutdown_owner(reopened, &directory).await;
+        let reopened = HandyApplication::open(directory.clone()).unwrap();
+        let endpoint = LocalEndpoint::start(reopened.clone(), &directory).unwrap();
+        let status = endpoint.status();
+        assert!(
+            !status.enabled
+                && !status.definition_edits_enabled
+                && !status.full_agent_control_enabled
+        );
+        assert!(!Path::new(&status.connection_file).exists());
         drop(endpoint);
         crate::core_tests::close_profile(reopened, &directory).await;
     }
