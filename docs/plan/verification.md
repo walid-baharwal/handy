@@ -13,6 +13,14 @@ Run from the repository root. Check the [development instructions](../../README.
 - **Packaged Linux** needs RPM tooling, D-Bus, Python PyGObject/AT-SPI, Xvfb, xdotool and ImageMagick. The [existing harness](../../scripts/smoke-packaged-linux.py) accepts explicit paths for Xvfb and xdotool. Use a fresh extracted package and profile for the candidate.
 - **Mixed labs** need a disposable local Docker context with Compose, a local fixture HTTP server and temporary Git worktrees. Use test-only credentials and resource names. Record real-container coverage separately from fixture doubles.
 
+## Test-first repairs
+
+1. State the expected user-visible behavior and its source in the roadmap, contract or reported use case. Identify the specific outcome that would prove a regression.
+2. Reproduce on the affected revision. Keep an existing failing test when it already captures the defect. Otherwise add the smallest regression that fails for the intended reason before editing production code. Save the revision, command and observed failure. For a compile failure, retain the compiler diagnostic.
+3. Fix the implementation and rerun the same case with the same assertions. Record its result and run the surrounding suite. Refactor only while preserving that behavior. If a repair already exists, run the new regression against the earlier source in isolation where practical and label the evidence as retrospective.
+4. Keep the expected outcome independent of the implementation. Do not remove assertions, skip a platform, substitute a mock for a required live test or raise a timeout just to get a pass. If a fixture or expectation is wrong, document the contradiction and have a different worker review the correction against the contract. Keep the original failure and demonstrate equivalent or stronger coverage.
+5. Have a worker other than the author review test changes before publication. Report untested cases and platform limits explicitly. A passing Compose control alone cannot establish that Handy exposes a working loopback gateway while maintaining lab isolation.
+
 ## Common checks
 
 Run these commands from the repository root. The formatting command checks without rewriting. A missing tool is a setup failure, distinct from a test failure.
