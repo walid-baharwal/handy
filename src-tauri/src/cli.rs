@@ -1038,7 +1038,7 @@ fn command_help(name: &str) -> Option<&'static str> {
         "restart" => "Usage: handy restart --instance ID [--preview ID] [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]",
         "switch" => "Usage: handy switch --instance ID --binding ID --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]",
         "labs" => "Usage: handy labs list | inspect [--lab ID] | snapshot [--lab ID] [--json]\n       handy labs create --name NAME --session ID --request-id UUID\n       handy labs restore preview (--file PATH | --stdin)\n       handy labs restore apply --lab ID --preview UUID --session ID",
-        "images" => "Usage: handy images list|refresh --service ID [--lab ID] [--source ID] [--pr N] [--commit SHA] [--limit N] [--cursor CURSOR] [--json]\n       handy images preview --service ID [--lab ID] (--candidate ID | --restore) [--session ID] [--allow-pull] [--json]\n       handy images switch|restore --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]\nUse images discover --service ID --source ID [--lab ID] [--commit SHA] [--pr N] [--tag TAG] [--after-tag TAG] to query an approved publication source. Use images build preview (--file JSON | --stdin) to review an exact, credential-free local build. Supply the current session and a full lowercase commit ID from an approved clean worktree. Each Dockerfile stage must use FROM scratch. Approve and run from the desktop. Run images refresh explicitly to update the local catalog. List and preview include scoped connectivity when available. Network approval stays in the desktop. Image pulls require a preview with --allow-pull.",
+        "images" => "Usage: handy images list|refresh --service ID [--lab ID] [--source ID] [--pr N] [--commit SHA] [--limit N] [--cursor CURSOR] [--json]\n       handy images preview --service ID [--lab ID] (--candidate ID | --restore) [--session ID] [--allow-pull] [--json]\n       handy images switch|restore --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]\nUse images discover --service ID --source ID [--lab ID] [--commit SHA] [--pr N] [--tag TAG] [--after-tag TAG] to query an approved publication source. Use images build preview (--file JSON | --stdin) to review an exact, credential-free local build. Supply the current session and a full lowercase commit ID from an approved clean worktree. Each Dockerfile stage must use FROM scratch. Approve and run from the desktop. Run images refresh explicitly to update the local catalog. List and preview include scoped connectivity and local-settings summaries when available. Approve local inputs for the exact image in the desktop. Image pulls require a preview with --allow-pull.",
         "resources" => "Usage: handy resources status|usage|policy [--lab ID] [--fields FIELD,...] [--json]\n       handy resources storage [--lab ID] [--engine-service ID] [--fields FIELD,...] [--json]\n       handy resources plan (--project ID | --recipe ID | --service ID) [--lab ID] [--fields FIELD,...] [--json]\n       handy resources preview (--file PATH | --stdin) [--json]\n       handy resources apply --preview ID --session ID --config-revision N --policy-revision N --request-id UUID [--json]\nPolicy preview and apply require Allow definition edits. Forecasts are advisory.",
         "integration" => "Usage: handy integration preview (--file PATH | --stdin) [--json]\nReview scoped deployment evidence, fixture data and host capacity.",
         "endpoints" => "Usage: handy endpoints list [--json]\n       handy endpoints inspect|observe --endpoint ID [--json]\nObservation sends a bounded HEAD request to a desktop-approved endpoint.",
@@ -1196,6 +1196,8 @@ impl Failure {
             | "INVALID_ENDPOINT"
             | "RESOURCE_POLICY_INVALID"
             | "INVALID_CONNECTIVITY"
+            | "INVALID_LOCAL_INPUTS"
+            | "INVALID_LOCAL_DATA"
             | "INVALID_PORTABLE_JSON"
             | "UNSUPPORTED_PORTABLE_VERSION"
             | "PORTABLE_LIMIT_EXCEEDED"
@@ -1231,6 +1233,9 @@ impl Failure {
             | "EXECUTION_UNAPPROVED"
             | "DOCKER_UNAVAILABLE"
             | "LAB_NETWORK_UNAVAILABLE"
+            | "LOCAL_INPUT_APPROVAL_REQUIRED"
+            | "LOCAL_INPUT_UNAVAILABLE"
+            | "LOCAL_GATEWAY_UNSUPPORTED"
             | "ENDPOINT_UNAVAILABLE"
             | "LAB_PORT_PROOF_UNSUPPORTED"
             | "ENDPOINT_REDIRECT"
@@ -1245,6 +1250,11 @@ impl Failure {
             | "RESOURCE_POLICY_CONFLICT"
             | "RESOURCE_LIMIT_UNSUPPORTED"
             | "LAB_ALIAS_CONFLICT"
+            | "LOCAL_INPUT_CHANGED"
+            | "LOCAL_DATA_FORMAT_CHANGED"
+            | "LOCAL_GATEWAY_PORT_UNAVAILABLE"
+            | "LOCAL_INPUTS_IN_USE"
+            | "LOCAL_APPROVAL_CAPACITY"
             | "LAB_PEER_NOT_APPROVED"
             | "LAB_NETWORK_MEMBER_UNVERIFIED"
             | "LAB_NETWORK_CLEANUP_PENDING"

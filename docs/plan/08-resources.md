@@ -73,7 +73,7 @@ Keep policy local to this profile. Key overrides by lab and stable service ID us
 
 ## 8.9 Local service settings across image changes
 
-**Planned follow-up, outside the 8.7–8.8 implementation batch.** The internal bridge gives containers a way to reach peers. A browser on the laptop still needs a route to the gateway. This follow-up adds narrowly scoped host access, persistent data, configuration and secret references to the existing service binding. The exclusions in 8.7 still apply until these controls are implemented and verified.
+**Included in the connected-labs batch; acceptance remains pending CI.** The internal bridge gives containers a way to reach peers. A browser on the laptop still needs a route to the gateway. This work adds narrowly scoped host access, persistent data, configuration and secret references to the existing service binding. Private-input staging currently fails closed on Windows. Live-engine reachability and the full acceptance scenario below still require evidence.
 
 ### One local binding per lab and service
 

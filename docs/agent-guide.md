@@ -114,6 +114,8 @@ The desktop owner chooses **Internal bridge** and a stable DNS alias for each ap
 
 Use the same `images list`, `images preview`, `images switch` and `images restore` commands above. List reports `data.connectivity` for the selected lab and service. Review the mode, alias, approved peers and observed attachment in list and preview before applying. Check the operation result and the new generation's verified network alias when present. Check readiness separately, using the activation or service status. A rollback or pending cleanup is part of the operation outcome. The CLI and MCP can inspect and apply the same reviewed image change. Network configuration and cleanup decisions stay with the desktop owner.
 
+For local inputs, read `data.serviceSettings` in the same image list and preview. It reports the selected lab and service, settings revision, approved loopback publication when present, and counts or presence for local input categories. File and mount paths, reference names, environment variables and values stay in the desktop. Ask the owner to review any required local settings and approve the exact candidate or restore image before repeating a blocked preview. Resource and image approval are scoped to the recipient lab. The emulator configuration, when present, uses an explicit same-lab endpoint.
+
 To share the original setup after a switch, use portable recipe export rather than a live lab snapshot. See the [reviewed baseline setup notes](portable/README.md#share-a-reviewed-main-baseline).
 
 ## Discover published images and observe approved endpoints

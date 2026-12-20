@@ -5,6 +5,7 @@ use crate::execution_bindings::docker_network::{
     create_bridge, valid_alias, valid_peer_settings, verify_bridge, NetworkClaim, NetworkError,
     NetworkIdentity, NetworkIntent, PeerSetting,
 };
+use crate::execution_bindings::image_catalog_app::ImageArtifactRef;
 use crate::lab_isolation::{
     lab_records::LabError,
     lab_resources::{
@@ -171,20 +172,26 @@ impl HandyApplication {
         key: &InstanceKey,
         docker: Arc<LocalDockerImages>,
         prepared: PreparedImage,
+        artifact: &ImageArtifactRef,
         one_shot: bool,
     ) -> Result<StartDisposition, String> {
-        let member = {
+        let (member, settings) = {
             let data = self.data.lock().unwrap();
             let bindings = &data.definitions.local.containers;
-            let member = bindings
-                .get(key.command_id())
-                .and_then(|binding| binding.connectivity_for(key.lab_id()));
+            let binding = bindings.get(key.command_id()).ok_or_else(|| {
+                "CONTAINER_BINDING_REQUIRED: the selected lab service has no container binding"
+                    .to_owned()
+            })?;
+            let member = binding.connectivity_for(key.lab_id());
             if member.is_some() {
                 validate_members(bindings).map_err(format_network_error)?;
             }
-            member.cloned()
+            let settings = self
+                .checked_launch_settings(&data, key, binding, artifact)
+                .map_err(format_network_error)?;
+            (member.cloned(), settings)
         };
-        let Some(member) = member else {
+        if member.is_none() && settings.is_none() {
             let environment = self.runtime.environment.clone();
             return if one_shot {
                 self.runtime
@@ -195,14 +202,14 @@ impl HandyApplication {
                     .launch_container(key, docker, prepared, environment)
                     .await
             };
-        };
+        }
         let _guard = self.network_gate.lock().await;
         let prepared = if let Some(identity) = prepared.network_identity() {
             self.verify_scoped_bridge(&docker, identity)
                 .await
                 .map_err(format_network_error)?;
             prepared
-        } else {
+        } else if let Some(member) = member {
             let claim = self
                 .ensure_scoped_bridge(&docker, key.lab_id())
                 .await
@@ -213,24 +220,48 @@ impl HandyApplication {
                     "LAB_NETWORK_UNAVAILABLE: Approved container connectivity cannot be attached"
                         .to_owned()
                 })?
+        } else {
+            prepared
         };
-        let identity = prepared
-            .network_identity()
-            .cloned()
-            .ok_or_else(|| format_network_error(network_unavailable()))?;
+        let identity = prepared.network_identity().cloned();
+        let launch = if let Some(frozen) = self.runtime.frozen_container(key) {
+            if frozen.prepared != prepared
+                || frozen.one_shot != one_shot
+                || !Arc::ptr_eq(&frozen.docker, &docker)
+            {
+                return Err("INSTANCE_CONFLICT: the running instance uses different frozen container settings".into());
+            }
+            frozen
+        } else {
+            let (prepared, gateway_lease, resolved_inputs) = if let Some(settings) = &settings {
+                self.prepare_scoped_local_inputs(key, &docker, prepared, settings)
+                    .await
+                    .map_err(format_network_error)?
+            } else {
+                (prepared, None, None)
+            };
+            let environment = resolved_inputs.as_ref().map_or_else(
+                || self.runtime.environment.clone(),
+                |inputs| Arc::new(inputs.redactor(&self.runtime.environment)),
+            );
+            crate::runtime::ContainerLaunchSettings {
+                docker: Arc::clone(&docker),
+                prepared,
+                environment,
+                one_shot,
+                gateway_lease,
+                resolved_inputs,
+            }
+        };
         let started = self
             .runtime
-            .launch_container_with_mode(
-                key,
-                Arc::clone(&docker),
-                prepared,
-                self.runtime.environment.clone(),
-                one_shot,
-            )
+            .launch_container_with_settings(key, launch)
             .await?;
-        self.verify_scoped_bridge(&docker, &identity)
-            .await
-            .map_err(format_network_error)?;
+        if let Some(identity) = identity.as_ref() {
+            self.verify_scoped_bridge(&docker, identity)
+                .await
+                .map_err(format_network_error)?;
+        }
         Ok(started)
     }
 
@@ -296,6 +327,7 @@ impl HandyApplication {
             backend_id: identity.network_id.clone(),
             docker: None,
             network: Some(identity.clone()),
+            volume: None,
             namespace: format!("handy-{lab_id}"),
             lab_id: lab_id.into(),
             name: pending.intended_name.clone(),

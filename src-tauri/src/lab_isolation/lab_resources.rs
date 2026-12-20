@@ -37,6 +37,8 @@ pub struct ExactResource {
     pub docker: Option<crate::execution_bindings::docker_lifecycle::DurableDockerIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::execution_bindings::docker_network::NetworkIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<crate::execution_bindings::docker_settings::VolumeIdentity>,
     pub namespace: String,
     pub lab_id: String,
     pub name: String,
@@ -441,6 +443,7 @@ fn exact_matches(lab_id: &str, resource: &ResourceRecord, identity: &ExactResour
         && identity.name == resource.intended_name
         && identity.kind == resource.kind
         && valid_part(&identity.backend_id)
+        && (resource.kind == ResourceKind::DockerVolume || identity.volume.is_none())
         && match resource.kind {
             ResourceKind::DockerContainer | ResourceKind::ComposeService => {
                 identity.network.is_none()
@@ -462,6 +465,17 @@ fn exact_matches(lab_id: &str, resource: &ResourceRecord, identity: &ExactResour
                                 (None, None) => resource.kind == ResourceKind::DockerContainer,
                                 _ => false,
                             }
+                    })
+            }
+            ResourceKind::DockerVolume => {
+                identity.docker.is_none()
+                    && identity.network.is_none()
+                    && identity.volume.as_ref().is_none_or(|volume| {
+                        volume.lab_id == lab_id
+                            && volume.owner_token == resource.created_by
+                            && volume.name == identity.backend_id
+                            && valid_part(&volume.daemon_id)
+                            && crate::security::safe_routing_id(&volume.service_id)
                     })
             }
             ResourceKind::DockerNetwork => {
@@ -542,6 +556,7 @@ mod network_cleanup_tests {
                 identity: ExactResource {
                     backend_id: network_id.clone(),
                     docker: None,
+                    volume: None,
                     network: Some(NetworkIdentity {
                         daemon_id: "fixture-daemon".into(),
                         network_id,

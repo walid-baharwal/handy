@@ -11,6 +11,8 @@ import {
   getContainerConnectivity,
 } from "../execution/connectivity";
 import { ContainerSetup } from "../execution/container";
+import { ContainerInputScope, LocalContainerSettings } from "../execution/localSettings";
+import type { ContainerSettingsSummary, LocalImageApproval } from "../execution/localSettingsTypes";
 import { RegistrySettings } from "../execution/registries";
 import type { ConnectivityView } from "../execution/types";
 import type { LabRecord } from "../labs/types";
@@ -65,6 +67,7 @@ export function VersionPicker({
   runtime,
   sessionId,
   configRevision,
+  initialSetup,
   onClose,
 }: {
   command: HandyCommand;
@@ -73,6 +76,7 @@ export function VersionPicker({
   runtime?: RuntimeEntry;
   sessionId: string;
   configRevision: number;
+  initialSetup?: "localSettings";
   onClose: () => void;
 }) {
   const serviceId = command.id;
@@ -86,9 +90,14 @@ export function VersionPicker({
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [review, setReview] = useState<SwitchReview>();
-  const [setup, setSetup] = useState<"container" | "registries" | "build">();
+  const [setup, setSetup] = useState<"container" | "registries" | "build" | "localSettings">(
+    initialSetup,
+  );
+  const [imageApproval, setImageApproval] = useState<LocalImageApproval>();
+  const [notice, setNotice] = useState("");
   const [connectivity, setConnectivity] = useState<ConnectivityView>();
   const [connectivityError, setConnectivityError] = useState("");
+  const [serviceSettings, setServiceSettings] = useState<ContainerSettingsSummary>();
   const canSwitch =
     runtime?.managed &&
     runtime.status === "running" &&
@@ -118,6 +127,17 @@ export function VersionPicker({
           "code" in cause &&
           cause.code === "TARGET_NOT_FOUND";
         setConnectivityError(noSource ? "" : formatConnectivityError(cause));
+      },
+    );
+    void invoke<ContainerSettingsSummary>("get_container_settings_summary", {
+      labId,
+      serviceId,
+    }).then(
+      (summary) => {
+        if (!disposed) setServiceSettings(summary);
+      },
+      () => {
+        if (!disposed) setServiceSettings(undefined);
       },
     );
     return () => {
@@ -176,6 +196,8 @@ export function VersionPicker({
     if (!canSwitch || busy || (candidate && candidate.availability !== "selectable")) return;
     setBusy(true);
     setError("");
+    setNotice("");
+    setImageApproval(undefined);
     try {
       const request: ImagePreviewRequest = {
         ...scope,
@@ -200,6 +222,21 @@ export function VersionPicker({
       });
       if (fromDiscovery) setSetup(undefined);
     } catch (cause) {
+      if (
+        cause &&
+        typeof cause === "object" &&
+        "code" in cause &&
+        (cause.code === "LOCAL_INPUT_APPROVAL_REQUIRED" || cause.code === "LOCAL_INPUT_CHANGED")
+      ) {
+        setImageApproval(candidate ? { candidateId: candidate.candidateId } : { restore: true });
+        setError(
+          cause.code === "LOCAL_INPUT_CHANGED"
+            ? "An approved local input changed. Review the current settings and this image’s access."
+            : "Review and approve this exact image’s access to the lab service settings.",
+        );
+        if (fromDiscovery) setSetup(undefined);
+        return;
+      }
       if (fromDiscovery) throw cause;
       setError(formatConnectivityError(cause));
     } finally {
@@ -230,7 +267,8 @@ export function VersionPicker({
         artifact?.provenance === previousArtifact?.provenance &&
         JSON.stringify(preview.connectivity) === JSON.stringify(review.preview.connectivity) &&
         preview.appliedLimits?.cpuMillicores === review.preview.appliedLimits?.cpuMillicores &&
-        preview.appliedLimits?.memoryBytes === review.preview.appliedLimits?.memoryBytes;
+        preview.appliedLimits?.memoryBytes === review.preview.appliedLimits?.memoryBytes &&
+        preview.serviceSettings?.revision === review.preview.serviceSettings?.revision;
       setReview({
         preview,
         request: { ...review.request, previewId: preview.previewId },
@@ -288,6 +326,30 @@ export function VersionPicker({
   function backToVersions() {
     setSetup(undefined);
     void load(appliedFilter);
+  }
+
+  if (setup === "localSettings") {
+    return (
+      <LocalContainerSettings
+        labId={labId}
+        labName={labName}
+        serviceId={serviceId}
+        serviceName={command.name}
+        sessionId={sessionId}
+        configRevision={configRevision}
+        approval={imageApproval}
+        onClose={backToVersions}
+        onApplied={() => {
+          setNotice(
+            imageApproval
+              ? "Image access approved. Request a fresh switch or restore preview."
+              : "Lab service settings saved.",
+          );
+          setImageApproval(undefined);
+          backToVersions();
+        }}
+      />
+    );
   }
 
   if (setup === "container") {
@@ -373,6 +435,9 @@ export function VersionPicker({
           {review.preview.connectivity && (
             <ConnectivityDetails connectivity={review.preview.connectivity} labName={labName} />
           )}
+          {review.preview.serviceSettings && (
+            <ContainerInputScope settings={review.preview.serviceSettings} />
+          )}
           <div className="operation-row">
             <strong>Replacement scope</strong>
             <small>
@@ -446,10 +511,16 @@ export function VersionPicker({
         </form>
       ) : (
         <form onSubmit={filter}>
+          {notice && <p role="status">{notice}</p>}
           {error && (
             <div className="error-banner" role="alert">
               <span>{error}</span>
             </div>
+          )}
+          {imageApproval && (
+            <button type="button" disabled={busy} onClick={() => setSetup("localSettings")}>
+              Review required image access
+            </button>
           )}
           <div className="form-section-head">
             <div>
@@ -467,6 +538,16 @@ export function VersionPicker({
           <div className="manage-actions">
             <button type="button" disabled={busy} onClick={() => setSetup("container")}>
               Container source
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setImageApproval(undefined);
+                setSetup("localSettings");
+              }}
+            >
+              Lab service settings
             </button>
             <button type="button" disabled={busy} onClick={() => setSetup("registries")}>
               Configure registries
@@ -495,6 +576,9 @@ export function VersionPicker({
                 {!connectivity && runtime.container.networkAlias && (
                   <small>Verified DNS alias {runtime.container.networkAlias}</small>
                 )}
+                {runtime.container.gatewayPort != null && (
+                  <small>Verified host listener · 127.0.0.1:{runtime.container.gatewayPort}</small>
+                )}
               </>
             ) : (
               <small>No running image evidence</small>
@@ -504,6 +588,7 @@ export function VersionPicker({
           {connectivityError && (
             <p role="status">Network status unavailable · {connectivityError}</p>
           )}
+          {serviceSettings?.revision != null && <ContainerInputScope settings={serviceSettings} />}
           {page?.previous && (
             <div className="activation-row">
               <div>

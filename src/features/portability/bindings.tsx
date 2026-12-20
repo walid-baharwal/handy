@@ -15,7 +15,13 @@ type BindingSelection =
       claim: { address: string; port: number; transport: "tcp" | "udp" };
     };
 
-type LocalEditor = "project" | "worktree" | "container" | "endpoint" | "readiness";
+type LocalEditor =
+  | "project"
+  | "worktree"
+  | "container"
+  | "localSettings"
+  | "endpoint"
+  | "readiness";
 
 interface Choice {
   selection: BindingSelection;
@@ -41,6 +47,12 @@ const editors: Record<string, { editor: LocalEditor; label: string }> = {
   dockerEngine: { editor: "container", label: "Configure container source" },
   containerImage: { editor: "container", label: "Configure container source" },
   composeSource: { editor: "container", label: "Configure approved Compose service" },
+  loopbackPort: { editor: "localSettings", label: "Configure loopback port" },
+  persistentData: { editor: "localSettings", label: "Configure persistent data" },
+  configFile: { editor: "localSettings", label: "Approve a read-only config file" },
+  secretInput: { editor: "localSettings", label: "Bind a private secret reference" },
+  containerEnvironment: { editor: "localSettings", label: "Configure non-sensitive environment" },
+  localEndpoint: { editor: "localSettings", label: "Configure local test endpoint" },
   approvedEndpoint: { editor: "endpoint", label: "Approve remote endpoint" },
   tcpEndpoint: { editor: "readiness", label: "Configure readiness endpoint" },
   localProbe: { editor: "readiness", label: "Configure readiness probe" },
@@ -50,6 +62,7 @@ const editors: Record<string, { editor: LocalEditor; label: string }> = {
 
 interface Props {
   command: HandyCommand;
+  labId: string;
   configRevision: number;
   sessionId: string;
   onClose: () => void;
@@ -60,11 +73,12 @@ export function PortableBindingSettings(props: Props) {
   const [view, setView] = useState<BindingView>();
   const [error, setError] = useState("");
   const [loaded, setLoaded] = useState(0);
-  const { command } = props;
+  const { command, labId } = props;
   useEffect(() => {
     let disposed = false;
     void invoke<BindingView>("list_portable_binding_requirements", {
       serviceId: command.id,
+      labId,
     }).then(
       (result) => {
         if (!disposed) setView(result);
@@ -76,7 +90,7 @@ export function PortableBindingSettings(props: Props) {
     return () => {
       disposed = true;
     };
-  }, [command.id, loaded]);
+  }, [command.id, labId, loaded]);
 
   if (view) {
     return (

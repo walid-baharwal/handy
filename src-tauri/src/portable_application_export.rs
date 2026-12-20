@@ -1,5 +1,5 @@
 // This file is an application submodule so it can read the owner-held definition view.
-use super::{AppError, HandyApplication};
+use super::{parse_instance_id, AppError, HandyApplication};
 use crate::definitions::DefinitionDocument;
 use crate::dependency_graph::{DependencyCondition as LocalCondition, ReadinessProbe};
 use crate::execution_bindings::image_catalog_app::ImageArtifactRef;
@@ -8,7 +8,7 @@ use crate::portable::{
     portable_repository, project_export, BindingSlot, DependencyCondition, DependencyEdge,
     ExistingDefinitions, LaunchSpec, PortableBundle, PortableError, PortableExportPreview,
     PortableExportRequest, PortableProject, PortableRecipe, PortableService, ProbeSpec,
-    PublishedImage, SlotKind, TargetKind, TargetRef, PORTABLE_VERSION,
+    PublishedImage, SlotKind, TargetKind, TargetRef, CONTAINER_INPUT_SLOTS, PORTABLE_VERSION,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -256,6 +256,36 @@ impl Catalog<'_> {
                     "Local port assignment",
                     format!("port:{index}:{id}"),
                 ));
+            }
+        }
+        if document.local.containers.contains_key(id)
+            && !matches!(
+                policy.and_then(|policy| policy.probe.as_ref()),
+                Some(ReadinessProbe::Remote { .. })
+            )
+        {
+            // Logical requirements survive export, while all source lab identities
+            // and settings stay local. Use the largest explicit count for each role.
+            let configured: Vec<_> = document
+                .local
+                .container_settings
+                .keys()
+                .filter_map(|key| parse_instance_id(key).ok())
+                .filter(|key| key.command_id() == id)
+                .collect();
+            for (kind, label) in CONTAINER_INPUT_SLOTS {
+                let maximum = configured
+                    .iter()
+                    .map(|key| document.container_input_slot_count(key, kind))
+                    .max()
+                    .unwrap_or(0);
+                bindings.extend((0..maximum).map(|index| {
+                    self.slot(
+                        kind,
+                        label,
+                        format!("container-input:{kind:?}:{index}:{id}"),
+                    )
+                }));
             }
         }
         bindings.sort();

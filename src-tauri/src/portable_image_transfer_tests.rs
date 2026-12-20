@@ -674,3 +674,204 @@ async fn portable_compose_requires_recipient_source_and_equal_public_pin() {
     close_profile(app, &recipient).await;
     close_profile(author, &source).await;
 }
+
+#[tokio::test]
+async fn portable_container_inputs_transfer_as_unresolved_scoped_roles() {
+    use crate::application::ContainerSettingsRequest;
+    use crate::lab_isolation::lab_records::LabCreateRequest;
+    use crate::portable::SlotKind;
+    use serde_json::json;
+
+    async fn approve_settings(
+        app: &HandyApplication,
+        service: &str,
+        lab: &str,
+        directory: &Path,
+        reference: &str,
+        config_count: usize,
+    ) {
+        let files: Vec<_> = (0..config_count)
+            .map(|index| {
+                let source = directory.join(format!("fixture-private-config-{index}.json"));
+                std::fs::write(&source, "{}").unwrap();
+                json!({"source":source,"target":format!("/service-config/private-{index}.json")})
+            })
+            .collect();
+        let request: ContainerSettingsRequest = serde_json::from_value(json!({
+            "labId":lab,
+            "serviceId":service,
+            "expectedConfigRevision":app.snapshot().config_revision,
+            "settings":{
+                "data":{"target":"/fixture-private-data","format":"fixture-private-format"},
+                "files":files,
+                "environment":[{"name":"FIXTURE_PRIVATE_MODE","value":"fixture-private-value"}],
+                "secrets":[{"name":"FIXTURE_PRIVATE_SECRET","reference":reference,"target":"/service-secrets/private"}]
+            },
+        }))
+        .unwrap();
+        let preview = app.preview_container_settings(request).await.unwrap();
+        app.apply_definition(
+            DefinitionApplyRequest {
+                preview_id: preview.preview_id,
+                expected_session_id: preview.session_id,
+                expected_config_revision: preview.config_revision,
+                request_id: Uuid::new_v4().to_string(),
+            },
+            Actor::desktop(),
+        )
+        .unwrap();
+    }
+
+    let artifact = ImageArtifactRef::Published {
+        repository: REPOSITORY.into(),
+        digest: image_id("3"),
+        platform: PLATFORM.into(),
+    };
+    let id = "fixture-scoped-container";
+    let (source, author) = profile(AUTHOR_REF, AUTHOR_TOKEN);
+    let source_engine =
+        DockerFixture::new(&source, "fixture-private-source-engine", "portable_cached");
+    author
+        .save_project(
+            project("fixture-scoped-project", &source),
+            vec![command("fixture-scoped-project", id, "Fixture container")],
+            author.snapshot().config_revision,
+        )
+        .unwrap();
+    source_engine.bind(&author, id, artifact.clone()).await;
+    approve_settings(&author, id, "default", &source, AUTHOR_REF, 2).await;
+    let export = author
+        .export_portable_recipe(PortableExportRequest {
+            target: TargetRef {
+                kind: TargetKind::Project,
+                id: "fixture-scoped-project".into(),
+            },
+        })
+        .unwrap();
+    let bundle = export.projection.bundle;
+    assert_eq!(
+        bundle
+            .slots
+            .iter()
+            .filter(|slot| slot.kind == SlotKind::ConfigFile)
+            .count(),
+        2
+    );
+    for kind in [
+        SlotKind::PersistentData,
+        SlotKind::SecretInput,
+        SlotKind::ContainerEnvironment,
+    ] {
+        assert!(bundle.slots.iter().any(|slot| slot.kind == kind));
+    }
+    let raw = serde_json::to_string(&bundle).unwrap();
+    for private in [
+        "fixture-private",
+        "FIXTURE_PRIVATE",
+        "/service-",
+        AUTHOR_REF,
+        AUTHOR_TOKEN,
+    ] {
+        assert!(!raw.contains(private));
+    }
+    let (endpoint, client) = super::automation(author.clone(), &source).await;
+    let (failed, listed) = super::tool(
+        &client,
+        "handy_image_list",
+        json!({"labId":"default","serviceId":id}),
+    )
+    .await;
+    assert!(!failed, "{listed}");
+    let summary = &listed["data"]["serviceSettings"];
+    assert_eq!(summary["configFiles"], 2);
+    assert_eq!(summary["secretInputs"], 1);
+    for private in [
+        "fixture-private",
+        "FIXTURE_PRIVATE",
+        "/service-",
+        AUTHOR_REF,
+        AUTHOR_TOKEN,
+    ] {
+        assert!(!listed.to_string().contains(private));
+    }
+    client.cancel().await.unwrap();
+    drop(endpoint);
+
+    let (recipient, app) = profile(RECIPIENT_REF, RECIPIENT_TOKEN);
+    let engine = DockerFixture::new(&recipient, "recipient-local-engine", "portable_cached");
+    let preview = app
+        .preview_portable_import(
+            PortableImportRequest {
+                bundle_json: raw,
+                reuse: Vec::new(),
+            },
+            Actor::desktop(),
+        )
+        .unwrap();
+    let applied = app
+        .apply_portable_import(
+            DefinitionApplyRequest {
+                preview_id: preview.preview_id,
+                expected_session_id: preview.session_id,
+                expected_config_revision: preview.config_revision,
+                request_id: Uuid::new_v4().to_string(),
+            },
+            Actor::desktop(),
+        )
+        .unwrap();
+    let service = &applied.mapping[&bundle.services[0].id];
+    let project_id = &applied.mapping[&bundle.projects[0].id];
+    let snapshot = app.snapshot();
+    app.save_project(
+        project(project_id, &recipient),
+        vec![snapshot.config.commands[service].clone()],
+        snapshot.config_revision,
+    )
+    .unwrap();
+    engine.bind(&app, service, artifact).await;
+    let target = command_target(service);
+    assert_eq!(
+        app.submit(start_request(&app, target.clone()), Actor::desktop())
+            .unwrap_err()
+            .code,
+        "BINDING_UNRESOLVED"
+    );
+    approve_settings(&app, service, "default", &recipient, RECIPIENT_REF, 1).await;
+    assert_eq!(
+        app.submit(start_request(&app, target.clone()), Actor::desktop())
+            .unwrap_err()
+            .code,
+        "BINDING_UNRESOLVED"
+    );
+    approve_settings(&app, service, "default", &recipient, RECIPIENT_REF, 2).await;
+    assert!(app
+        .list_portable_binding_requirements_for_lab(service, "default")
+        .unwrap()
+        .requirements
+        .iter()
+        .filter(|row| row.slot.kind.is_container_input())
+        .all(|row| row.resolved));
+    let other = app
+        .create_lab(LabCreateRequest {
+            name: "Another fixture lab".into(),
+            expected_session_id: app.changes.session_id.clone(),
+            request_id: Uuid::new_v4().to_string(),
+        })
+        .unwrap();
+    assert!(app
+        .list_portable_binding_requirements_for_lab(service, &other.lab_id)
+        .unwrap()
+        .requirements
+        .iter()
+        .filter(|row| row.slot.kind.is_container_input())
+        .all(|row| !row.resolved));
+    assert_eq!(
+        app.preview_launch_plan(&target, &other.lab_id)
+            .unwrap_err()
+            .code,
+        "BINDING_UNRESOLVED"
+    );
+    assert!(engine.calls().iter().all(|call| call[0] != "container"));
+    close_profile(app, &recipient).await;
+    close_profile(author, &source).await;
+}

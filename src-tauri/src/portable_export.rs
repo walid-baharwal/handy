@@ -142,6 +142,12 @@ pub fn project_export(
     }
     for slot in &mut catalog.slots {
         slot.id = mapped(&ids, RecordKind::Binding, &slot.id)?;
+        if let Some((_, label)) = CONTAINER_INPUT_SLOTS
+            .iter()
+            .find(|(kind, _)| *kind == slot.kind)
+        {
+            slot.name = (*label).into();
+        }
         keep_label(
             &mut slot.name,
             &slot.id,

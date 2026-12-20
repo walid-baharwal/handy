@@ -248,7 +248,13 @@
             "localProbe",
             "environment",
             "port",
-            "labRoot"
+            "labRoot",
+            "loopbackPort",
+            "persistentData",
+            "configFile",
+            "secretInput",
+            "containerEnvironment",
+            "localEndpoint"
           ]
         }
       },

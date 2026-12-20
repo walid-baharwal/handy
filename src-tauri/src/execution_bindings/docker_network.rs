@@ -318,7 +318,7 @@ mod tests {
             "Labels": {"io.handy.network.lab": identity.lab_id, "io.handy.network.owner": identity.owner_token},
             "Containers": { (member.clone()): {} }
         }]);
-        let inspect = |value| {
+        let inspect = |value: &serde_json::Value| {
             parse_network(
                 &serde_json::to_vec(value).unwrap(),
                 &identity,

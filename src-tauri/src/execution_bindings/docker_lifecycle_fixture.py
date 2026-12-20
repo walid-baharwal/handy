@@ -29,6 +29,8 @@ state_path = root / "state"
 containers = json.loads(state_path.read_text()) if state_path.exists() else {}
 network_path = root / "network-state"
 networks = json.loads(network_path.read_text()) if network_path.exists() else {}
+volume_path = root / "volume-state"
+volumes = json.loads(volume_path.read_text()) if volume_path.exists() else {}
 
 def members_of(network):
     return {
@@ -43,6 +45,27 @@ if args == ["info", "--format", "{{.ID}}"]:
 elif args == ["info", "--format", "{{json .}}"]:
     print(json.dumps({"OSType": "linux", "CpuCfsQuota": mode != "unsupported_limits",
                       "MemoryLimit": mode != "unsupported_limits"}))
+elif args == ["version", "--format", "{{.Server.Version}}"]:
+    print("27.5.0" if mode == "unsafe_publish_version" else "28.5.2")
+elif args[:2] == ["volume", "ls"]:
+    assert args[2] == "--filter" and args[4:] == ["--format", "{{.Name}}"]
+    for volume in volumes:
+        if args[3].removeprefix("name=") in volume:
+            print(volume)
+elif args[:2] == ["volume", "create"]:
+    assert args[2:5] == ["--driver", "local", "--label"]
+    assert args[6] == "--label" and args[8] == "--label" and args[10] == "--"
+    labels = dict(value.split("=", 1) for value in [args[5], args[7], args[9]])
+    name = args[11]
+    volumes.setdefault(name, {"Name": name, "Driver": "local", "Scope": "local",
+                              "Labels": labels, "Options": None, "CreatedAt": "2026-01-01T00:00:00Z"})
+    volume_path.write_text(json.dumps(volumes))
+    print(name)
+elif args[:3] == ["volume", "inspect", "--"]:
+    volume = volumes.get(args[3])
+    if volume is None:
+        sys.exit(1)
+    print(json.dumps([volume]))
 elif args[:2] == ["network", "create"]:
     assert args[2:6] == ["--driver", "bridge", "--internal", "--label"]
     assert args[7] == "--label" and args[9] == "--"
@@ -76,9 +99,15 @@ elif args[:5] == ["stats", "--no-stream", "--no-trunc", "--format", "{{json .}}"
     print(json.dumps({"ID": args[6], "CPUPerc": "12.50%", "MemUsage": "1.5MiB / 5MiB"}))
 elif args[:3] == ["container", "ls", "--all"]:
     assert args[3:5] == ["--no-trunc", "--filter"] and args[6:] == ["--format", "{{.ID}}"]
-    container_id = args[5].removeprefix("id=")
-    if container_id in containers:
-        print(container_id)
+    if args[5].startswith("volume="):
+        volume_name = args[5].removeprefix("volume=")
+        for container_id, row in containers.items():
+            if any(mount.get("Name") == volume_name for mount in row.get("Mounts", [])):
+                print(container_id)
+    else:
+        container_id = args[5].removeprefix("id=")
+        if container_id in containers:
+            print(container_id)
 elif args[:3] == ["compose", "--project-name", "handy-fixture"]:
     assert args[7:] == ["config", "--no-interpolate", "--no-env-resolution", "--format", "json"]
     print(json.dumps({"services": {"api": {"image": old, "network_mode": "none"},
@@ -105,6 +134,8 @@ elif args[:2] == ["container", "run"]:
     network_id = None
     alias = None
     env = {}
+    mounts = []
+    port_bindings = {}
     for flag, value in zip(args[name_index + 2:marker:2], args[name_index + 3:marker:2]):
         if flag == "--label":
             key, label = value.split("=", 1)
@@ -122,6 +153,23 @@ elif args[:2] == ["container", "run"]:
         elif flag == "--env":
             key, setting = value.split("=", 1)
             env[key] = setting
+        elif flag == "--env-file":
+            for line in Path(value).read_text().splitlines():
+                key, setting = line.split("=", 1)
+                env[key] = setting
+        elif flag == "--publish":
+            host, host_port, key = value.split(":")
+            assert host == "127.0.0.1" and key.endswith("/tcp")
+            port_bindings[key] = [{"HostIp": host, "HostPort": host_port}]
+        elif flag == "--mount":
+            terms = dict(part.split("=", 1) if "=" in part else (part, True) for part in value.split(","))
+            if terms["type"] == "volume":
+                assert terms["source"] in volumes and "volume-nocopy" in terms
+                mounts.append({"Type": "volume", "Source": "/opaque-volume", "Name": terms["source"],
+                               "Destination": terms["target"], "RW": True})
+            else:
+                assert terms["type"] == "bind" and "readonly" in terms
+                mounts.append({"Type": "bind", "Source": terms["source"], "Destination": terms["target"], "RW": False})
         else:
             raise AssertionError(flag)
     generation = labels["io.handy.generation"]
@@ -148,8 +196,9 @@ elif args[:2] == ["container", "run"]:
         "Image": args[marker + 1],
         "Config": {"Labels": labels, "Env": [f"{key}={value}" for key, value in env.items()]},
         "Name": "/" + name,
-        "NetworkSettings": {"Networks": attachments},
-        "HostConfig": limits if mode != "unapplied_limits" else {},
+        "NetworkSettings": {"Networks": attachments, "Ports": port_bindings},
+        "HostConfig": dict(limits, PortBindings=port_bindings) if mode != "unapplied_limits" else {},
+        "Mounts": mounts,
         "State": {"Running": running,
                   "Status": "running" if running else "exited",
                   "ExitCode": 7 if mode == "one_shot_failure" else 0},
@@ -158,11 +207,15 @@ elif args[:2] == ["container", "run"]:
     if mode == "unconfirmed" and generation[0] == "b":
         sys.exit(2)
     print(container_id)
-elif args[:3] == ["container", "inspect", "--"]:
-    container = containers[args[3]]
+elif args[:3] == ["container", "inspect", "--format"]:
+    assert args[4] == "--" and "Config.Env" not in args[3]
+    container = containers.get(args[5])
+    if container is None:
+        sys.exit(1)
     if mode == "changed_identity":
         container["Config"]["Labels"]["io.handy.generation"] = "expired"
-    print(json.dumps([container]))
+    evidence = dict(container, Config={"Labels": container["Config"]["Labels"]})
+    print(json.dumps(evidence))
 elif args[:5] == ["container", "stop", "--time", "3", "--"]:
     containers[args[5]]["State"]["Running"] = False
     state_path.write_text(json.dumps(containers))

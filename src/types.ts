@@ -77,6 +77,7 @@ export interface RuntimeEntry extends InstanceIdentity {
     platform: string;
     verified: boolean;
     networkAlias?: string | null;
+    gatewayPort?: number | null;
   };
   exitCode?: number;
   startedAt?: number;

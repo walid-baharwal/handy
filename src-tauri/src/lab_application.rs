@@ -1478,6 +1478,7 @@ impl HandyApplication {
         let isolated = data.isolated_process_binding(key.lab_id(), key.command_id())?;
         if !data.definitions.portable_launch_bindings_ready(
             key.command_id(),
+            key.lab_id(),
             Some(&binding.id),
             isolated.as_ref(),
         ) {

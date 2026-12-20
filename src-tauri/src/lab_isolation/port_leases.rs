@@ -56,7 +56,7 @@ pub struct PortLease {
     id: Uuid,
     claims: Arc<Mutex<BTreeMap<Uuid, PortAllocation>>>,
     allocation: PortAllocation,
-    socket: Option<BoundSocket>,
+    socket: Mutex<Option<BoundSocket>>,
 }
 
 enum BoundSocket {
@@ -144,7 +144,7 @@ impl PortAllocator {
                 id,
                 claims: Arc::clone(&self.claims),
                 allocation,
-                socket: Some(socket),
+                socket: Mutex::new(Some(socket)),
             });
         }
         Err(PortError::DynamicPortUnavailable)
@@ -158,8 +158,24 @@ impl PortLease {
 
     /// Release the socket immediately before the child bind. Retain this
     /// lease until failure or release so another Handy generation cannot race.
-    pub fn handoff(&mut self) {
-        self.socket.take();
+    pub fn handoff(&self) {
+        self.socket.lock().unwrap().take();
+    }
+
+    /// Reacquire the exact TCP socket after its Docker generation released it.
+    pub(crate) fn reclaim_tcp(&self) -> Result<(), PortError> {
+        let mut socket = self.socket.lock().unwrap();
+        if socket.is_some() {
+            return Ok(());
+        }
+        if self.allocation.transport != Transport::Tcp {
+            return Err(PortError::InvalidRequest);
+        }
+        *socket = Some(BoundSocket::Tcp(
+            TcpListener::bind((self.allocation.address, self.allocation.host_port))
+                .map_err(|error| Self::classify_launch_bind_error(&error))?,
+        ));
+        Ok(())
     }
 
     pub fn classify_launch_bind_error(error: &std::io::Error) -> PortError {
@@ -172,7 +188,7 @@ impl PortLease {
 
 impl Drop for PortLease {
     fn drop(&mut self) {
-        self.socket.take();
+        self.socket.get_mut().unwrap().take();
         self.claims.lock().unwrap().remove(&self.id);
     }
 }
@@ -234,7 +250,7 @@ mod tests {
             port: 0,
             transport: Transport::Tcp,
         };
-        let mut lease = allocator.reserve("default", "first", &request).unwrap();
+        let lease = allocator.reserve("default", "first", &request).unwrap();
         request.port = lease.allocation().host_port;
         lease.handoff();
         assert!(matches!(

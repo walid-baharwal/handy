@@ -12,12 +12,19 @@ pub use lab_application::{
 #[path = "integration_application.rs"]
 mod integration_application;
 pub use integration_application::{IntegrationApply, IntegrationPreview, IntegrationReceipt};
+#[path = "container_settings_application.rs"]
+mod container_settings_application;
 #[path = "endpoint_bridge.rs"]
 mod endpoint_bridge;
 #[path = "image_catalog_bridge.rs"]
 mod image_catalog_bridge;
 #[path = "network_application.rs"]
 mod network_application;
+pub(crate) use container_settings_application::ApprovedContainerSettings;
+pub use container_settings_application::{
+    ContainerDataSettings, ContainerSettings, ContainerSettingsPreview, ContainerSettingsRequest,
+    ContainerSettingsSummary, ContainerSettingsView, GatewaySettings,
+};
 #[path = "portable_application_export.rs"]
 mod portable_application_export;
 #[path = "portable_application_import.rs"]
@@ -943,7 +950,10 @@ impl HandyApplication {
                     !data.definitions.portable_runtime_kind_valid(id)
                         || !data
                             .definitions
-                            .missing_bindings(&data.definitions.definitions.services[*id])
+                            .missing_bindings_for_lab(
+                                &data.definitions.definitions.services[*id],
+                                lab_id,
+                            )
                             .is_empty()
                 })
                 .cloned()
@@ -1234,10 +1244,12 @@ impl HandyApplication {
                         // Readiness planning checked the exact scope, including isolated lab bindings.
                         continue;
                     }
-                    if !data
-                        .definitions
-                        .portable_launch_bindings_ready(id, selected_worktree, None)
-                    {
+                    if !data.definitions.portable_launch_bindings_ready(
+                        id,
+                        lab_id,
+                        selected_worktree,
+                        None,
+                    ) {
                         return Err(AppError::new(
                             "BINDING_UNRESOLVED",
                             "Connect this service to the local resources required by its imported definition",
@@ -1257,7 +1269,10 @@ impl HandyApplication {
                     }
                     if !data
                         .definitions
-                        .missing_bindings(&data.definitions.definitions.services[id])
+                        .missing_bindings_for_lab(
+                            &data.definitions.definitions.services[id],
+                            lab_id,
+                        )
                         .is_empty()
                     {
                         return Err(AppError::new(
@@ -1630,7 +1645,9 @@ impl HandyApplication {
                     match container {
                         Ok((engine, prepared, artifact)) => {
                             let started = self
-                                .launch_configured_container(&instance, engine, prepared, false)
+                                .launch_configured_container(
+                                    &instance, engine, prepared, &artifact, false,
+                                )
                                 .await;
                             if matches!(&started, Ok(StartDisposition::Managed)) {
                                 self.record_started_image(&operation.lab_id, id, artifact);
@@ -3196,6 +3213,7 @@ impl HandyApplication {
             }
         }
         self.require_edit_safe(&data, &next)?;
+        self.check_container_settings_changes(&data, &next)?;
         self.ensure_lab_worktree_retargets(&data, &next)?;
         let result = DefinitionApplied {
             request_id: request.request_id.clone(),
@@ -3332,6 +3350,7 @@ impl HandyApplication {
     ) -> Result<(), AppError> {
         if next.local.containers != data.definitions.local.containers {
             network_application::validate_members(&next.local.containers)?;
+            container_settings_application::validate_container_settings_document(&next)?;
         }
         match self.store.save(&next) {
             Ok(()) => self.publish_definitions(data, next),

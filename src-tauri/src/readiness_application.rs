@@ -521,7 +521,12 @@ impl HandyApplication {
                         .or(Some(binding.worktree_binding_id.as_str()))
                 });
                 let missing_portable = strict
-                    && !definitions.portable_launch_bindings_ready(id, selected_worktree, isolated);
+                    && !definitions.portable_launch_bindings_ready(
+                        id,
+                        lab_id,
+                        selected_worktree,
+                        isolated,
+                    );
                 let scoped = strict && data.is_isolated_lab(lab_id);
                 let needs_listener_proof = matches!(
                     &policy.probe,
@@ -1312,7 +1317,13 @@ impl ReadinessBackend for ApplicationReadiness {
                 PreparedNode::Container(engine, image, artifact) => {
                     let result = self
                         .app
-                        .launch_configured_container(&key, engine, image, node.policy.one_shot)
+                        .launch_configured_container(
+                            &key,
+                            engine,
+                            image,
+                            &artifact,
+                            node.policy.one_shot,
+                        )
                         .await;
                     if matches!(&result, Ok(StartDisposition::Managed)) {
                         self.app
@@ -1376,6 +1387,17 @@ impl ReadinessBackend for ApplicationReadiness {
                                 "LAB_NETWORK_MEMBER_UNVERIFIED" => "LAB_NETWORK_MEMBER_UNVERIFIED",
                                 "LAB_NETWORK_CLEANUP_PENDING" => "LAB_NETWORK_CLEANUP_PENDING",
                                 "LAB_NETWORK_MANIFEST_CONFLICT" => "LAB_NETWORK_MANIFEST_CONFLICT",
+                                "LOCAL_INPUT_CHANGED" => "LOCAL_INPUT_CHANGED",
+                                "LOCAL_INPUT_UNAVAILABLE" => "LOCAL_INPUT_UNAVAILABLE",
+                                "LOCAL_INPUT_APPROVAL_REQUIRED" => "LOCAL_INPUT_APPROVAL_REQUIRED",
+                                "LOCAL_GATEWAY_PORT_UNAVAILABLE" => {
+                                    "LOCAL_GATEWAY_PORT_UNAVAILABLE"
+                                }
+                                "LOCAL_GATEWAY_UNSUPPORTED" => "LOCAL_GATEWAY_UNSUPPORTED",
+                                "LOCAL_VOLUME_OCCUPIED" => "LOCAL_VOLUME_OCCUPIED",
+                                "LOCAL_VOLUME_UNVERIFIED" => "LOCAL_VOLUME_UNVERIFIED",
+                                "LOCAL_VOLUME_UNCONFIRMED" => "LOCAL_VOLUME_UNCONFIRMED",
+                                "BINDING_UNRESOLVED" => "BINDING_UNRESOLVED",
                                 _ => "START_FAILED",
                             });
                     Err(LaunchFailure {

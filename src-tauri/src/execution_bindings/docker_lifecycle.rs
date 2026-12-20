@@ -4,10 +4,15 @@ use super::docker_network::{
     valid_alias, valid_peer_settings, verify_bridge, NetworkClaim, NetworkError, NetworkIdentity,
     PeerSetting,
 };
+use super::docker_settings::{
+    safe_mount_source, supports_loopback_publish, valid_env_key, validate_targets,
+    verify_volume_writers, DockerLocalSettings, DockerSettingsError, LoopbackGateway,
+};
 use super::image_source::{
     resolve_selected, verify_running_image, ExactLocalBuild, ImageSelection, LaunchImage,
     RuntimeVerification, SelectionError,
 };
+use crate::local_service_inputs::ResolvedLocalInputs;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -17,12 +22,15 @@ const GENERATION_LABEL: &str = "io.handy.generation";
 const COMPOSE_PROJECT_LABEL: &str = "io.handy.compose-project";
 const COMPOSE_SERVICE_LABEL: &str = "io.handy.compose-service";
 const PULL_DEADLINE: Duration = Duration::from_secs(45);
+// Never copy Config.Env through the CLI output pipe.
+const INSPECT_EVIDENCE: &str = r#"{"Id":{{json .Id}},"Name":{{json .Name}},"Image":{{json .Image}},"Config":{"Labels":{{json .Config.Labels}}},"State":{{json .State}},"HostConfig":{{json .HostConfig}},"NetworkSettings":{{json .NetworkSettings}},"Mounts":{{json .Mounts}}}"#;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum LifecycleError {
     InvalidIdentity,
     InvalidLogLimit,
     LimitsUnsupported,
+    LocalSettings(DockerSettingsError),
     Network(NetworkError),
     StaleGeneration,
     IdentityMismatch,
@@ -66,6 +74,7 @@ pub struct PreparedImage {
     compose: Option<ComposeIdentity>,
     limits: DockerLimits,
     network: Option<ContainerNetwork>,
+    local_settings: DockerLocalSettings,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -98,6 +107,19 @@ impl PreparedImage {
 
     pub fn platform(&self) -> &str {
         &self.platform
+    }
+
+    pub fn with_local_settings(
+        mut self,
+        settings: DockerLocalSettings,
+    ) -> Result<Self, LifecycleError> {
+        settings.validate().map_err(LifecycleError::LocalSettings)?;
+        self.local_settings = settings;
+        Ok(self)
+    }
+
+    pub fn local_settings(&self) -> &DockerLocalSettings {
+        &self.local_settings
     }
 
     pub fn with_network(
@@ -184,6 +206,7 @@ pub struct ContainerClaim {
     instance: String,
     generation: String,
     image: PreparedImage,
+    used_transient_inputs: bool,
 }
 
 impl ContainerClaim {
@@ -321,6 +344,7 @@ impl<'a> DockerLifecycle<'a> {
             compose: None,
             limits: DockerLimits::default(),
             network: None,
+            local_settings: DockerLocalSettings::default(),
         })
     }
 
@@ -359,7 +383,7 @@ impl<'a> DockerLifecycle<'a> {
         generation: &str,
         image: PreparedImage,
     ) -> Result<ContainerClaim, LaunchFailure> {
-        self.launch_checked(instance, generation, image, false)
+        self.launch_with_inputs(instance, generation, image, None, false)
             .await
             .map(|(claim, _)| claim)
     }
@@ -370,14 +394,16 @@ impl<'a> DockerLifecycle<'a> {
         generation: &str,
         image: PreparedImage,
     ) -> Result<(ContainerClaim, DockerObservation), LaunchFailure> {
-        self.launch_checked(instance, generation, image, true).await
+        self.launch_with_inputs(instance, generation, image, None, true)
+            .await
     }
 
-    async fn launch_checked(
+    pub(crate) async fn launch_with_inputs(
         &self,
         instance: &str,
         generation: &str,
         image: PreparedImage,
+        inputs: Option<&ResolvedLocalInputs>,
         allow_exit: bool,
     ) -> Result<(ContainerClaim, DockerObservation), LaunchFailure> {
         if !valid_launch_key(instance, generation) {
@@ -406,6 +432,32 @@ impl<'a> DockerLifecycle<'a> {
                 .await
                 .map_err(LaunchFailure::Safe)?;
         }
+        if image
+            .local_settings
+            .volumes
+            .iter()
+            .any(|mount| !mount.claim.matches_instance(instance))
+        {
+            return Err(LaunchFailure::Safe(LifecycleError::LocalSettings(
+                DockerSettingsError::VolumeUnverified,
+            )));
+        }
+        let duplicate_peer_env = image.network_peers().iter().any(|peer| {
+            image
+                .local_settings
+                .environment
+                .contains_key(&peer.variable)
+                || inputs.is_some_and(|inputs| {
+                    inputs.environment_names().any(|key| key == peer.variable)
+                })
+        });
+        if duplicate_peer_env {
+            return Err(LaunchFailure::Safe(LifecycleError::LocalSettings(
+                DockerSettingsError::InvalidSettings,
+            )));
+        }
+        let mounts =
+            LaunchMounts::prepare(&image.local_settings, inputs).map_err(LaunchFailure::Safe)?;
         let peer_env: Vec<_> = image
             .network_peers()
             .iter()
@@ -459,8 +511,49 @@ impl<'a> DockerLifecycle<'a> {
         if let Some(memory) = &memory_arg {
             args.extend(["--memory", memory]);
         }
+        self.verify_local_settings(&image, None)
+            .await
+            .map_err(LaunchFailure::Safe)?;
+        let env_file = inputs
+            .map(ResolvedLocalInputs::docker_env_file)
+            .transpose()
+            .map_err(|_| {
+                LaunchFailure::Safe(LifecycleError::LocalSettings(
+                    DockerSettingsError::InvalidSettings,
+                ))
+            })?
+            .flatten();
+        let publish = image
+            .local_settings
+            .gateway
+            .map(LoopbackGateway::publish_argument);
+        if let Some(publish) = &publish {
+            args.extend(["--publish", publish]);
+        }
+        for mount in &mounts.arguments {
+            args.extend(["--mount", mount]);
+        }
+        if let Some(file) = &env_file {
+            let path =
+                file.path()
+                    .to_str()
+                    .ok_or(LaunchFailure::Safe(LifecycleError::LocalSettings(
+                        DockerSettingsError::InvalidSettings,
+                    )))?;
+            args.extend(["--env-file", path]);
+        }
+        let plain_env = image
+            .local_settings
+            .environment
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>();
+        for setting in &plain_env {
+            args.extend(["--env", setting]);
+        }
         args.extend(["--", image.id.as_str()]);
         let output = self.docker.run(&args).await;
+        drop(env_file);
         let output = match output {
             Ok(output) => output,
             Err(DockerReadError::LaunchFailed) => {
@@ -488,6 +581,7 @@ impl<'a> DockerLifecycle<'a> {
             instance: instance.into(),
             generation: generation.into(),
             image,
+            used_transient_inputs: inputs.is_some(),
         };
         let inspected = match self.inspect_claim(&claim).await {
             Ok(inspected) => inspected,
@@ -506,6 +600,12 @@ impl<'a> DockerLifecycle<'a> {
                 }
                 return Err(LaunchFailure::Safe(error));
             }
+        }
+        if let Err(error) = self.confirm_local_launch(&claim, &inspected, &mounts).await {
+            if let Err(cleanup_error) = self.stop(&claim).await {
+                return Err(unconfirmed(cleanup_error, generation, Some(claim)));
+            }
+            return Err(LaunchFailure::Safe(error));
         }
         let observed = observation(inspected.state);
         if matches!(observed, DockerObservation::Running)
@@ -535,6 +635,16 @@ impl<'a> DockerLifecycle<'a> {
             return Err(LifecycleError::LimitsUnsupported);
         }
         if inspected.state.running {
+            if claim
+                .image
+                .local_settings
+                .gateway
+                .is_some_and(|gateway| !inspected.matches_gateway(gateway))
+            {
+                return Err(LifecycleError::LocalSettings(
+                    DockerSettingsError::GatewayUnsupported,
+                ));
+            }
             if let Some(network) = &claim.image.network {
                 self.verify_attachment(&claim.id, network, &inspected)
                     .await?;
@@ -596,6 +706,11 @@ impl<'a> DockerLifecycle<'a> {
         inputs: ReplacementInputs<'_>,
     ) -> Result<ContainerClaim, ReplacementFailure> {
         let preparation = async {
+            if previous.used_transient_inputs {
+                return Err(LifecycleError::LocalSettings(
+                    DockerSettingsError::InvalidSettings,
+                ));
+            }
             if previous.generation != inputs.expected_generation {
                 return Err(LifecycleError::StaleGeneration);
             }
@@ -615,6 +730,9 @@ impl<'a> DockerLifecycle<'a> {
                 .with_limits(previous.image.limits)?;
             selected.compose = previous.image.compose.clone();
             selected.preserve_network_from(&previous.image)?;
+            selected = selected.with_local_settings(previous.image.local_settings.clone())?;
+            self.verify_local_settings(&selected, Some(&previous.id))
+                .await?;
             self.verify_prepared_network(&selected).await?;
             self.require_limit_support(selected.limits).await?;
             Ok(selected)
@@ -701,6 +819,94 @@ impl<'a> DockerLifecycle<'a> {
         Ok(data)
     }
 
+    pub async fn verify_local_settings(
+        &self,
+        image: &PreparedImage,
+        previous_container_id: Option<&str>,
+    ) -> Result<(), LifecycleError> {
+        let settings = &image.local_settings;
+        let files = settings.files.clone();
+        if !files.is_empty() {
+            tokio::task::spawn_blocking(move || {
+                files.iter().try_for_each(|file| file.revalidate())
+            })
+            .await
+            .map_err(|_| LifecycleError::LocalSettings(DockerSettingsError::FileChanged))?
+            .map_err(LifecycleError::LocalSettings)?;
+        }
+        if let Some(gateway) = settings.gateway {
+            if image.network.is_none() {
+                return Err(LifecycleError::LocalSettings(
+                    DockerSettingsError::GatewayUnsupported,
+                ));
+            }
+            supports_loopback_publish(self.docker)
+                .await
+                .map_err(LifecycleError::LocalSettings)?;
+            if let Some(id) = previous_container_id {
+                if !valid_container_id(id)
+                    || !self.inspect_container(id).await?.matches_gateway(gateway)
+                {
+                    return Err(LifecycleError::LocalSettings(
+                        DockerSettingsError::PortUnavailable,
+                    ));
+                }
+                gateway
+                    .verify_reachable()
+                    .await
+                    .map_err(LifecycleError::LocalSettings)?;
+            } else {
+                gateway
+                    .check_available()
+                    .map_err(LifecycleError::LocalSettings)?;
+            }
+        }
+        for volume in &settings.volumes {
+            verify_volume_writers(self.docker, &volume.claim, previous_container_id)
+                .await
+                .map_err(LifecycleError::LocalSettings)?;
+        }
+        Ok(())
+    }
+
+    async fn confirm_local_launch(
+        &self,
+        claim: &ContainerClaim,
+        container: &ContainerInfo,
+        mounts: &LaunchMounts,
+    ) -> Result<(), LifecycleError> {
+        if !mounts.expected.is_empty()
+            && !mounts.matches(container.mounts.as_deref().unwrap_or(&[]))
+        {
+            return Err(LifecycleError::LocalSettings(
+                DockerSettingsError::InvalidSettings,
+            ));
+        }
+        for volume in &claim.image.local_settings.volumes {
+            verify_volume_writers(self.docker, &volume.claim, Some(&claim.id))
+                .await
+                .map_err(LifecycleError::LocalSettings)?;
+        }
+        if let Some(gateway) = claim.image.local_settings.gateway {
+            if !container.state.running || !container.matches_gateway(gateway) {
+                return Err(LifecycleError::LocalSettings(
+                    DockerSettingsError::GatewayUnsupported,
+                ));
+            }
+            gateway
+                .verify_reachable()
+                .await
+                .map_err(LifecycleError::LocalSettings)?;
+            let after = self.inspect_claim(claim).await?;
+            if !after.state.running || !after.matches_gateway(gateway) {
+                return Err(LifecycleError::LocalSettings(
+                    DockerSettingsError::GatewayUnsupported,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn verify_prepared_network(
         &self,
         image: &PreparedImage,
@@ -780,20 +986,7 @@ impl<'a> DockerLifecycle<'a> {
                                 .is_some_and(|aliases| aliases.contains(&network.alias))
                     })
         });
-        let peers_verified = network.peers.iter().all(|peer| {
-            let prefix = format!("{}=", peer.variable);
-            let expected = format!("{prefix}{}", peer.alias);
-            let mut matching = container
-                .config
-                .env
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .filter(|value| value.starts_with(&prefix));
-            matching.next() == Some(&expected) && matching.next().is_none()
-        });
         if !confirmed
-            || !peers_verified
             || !self
                 .verify_network_claim(network)
                 .await?
@@ -837,8 +1030,18 @@ impl<'a> DockerLifecycle<'a> {
     }
 
     async fn inspect_container(&self, id: &str) -> Result<ContainerInfo, LifecycleError> {
-        let output = self.docker.run(&["container", "inspect", "--", id]).await?;
-        let [container]: [ContainerInfo; 1] =
+        let output = self
+            .docker
+            .run(&[
+                "container",
+                "inspect",
+                "--format",
+                INSPECT_EVIDENCE,
+                "--",
+                id,
+            ])
+            .await?;
+        let container: ContainerInfo =
             serde_json::from_slice(&output).map_err(|_| LifecycleError::IdentityMismatch)?;
         if container.id != id {
             return Err(LifecycleError::IdentityMismatch);
@@ -891,6 +1094,108 @@ fn lower_hex(input: &str) -> bool {
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+struct LaunchMounts {
+    arguments: Vec<String>,
+    expected: Vec<ContainerMountInfo>,
+}
+
+impl LaunchMounts {
+    fn prepare(
+        settings: &DockerLocalSettings,
+        inputs: Option<&ResolvedLocalInputs>,
+    ) -> Result<Self, LifecycleError> {
+        let extra = inputs.map_or(&[][..], ResolvedLocalInputs::file_mounts);
+        validate_targets(
+            settings
+                .targets()
+                .chain(extra.iter().map(|file| file.target.as_str())),
+        )
+        .map_err(LifecycleError::LocalSettings)?;
+        if let Some(inputs) = inputs {
+            if inputs
+                .environment_names()
+                .any(|key| !valid_env_key(key) || settings.environment.contains_key(key))
+            {
+                return Err(LifecycleError::LocalSettings(
+                    DockerSettingsError::InvalidSettings,
+                ));
+            }
+        }
+        let mut result = Self {
+            arguments: Vec::new(),
+            expected: Vec::new(),
+        };
+        for volume in &settings.volumes {
+            let name = &volume.claim.identity().name;
+            let target = &volume.target;
+            result.arguments.push(format!(
+                "type=volume,source={name},target={target},volume-nocopy"
+            ));
+            result.expected.push(ContainerMountInfo {
+                kind: "volume".into(),
+                source: String::new(),
+                name: Some(name.clone()),
+                destination: target.clone(),
+                writable: true,
+            });
+        }
+        for (source, target) in settings
+            .files
+            .iter()
+            .map(|file| (file.source(), file.target()))
+            .chain(
+                extra
+                    .iter()
+                    .map(|file| (file.source.as_path(), file.target.as_str())),
+            )
+        {
+            if !safe_mount_source(source)
+                || !source.is_absolute()
+                || !std::fs::symlink_metadata(source).is_ok_and(|metadata| metadata.is_file())
+                || source.canonicalize().ok().as_deref() != Some(source)
+            {
+                return Err(LifecycleError::LocalSettings(
+                    DockerSettingsError::FileChanged,
+                ));
+            }
+            let source = source.to_str().ok_or(LifecycleError::LocalSettings(
+                DockerSettingsError::FileChanged,
+            ))?;
+            result.arguments.push(format!(
+                "type=bind,source={source},target={target},readonly"
+            ));
+            result.expected.push(ContainerMountInfo {
+                kind: "bind".into(),
+                source: source.into(),
+                name: None,
+                destination: target.into(),
+                writable: false,
+            });
+        }
+        Ok(result)
+    }
+
+    fn matches(&self, actual: &[ContainerMountInfo]) -> bool {
+        self.expected.len() == actual.len()
+            && self.expected.iter().all(|expected| {
+                actual
+                    .iter()
+                    .filter(|candidate| {
+                        expected.kind == candidate.kind
+                            && expected.destination == candidate.destination
+                            && expected.writable == candidate.writable
+                            && if expected.kind == "volume" {
+                                expected.name == candidate.name
+                            } else {
+                                expected.source == candidate.source
+                            }
+                    })
+                    .count()
+                    == 1
+            })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ContainerInfo {
@@ -901,12 +1206,38 @@ struct ContainerInfo {
     host_config: Option<ContainerHostConfig>,
     name: Option<String>,
     network_settings: Option<ContainerNetworkSettings>,
+    mounts: Option<Vec<ContainerMountInfo>>,
 }
+
+#[derive(Deserialize)]
+struct ContainerMountInfo {
+    #[serde(rename = "Type")]
+    kind: String,
+    #[serde(rename = "Name")]
+    name: Option<String>,
+    #[serde(rename = "Source")]
+    source: String,
+    #[serde(rename = "Destination")]
+    destination: String,
+    #[serde(rename = "RW")]
+    writable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct HostPortBinding {
+    #[serde(rename = "HostIp")]
+    host_ip: String,
+    host_port: String,
+}
+
+type ContainerPorts = HashMap<String, Option<Vec<HostPortBinding>>>;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ContainerNetworkSettings {
     networks: HashMap<String, ContainerNetworkEndpoint>,
+    ports: Option<ContainerPorts>,
 }
 
 #[derive(Deserialize)]
@@ -920,6 +1251,32 @@ struct ContainerNetworkEndpoint {
 }
 
 impl ContainerInfo {
+    fn matches_gateway(&self, gateway: LoopbackGateway) -> bool {
+        let target = gateway.binding_key();
+        let port = gateway.host_port.to_string();
+        let matches = |ports: &ContainerPorts| {
+            let mut published = ports.iter().filter_map(|(target, bindings)| {
+                bindings
+                    .as_ref()
+                    .filter(|bindings| !bindings.is_empty())
+                    .map(|bindings| (target, bindings))
+            });
+            matches!(published.next(),
+                Some((key, binding)) if key == &target && binding.len() == 1
+                    && binding[0].host_ip == "127.0.0.1" && binding[0].host_port == port)
+                && published.next().is_none()
+        };
+        self.host_config
+            .as_ref()
+            .and_then(|config| config.port_bindings.as_ref())
+            .is_some_and(matches)
+            && self
+                .network_settings
+                .as_ref()
+                .and_then(|network| network.ports.as_ref())
+                .is_some_and(matches)
+    }
+
     fn has_limits(&self, limits: DockerLimits) -> bool {
         limits.is_empty()
             || self.host_config.as_ref().is_some_and(|config| {
@@ -949,6 +1306,8 @@ struct ContainerHostConfig {
     nano_cpus: Option<u64>,
     #[serde(rename = "Memory")]
     memory: Option<u64>,
+    #[serde(rename = "PortBindings")]
+    port_bindings: Option<ContainerPorts>,
 }
 
 fn observation(state: ContainerState) -> DockerObservation {
@@ -963,7 +1322,6 @@ fn observation(state: ContainerState) -> DockerObservation {
 #[serde(rename_all = "PascalCase")]
 struct ContainerConfig {
     labels: HashMap<String, String>,
-    env: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -1323,6 +1681,164 @@ mod tests {
             None
         );
         assert!(lifecycle.is_running(&neighbor).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn volume_and_readonly_file_survive_switch_and_reject_drift() {
+        use crate::execution_bindings::docker_settings::{
+            create_volume, verify_volume, ReadOnlyFile, VolumeIntent, VolumeMount,
+        };
+        use crate::instance::InstanceKey;
+
+        let (fixture, docker) = Fixture::new("mixed_lab").await;
+        let lifecycle = DockerLifecycle::new(&docker);
+        let lab = "a".repeat(32);
+        let intent =
+            VolumeIntent::new(&lab, "api", "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa").unwrap();
+        let volume = create_volume(&docker, &intent).await.unwrap();
+        assert_eq!(
+            create_volume(&docker, &intent).await,
+            Err(DockerSettingsError::VolumeUnverified)
+        );
+        let root = fixture.0.canonicalize().unwrap();
+        let file = root.join("settings.txt");
+        std::fs::write(&file, "approved").unwrap();
+        let settings = DockerLocalSettings {
+            volumes: vec![VolumeMount {
+                claim: volume.clone(),
+                target: "/data".into(),
+            }],
+            files: vec![ReadOnlyFile::approve(&root, &file, "/app/settings.txt").unwrap()],
+            ..DockerLocalSettings::default()
+        };
+        let images = [
+            docker.inspect(OLD).await.unwrap(),
+            docker.inspect(NEW).await.unwrap(),
+        ];
+        let cache = SelectorCache::new(&images);
+        let generation = uuid::Uuid::new_v4().to_string();
+        let replacement = uuid::Uuid::new_v4().to_string();
+        let rollback = uuid::Uuid::new_v4().to_string();
+        let key = InstanceKey::new(&lab, "api").encoded();
+        let prepared = lifecycle
+            .prepare(local(OLD), &cache, &[])
+            .await
+            .unwrap()
+            .with_local_settings(settings)
+            .unwrap();
+        let original = lifecycle
+            .launch(&key, &generation, prepared.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            lifecycle.launch(&key, &replacement, prepared).await,
+            Err(LaunchFailure::Safe(LifecycleError::LocalSettings(
+                DockerSettingsError::VolumeOccupied
+            )))
+        );
+        let inputs = || ReplacementInputs {
+            expected_generation: &generation,
+            next_generation: &replacement,
+            rollback_generation: &rollback,
+            selection: local(NEW),
+            cache: &cache,
+            local_builds: &[],
+        };
+        std::fs::write(&file, "modified").unwrap();
+        let rejected = lifecycle.replace(original, inputs()).await;
+        let Err(ReplacementFailure::Preflight { error, previous }) = rejected else {
+            panic!("replacement must preserve the old generation")
+        };
+        assert_eq!(
+            error,
+            LifecycleError::LocalSettings(DockerSettingsError::FileChanged)
+        );
+        assert!(lifecycle.is_running(&previous).await.unwrap());
+        std::fs::write(&file, "approved").unwrap();
+        let modified = lifecycle.replace(previous, inputs()).await.unwrap();
+        assert_eq!(modified.image_id(), NEW);
+        assert!(fixture.calls().iter().any(|call| call
+            .iter()
+            .any(|arg| arg.ends_with("target=/app/settings.txt,readonly"))));
+        assert_eq!(
+            verify_volume(&docker, volume.identity()).await,
+            Ok(volume.clone())
+        );
+        lifecycle.stop(&modified).await.unwrap();
+        assert_eq!(verify_volume(&docker, volume.identity()).await, Ok(volume));
+        assert!(!fixture
+            .calls()
+            .iter()
+            .any(|call| call.starts_with(&["volume".into(), "rm".into()])));
+    }
+
+    #[tokio::test]
+    async fn loopback_gateway_requires_safe_engine_and_exact_effective_mapping() {
+        use crate::execution_bindings::docker_network::{create_bridge, NetworkIntent};
+        use crate::instance::InstanceKey;
+
+        let (fixture, docker) = Fixture::new("unsafe_publish_version").await;
+        let lifecycle = DockerLifecycle::new(&docker);
+        let key = InstanceKey::default_for("gateway").encoded();
+        let intent = NetworkIntent::new("default", "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa").unwrap();
+        let bridge = create_bridge(&docker, &intent).await.unwrap();
+        let images = [docker.inspect(OLD).await.unwrap()];
+        let cache = SelectorCache::new(&images);
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let publication = LoopbackGateway {
+            host_port,
+            container_port: 8080,
+        };
+        let prepared = lifecycle
+            .prepare(local(OLD), &cache, &[])
+            .await
+            .unwrap()
+            .with_network(bridge, "gateway", vec![])
+            .unwrap()
+            .with_local_settings(DockerLocalSettings {
+                gateway: Some(publication),
+                ..DockerLocalSettings::default()
+            })
+            .unwrap();
+        assert_eq!(
+            lifecycle.launch(&key, FIRST, prepared.clone()).await,
+            Err(LaunchFailure::Safe(LifecycleError::LocalSettings(
+                DockerSettingsError::GatewayUnsupported
+            )))
+        );
+        assert!(!fixture
+            .calls()
+            .iter()
+            .any(|call| call.starts_with(&["container".into(), "run".into()])));
+
+        std::fs::write(fixture.0.join("mode"), "ok").unwrap();
+        // Fake Docker records its effective mapping, while a CI-only listener
+        // simulates the post-launch reachability step separately from real-engine smoke.
+        let state = fixture.0.join("state");
+        let listener = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(6), async move {
+                while !state.is_file() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                tokio::net::TcpListener::bind(("127.0.0.1", host_port))
+                    .await
+                    .unwrap()
+                    .accept()
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        });
+        let claim = lifecycle.launch(&key, FIRST, prepared).await.unwrap();
+        listener.await.unwrap();
+        assert!(lifecycle.is_running(&claim).await.unwrap());
+        assert!(fixture.calls().iter().any(|call| call
+            .iter()
+            .any(|arg| arg == &publication.publish_argument())));
+        lifecycle.stop(&claim).await.unwrap();
     }
 
     #[tokio::test]
@@ -1767,7 +2283,18 @@ impl DockerLifecycle<'_> {
         if !matches!(self.docker.daemon_id().await, Ok(id) if id == expected.daemon_id) {
             return Unavailable;
         }
-        let output = match self.docker.run(&["container", "inspect", "--", id]).await {
+        let output = match self
+            .docker
+            .run(&[
+                "container",
+                "inspect",
+                "--format",
+                INSPECT_EVIDENCE,
+                "--",
+                id,
+            ])
+            .await
+        {
             Ok(output) => output,
             Err(_) => {
                 let selector = format!("id={id}");
@@ -1790,11 +2317,8 @@ impl DockerLifecycle<'_> {
                 };
             }
         };
-        let Ok(containers) = serde_json::from_slice::<Vec<ContainerInfo>>(&output) else {
+        let Ok(container) = serde_json::from_slice::<ContainerInfo>(&output) else {
             return Unavailable;
-        };
-        let [container] = containers.as_slice() else {
-            return Changed;
         };
         if container.id != id
             || container.image != expected.image_id

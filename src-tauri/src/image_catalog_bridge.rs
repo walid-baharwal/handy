@@ -1,9 +1,11 @@
+use super::container_settings_application::{scoped_container_settings, settings_summary};
 use super::*;
 use crate::execution_bindings::compose::{
     inspect_compose_json_for_connectivity, ComposeError, ComposeInputs, ComposePlan,
 };
 use crate::execution_bindings::docker_images::{DockerImage, LocalDockerImages, SelectorCache};
 use crate::execution_bindings::docker_lifecycle::{DockerLifecycle, PreparedImage};
+use crate::execution_bindings::docker_settings::DockerSettingsError;
 use crate::execution_bindings::image_catalog_app::{
     ImageArtifactRef, ImageAuthority, ImageCandidatePage, ImageCandidateRecord, ImageCatalogApp,
     ImageCatalogError, ImageCatalogRequest, ImageCatalogScope, ImageEvidence, ImagePreviewRequest,
@@ -180,7 +182,10 @@ fn docker_unavailable() -> AppError {
     )
 }
 
-fn scope_binding(data: &Data, scope: &ImageCatalogScope) -> Result<ContainerBinding, AppError> {
+pub(super) fn scope_binding(
+    data: &Data,
+    scope: &ImageCatalogScope,
+) -> Result<ContainerBinding, AppError> {
     data.require_known_lab(&scope.lab_id)?;
     service_binding(data, &scope.service_id)
 }
@@ -203,6 +208,39 @@ fn service_binding(data: &Data, service_id: &str) -> Result<ContainerBinding, Ap
                 "Configure a local container binding for this service",
             )
         })
+}
+
+pub(super) fn settings_approval_artifact(
+    data: &Data,
+    scope: &ImageCatalogScope,
+    binding: &ContainerBinding,
+    candidate: Option<&str>,
+    restore: bool,
+) -> Result<ImageArtifactRef, AppError> {
+    if restore && candidate.is_some() {
+        return Err(AppError::new(
+            "INVALID_LOCAL_INPUTS",
+            "Choose one exact image to approve",
+        ));
+    }
+    let versions = versions(data, scope);
+    if !restore && candidate.is_none() {
+        return Ok(versions.current.unwrap_or_else(|| binding.artifact.clone()));
+    }
+    cache_catalog_configuration(data, scope, binding)?;
+    data.image_operations
+        .catalog
+        .candidate_artifact(
+            &ImagePreviewRequest {
+                scope: scope.clone(),
+                candidate_id: candidate.map(str::to_owned),
+                restore,
+                pull_requested: false,
+                expected_session_id: String::new(),
+            },
+            &versions,
+        )
+        .map_err(image_error)
 }
 
 fn versions(data: &Data, scope: &ImageCatalogScope) -> ImageVersionRecord {
@@ -560,7 +598,7 @@ impl HandyApplication {
         actor: Actor,
     ) -> Result<ImageVersionPreview, AppError> {
         let _network_guard = self.network_gate.lock().await;
-        let (binding, artifact, generation, previous) = {
+        let (binding, artifact, generation, previous, settings, current_id) = {
             let data = self.data.lock().unwrap();
             let binding = scope_binding(&data, &request.scope)?;
             let compose = compose_plan(&data, &request.scope, &binding)?;
@@ -585,13 +623,28 @@ impl HandyApplication {
                 ));
             }
             validate_compose_candidate(compose.as_ref(), &artifact)?;
-            (binding, artifact, entry.generation_id, previous)
+            let settings = self.checked_launch_settings(&data, &key, &binding, &artifact)?;
+            let current_id = entry.container.and_then(|container| container.runtime_id);
+            (
+                binding,
+                artifact,
+                entry.generation_id,
+                previous,
+                settings,
+                current_id,
+            )
         };
         if let Some(identity) = previous.prepared.network_identity() {
             self.verify_scoped_bridge(&previous.docker, identity)
                 .await?;
         }
         let engine = self.local_container_engine(&binding).await?;
+        if settings.is_some() {
+            DockerLifecycle::new(&engine)
+                .verify_local_settings(&previous.prepared, current_id.as_deref())
+                .await
+                .map_err(local_settings_error)?;
+        }
         let observed = observe_image(&engine, &artifact).await?;
         let cache = SelectorCache::new(&observed);
         let data = self.data.lock().unwrap();
@@ -606,6 +659,11 @@ impl HandyApplication {
         }
         let scope = request.scope.clone();
         let connectivity = self.connectivity_view(&data, &scope.lab_id, &scope.service_id)?;
+        let summary = settings_summary(&data, &key);
+        if summary.revision != settings.as_ref().map(|settings| settings.revision) {
+            return Err(image_error(ImageCatalogError::StalePreview));
+        }
+        self.checked_launch_settings(&data, &key, &binding, &artifact)?;
         let limits = previous.prepared.limits();
         let owners = [owner];
         let versions = versions(&data, &scope);
@@ -631,6 +689,7 @@ impl HandyApplication {
                     actor_id: &actor.kind,
                     generation_id: entry.generation_id.as_deref().unwrap_or_default(),
                     owner_ids: &owners,
+                    settings_revision: summary.revision,
                     versions: &versions,
                 },
                 &cache.views(),
@@ -638,6 +697,7 @@ impl HandyApplication {
             )
             .map(|mut preview| {
                 preview.connectivity = Some(connectivity);
+                preview.service_settings = summary.revision.is_some().then_some(summary);
                 preview.applied_limits = (!limits.is_empty()).then_some(limits);
                 preview
             })
@@ -683,7 +743,7 @@ impl HandyApplication {
             .catalog
             .scope_for_preview(&request, &actor.kind)
             .map_err(image_error)?;
-        scope_binding(&data, &scope)?;
+        let binding = scope_binding(&data, &scope)?;
         let key = instance(&scope);
         let (owner, entry) = self.sole_binding_owner(&data, &key)?;
         self.require_verified_image_instance(&key)?;
@@ -699,10 +759,13 @@ impl HandyApplication {
                     actor_id: &actor.kind,
                     generation_id: entry.generation_id.as_deref().unwrap_or_default(),
                     owner_ids: &owners,
+                    settings_revision: scoped_container_settings(&data, &key)
+                        .map(|settings| settings.revision),
                     versions: &versions(&data, &scope),
                 },
             )
             .map_err(image_error)?;
+        self.checked_launch_settings(&data, &key, &binding, &intent.artifact)?;
         if intent.restoring != restoring {
             return Err(image_error(ImageCatalogError::StalePreview));
         }
@@ -760,6 +823,11 @@ impl HandyApplication {
             let binding = data.definitions.local.containers.get(service_id)?.clone();
             if let Some(frozen) = self.runtime.frozen_container(&instance(&scope)) {
                 if let Some(current) = versions(&data, &scope).current {
+                    if let Err(error) =
+                        self.checked_launch_settings(&data, &instance(&scope), &binding, &current)
+                    {
+                        return Some(Err(error));
+                    }
                     return Some(Ok((frozen.docker, frozen.prepared, current)));
                 }
                 return Some(Err(AppError::new(
@@ -789,6 +857,11 @@ impl HandyApplication {
                         .and_then(super::lab_application::snapshot_artifact)
                 })
                 .unwrap_or_else(|| binding.artifact.clone());
+            if let Err(error) =
+                self.checked_launch_settings(&data, &instance(&scope), &binding, &selected)
+            {
+                return Some(Err(error));
+            }
             (binding, selected)
         };
         let launch = async {
@@ -1121,7 +1194,7 @@ impl HandyApplication {
         key: &InstanceKey,
     ) -> Result<(), AppError> {
         let _network_guard = self.network_gate.lock().await;
-        let (binding, previous) = {
+        let (binding, previous, local_settings, current_id) = {
             let data = self.data.lock().unwrap();
             let (owner, entry) = self.sole_binding_owner(&data, key)?;
             let current = versions(&data, &intent.scope).current;
@@ -1137,7 +1210,16 @@ impl HandyApplication {
                     "No verified container generation is available",
                 )
             })?;
-            (scope_binding(&data, &intent.scope)?, previous)
+            let binding = scope_binding(&data, &intent.scope)?;
+            let settings = self.checked_launch_settings(&data, key, &binding, &intent.artifact)?;
+            if settings.as_ref().map(|settings| settings.revision) != intent.settings_revision {
+                return Err(image_error(ImageCatalogError::StalePreview));
+            }
+            if let Some(previous_artifact) = current.as_ref() {
+                self.checked_launch_settings(&data, key, &binding, previous_artifact)?;
+            }
+            let current_id = entry.container.and_then(|container| container.runtime_id);
+            (binding, previous, settings, current_id)
         };
         let prior = previous
             .docker
@@ -1190,10 +1272,25 @@ impl HandyApplication {
                 ));
             }
         }
-        DockerLifecycle::new(&engine)
+        let lifecycle = DockerLifecycle::new(&engine);
+        lifecycle
             .require_limit_support(limits)
             .await
             .map_err(|_| image_limit_error())?;
+        let resolved_inputs = if let Some(settings) = &local_settings {
+            prepared = prepared
+                .with_local_settings(previous.prepared.local_settings().clone())
+                .map_err(local_settings_error)?;
+            lifecycle
+                .verify_local_settings(&prepared, current_id.as_deref())
+                .await
+                .map_err(local_settings_error)?;
+            settings
+                .resolve_inputs(&self.profile_directory, &self.runtime.environment)
+                .map(Some)?
+        } else {
+            None
+        };
         if !self
             .runtime
             .release_managed_instance(key)
@@ -1206,18 +1303,23 @@ impl HandyApplication {
             ));
         }
         let identity = prepared.network_identity().cloned();
-        if self
+        let environment = resolved_inputs.as_ref().map_or_else(
+            || self.runtime.environment.clone(),
+            |resolved| Arc::new(resolved.redactor(&self.runtime.environment)),
+        );
+        let launch = crate::runtime::ContainerLaunchSettings {
+            docker: engine.clone(),
+            prepared,
+            environment,
+            one_shot: previous.one_shot,
+            gateway_lease: previous.gateway_lease.clone(),
+            resolved_inputs,
+        };
+        let launch_result = self
             .runtime
-            .launch_container_with_mode(
-                key,
-                Arc::clone(&engine),
-                prepared,
-                previous.environment.clone(),
-                previous.one_shot,
-            )
-            .await
-            .is_ok()
-        {
+            .launch_container_with_settings(key, launch)
+            .await;
+        if launch_result.is_ok() {
             if let Some(identity) = &identity {
                 self.verify_scoped_bridge(&engine, identity)
                     .await
@@ -1236,26 +1338,36 @@ impl HandyApplication {
                 "Replacement failed and retains its cleanup obligation",
             ));
         }
+        let launch_error = launch_result
+            .err()
+            .as_deref()
+            .and_then(local_replacement_failure);
+        if local_settings.as_ref().is_some_and(|settings| {
+            intent
+                .expected_current
+                .as_ref()
+                .is_none_or(|artifact| settings.check_artifact(&binding, artifact).is_err())
+        }) {
+            return Err(AppError::new("LOCAL_INPUT_CHANGED", "Replacement failed and the previous approved inputs changed; review before restoring"));
+        }
+        let previous_engine = previous.docker.clone();
         if self
             .runtime
-            .launch_container_with_mode(
-                key,
-                Arc::clone(&previous.docker),
-                previous.prepared,
-                previous.environment,
-                previous.one_shot,
-            )
+            .launch_container_with_settings(key, previous)
             .await
             .is_ok()
         {
             if let Some(identity) = &identity {
-                self.verify_scoped_bridge(&previous.docker, identity).await.map_err(|_| {
+                self.verify_scoped_bridge(&previous_engine, identity).await.map_err(|_| {
                     AppError::new("REPLACEMENT_CLEANUP_PENDING", "The previous image launched but exact lab membership could not be confirmed")
                 })?;
             }
             return Err(AppError::new(
                 "REPLACEMENT_RESTORED",
-                "Replacement failed; the previous image was restored",
+                launch_error.as_ref().map_or_else(
+                    || "Replacement failed; the previous image was restored".to_owned(),
+                    |failure| format!("{}; the previous image was restored", failure.message),
+                ),
             ));
         }
         if self.runtime.entry_instance(key).managed {
@@ -1264,9 +1376,22 @@ impl HandyApplication {
                 "The previous image could not be restored and retains its cleanup obligation",
             ));
         }
-        Err(AppError::new(
-            "REPLACEMENT_FAILED",
-            "The replacement failed and the previous image could not be restored",
+        Err(launch_error.map_or_else(
+            || {
+                AppError::new(
+                    "REPLACEMENT_FAILED",
+                    "The replacement failed and the previous image could not be restored",
+                )
+            },
+            |failure| {
+                AppError::new(
+                    &failure.code,
+                    format!(
+                        "{}; the previous image could not be restored",
+                        failure.message
+                    ),
+                )
+            },
         ))
     }
 }
@@ -1924,4 +2049,52 @@ impl HandyApplication {
         }
         self.checkpoint(&mut self.data.lock().unwrap(), operation);
     }
+}
+
+fn local_settings_error(
+    error: crate::execution_bindings::docker_lifecycle::LifecycleError,
+) -> AppError {
+    use crate::execution_bindings::docker_lifecycle::LifecycleError::LocalSettings;
+    match error {
+        LocalSettings(
+            DockerSettingsError::GatewayUnsupported | DockerSettingsError::GatewayUnreachable,
+        ) => AppError::new(
+            "LOCAL_GATEWAY_UNSUPPORTED",
+            "The approved engine could not verify a reachable IPv4 loopback gateway",
+        ),
+        LocalSettings(DockerSettingsError::PortUnavailable) => AppError::new(
+            "LOCAL_GATEWAY_PORT_UNAVAILABLE",
+            "The fixed loopback port could not be verified",
+        ),
+        LocalSettings(DockerSettingsError::VolumeOccupied) => AppError::new(
+            "LOCAL_VOLUME_OCCUPIED",
+            "The approved data volume has another writer",
+        ),
+        LocalSettings(
+            DockerSettingsError::VolumeUnverified | DockerSettingsError::Unconfirmed { .. },
+        ) => AppError::new(
+            "LOCAL_VOLUME_UNVERIFIED",
+            "The selected persistent volume could not be verified",
+        ),
+        LocalSettings(DockerSettingsError::FileChanged) => {
+            super::container_settings_application::local_input_changed()
+        }
+        _ => AppError::new(
+            "LOCAL_INPUT_UNAVAILABLE",
+            "The approved local inputs could not be verified on the selected engine",
+        ),
+    }
+}
+
+fn local_replacement_failure(error: &str) -> Option<AppError> {
+    let (code, _) = error.split_once(':')?;
+    let message = match code {
+        "LOCAL_GATEWAY_PORT_UNAVAILABLE" => "The fixed loopback port became unavailable",
+        "LOCAL_GATEWAY_UNSUPPORTED" => "The engine could not verify the loopback gateway",
+        "LOCAL_VOLUME_OCCUPIED" => "Another container holds the approved data volume",
+        "LOCAL_VOLUME_UNVERIFIED" => "The approved data volume could not be verified",
+        "LOCAL_INPUT_UNAVAILABLE" => "The approved local inputs could not be verified",
+        _ => return None,
+    };
+    Some(AppError::new(code, message))
 }

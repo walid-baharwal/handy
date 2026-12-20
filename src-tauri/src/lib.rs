@@ -33,6 +33,8 @@ pub mod ipc;
 #[cfg(feature = "core")]
 pub mod lab_isolation;
 #[cfg(feature = "core")]
+pub mod local_service_inputs;
+#[cfg(feature = "core")]
 pub mod mcp;
 mod model;
 #[cfg(feature = "core")]
@@ -94,7 +96,9 @@ mod desktop {
     use crate::lab_isolation::lab_snapshots::{LabSnapshot, RestoreIntent, RestoreReview};
 
     use crate::application::{
-        ConnectivityView, ResourcePlan, ResourcePolicyView, ResourceStatus, ResourceUsageView,
+        ConnectivityView, ContainerSettingsPreview, ContainerSettingsRequest,
+        ContainerSettingsSummary, ContainerSettingsView, ResourcePlan, ResourcePolicyView,
+        ResourceStatus, ResourceUsageView,
     };
     use crate::model::{Config, Group, HandyCommand, Project, TargetRef};
     use crate::portable::{
@@ -268,6 +272,32 @@ mod desktop {
         state: State<'_, AppState>,
     ) -> Result<ConnectivityView, AppError> {
         state.core.container_connectivity(&lab_id, &service_id)
+    }
+
+    #[tauri::command]
+    fn get_container_settings(
+        lab_id: String,
+        service_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<ContainerSettingsView, AppError> {
+        state.core.container_settings(&lab_id, &service_id)
+    }
+
+    #[tauri::command]
+    fn get_container_settings_summary(
+        lab_id: String,
+        service_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<ContainerSettingsSummary, AppError> {
+        state.core.container_settings_summary(&lab_id, &service_id)
+    }
+
+    #[tauri::command]
+    async fn preview_container_settings(
+        request: ContainerSettingsRequest,
+        state: State<'_, AppState>,
+    ) -> Result<ContainerSettingsPreview, AppError> {
+        state.core.preview_container_settings(request).await
     }
 
     #[tauri::command]
@@ -770,9 +800,13 @@ mod desktop {
     #[tauri::command]
     fn list_portable_binding_requirements(
         service_id: String,
+        lab_id: Option<String>,
         state: State<'_, AppState>,
     ) -> Result<PortableBindingView, AppError> {
-        state.core.list_portable_binding_requirements(&service_id)
+        state.core.list_portable_binding_requirements_for_lab(
+            &service_id,
+            lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID),
+        )
     }
 
     #[tauri::command]
@@ -1021,6 +1055,9 @@ mod desktop {
                 get_desktop_container_binding,
                 save_desktop_container_binding,
                 get_container_connectivity,
+                get_container_settings,
+                get_container_settings_summary,
+                preview_container_settings,
                 list_approved_endpoints,
                 save_approved_endpoint,
                 remove_approved_endpoint,

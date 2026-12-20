@@ -10,21 +10,24 @@ export interface DefinitionEditorProps {
   onApplied: () => void;
 }
 
-interface Review {
-  preview: DefinitionPreview;
+interface Review<T = DefinitionPreview> {
+  preview: T;
   requestId: string;
   attempted: boolean;
 }
 
-export function useDefinitionReview<T>(
-  editor: DefinitionEditorProps,
-  previewChange: (draft: T, revision: number) => Promise<DefinitionPreview>,
-) {
+export function useDefinitionReview<
+  T,
+  P extends Pick<
+    DefinitionPreview,
+    "previewId" | "sessionId" | "configRevision"
+  > = DefinitionPreview,
+>(editor: DefinitionEditorProps, previewChange: (draft: T, revision: number) => Promise<P>) {
   const [base, setBase] = useState({
     revision: editor.initialRevision,
     sessionId: editor.sessionId,
   });
-  const [review, setReview] = useState<Review>();
+  const [review, setReview] = useState<Review<P>>();
   const [previewing, setPreviewing] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState("");

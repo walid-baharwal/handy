@@ -13,3 +13,6 @@ For resource planning, inspect the selected lab's status and plan the exact targ
 
 
 For connected labs, inspect the selected service's connectivity in the existing image list and preview. Check approved alias and peers, observed attachment and the operation outcome. Expect peers to reconnect after a replacement. A portable export shares the saved baseline. Keep local connectivity approval in the recipient desktop and place needed fixture aliases and internal ports in the accompanying setup note.
+
+
+Local container input requirements transfer as logical slots. Use the scoped image settings summary to identify the missing category. The recipient configures local inputs and approves the exact image in **Lab service settings** before starting or replacing it.

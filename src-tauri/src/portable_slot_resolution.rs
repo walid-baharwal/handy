@@ -1,6 +1,7 @@
 use super::{DefinitionDocument, LocalExecution};
 use crate::dependency_graph::ReadinessProbe;
 use crate::execution_bindings::image_catalog_app::ImageArtifactRef;
+use crate::instance::{InstanceKey, DEFAULT_LAB_ID};
 use crate::portable::{BindingSlot, LaunchSpec, PortableSlotLink, SlotKind};
 use std::path::Path;
 
@@ -18,6 +19,15 @@ impl DefinitionDocument {
     }
 
     pub(crate) fn portable_slot_resolved(&self, service_id: &str, slot: &BindingSlot) -> bool {
+        self.portable_slot_resolved_in_lab(service_id, slot, DEFAULT_LAB_ID)
+    }
+
+    pub(crate) fn portable_slot_resolved_in_lab(
+        &self,
+        service_id: &str,
+        slot: &BindingSlot,
+        lab_id: &str,
+    ) -> bool {
         let Some(service) = self.definitions.services.get(service_id) else {
             return false;
         };
@@ -182,7 +192,61 @@ impl DefinitionDocument {
             // A lab assignment depends on the selected lab's isolated process settings.
             // A definition-level link cannot grant that assignment.
             SlotKind::LabRoot => false,
+            SlotKind::LoopbackPort
+            | SlotKind::PersistentData
+            | SlotKind::ConfigFile
+            | SlotKind::SecretInput
+            | SlotKind::ContainerEnvironment
+            | SlotKind::LocalEndpoint => {
+                let required = imported.map_or(1, |imported| {
+                    imported
+                        .slots
+                        .iter()
+                        .filter(|id| {
+                            self.local
+                                .portable_slots
+                                .get(*id)
+                                .is_some_and(|required| required.kind == slot.kind)
+                        })
+                        .count()
+                });
+                required > 0
+                    && self.container_input_slot_count(
+                        &InstanceKey::new(lab_id, service_id),
+                        slot.kind,
+                    ) >= required
+            }
         }
+    }
+
+    pub(crate) fn container_input_slot_count(&self, key: &InstanceKey, kind: SlotKind) -> usize {
+        let Some(approval) = self.local.container_settings.get(&key.encoded()) else {
+            return 0;
+        };
+        let settings = &approval.settings;
+        match kind {
+            SlotKind::LoopbackPort => usize::from(settings.gateway.is_some()),
+            SlotKind::PersistentData => usize::from(settings.data.is_some()),
+            SlotKind::ConfigFile => settings.inputs.files.len(),
+            SlotKind::SecretInput => settings.inputs.secrets.len(),
+            SlotKind::ContainerEnvironment => settings.inputs.environment.len(),
+            SlotKind::LocalEndpoint => usize::from(settings.inputs.local_endpoint.is_some()),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn portable_container_inputs_ready(&self, service_id: &str, lab_id: &str) -> bool {
+        self.local
+            .portable_services
+            .get(service_id)
+            .is_none_or(|imported| {
+                imported.slots.iter().all(|id| {
+                    self.local.portable_slots.get(id).is_some_and(|slot| {
+                        !slot.kind.is_container_input()
+                            || self.portable_slot_resolved_in_lab(service_id, slot, lab_id)
+                    })
+                })
+            })
     }
 
     pub(crate) fn portable_settings_changed(&self, next: &Self, id: &str) -> bool {
@@ -267,6 +331,7 @@ impl DefinitionDocument {
     pub(crate) fn portable_launch_bindings_ready(
         &self,
         service_id: &str,
+        lab_id: &str,
         selected_worktree: Option<&str>,
         isolated: Option<&crate::lab_isolation::process_settings::LabProcessBinding>,
     ) -> bool {
@@ -277,7 +342,7 @@ impl DefinitionDocument {
             return false;
         }
         let service = &self.definitions.services[service_id];
-        let missing = self.missing_bindings(service);
+        let missing = self.missing_bindings_for_lab(service, lab_id);
         let Some(isolated) = isolated else {
             return missing.is_empty()
                 && self.portable_worktree_matches(service_id, selected_worktree);
