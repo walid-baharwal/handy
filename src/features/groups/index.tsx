@@ -1,4 +1,4 @@
-import { Fragment, useState } from "react";
+import { Fragment, useId, useState } from "react";
 import { api } from "../../api";
 import { Empty, Glyph, Modal, PageHeader, Status } from "../../components/ui";
 import {
@@ -190,6 +190,7 @@ export function GroupEditor({
   const [targets, setTargets] = useState<TargetRef[]>(value?.targets ?? []);
   const [search, setSearch] = useState("");
   const [groupId] = useState(() => value?.id ?? crypto.randomUUID());
+  const targetDescriptionPrefix = useId();
   const editing = useDefinitionReview(editor, api.previewRecipe);
   const choices: Array<{ target: TargetRef; name: string; detail: string }> = [
     ...Object.values(config.projects).map((project) => ({
@@ -265,6 +266,7 @@ export function GroupEditor({
         <label>
           Group name
           <input
+            aria-label="Group name"
             required
             value={name}
             onChange={(event) => setName(event.target.value)}
@@ -275,6 +277,7 @@ export function GroupEditor({
           Add targets
           <input
             className="search-input"
+            aria-label="Add targets"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
             placeholder="Search projects, commands, and groups…"
@@ -286,18 +289,25 @@ export function GroupEditor({
               {search.trim() ? "No targets match your search." : "No targets are available."}
             </p>
           )}
-          {choices.map((choice) => {
+          {choices.map((choice, index) => {
             const checked = targets.some((item) => sameTarget(item, choice.target));
+            const descriptionId = `${targetDescriptionPrefix}-${index}`;
             return (
               <label
                 className={checked ? "checked" : ""}
                 key={`${choice.target.kind}-${choice.target.id}`}
               >
-                <input type="checkbox" checked={checked} onChange={() => toggle(choice.target)} />
+                <input
+                  type="checkbox"
+                  aria-label={choice.name}
+                  aria-describedby={descriptionId}
+                  checked={checked}
+                  onChange={() => toggle(choice.target)}
+                />
                 <span className="target-kind">{choice.target.kind[0].toUpperCase()}</span>
                 <div>
                   <strong>{choice.name}</strong>
-                  <small>{choice.detail}</small>
+                  <small id={descriptionId}>{choice.detail}</small>
                 </div>
               </label>
             );

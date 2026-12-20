@@ -99,7 +99,9 @@ async function checkEditors() {
     await project.getByText("Long command fixture", { exact: true }).waitFor();
     assert.equal(await project.getByLabel("Project folder").inputValue(), "/tmp/handy-fixture-project");
     await noHorizontalScroll(project);
-    await project.getByLabel("Project name").fill("Fixture draft");
+    const projectName = project.getByLabel("Project name", { exact: true });
+    const nativeLabels = { project: await projectName.getAttribute("aria-label") };
+    await projectName.fill("Fixture draft");
 
     const add = button(project, "＋ Add manually");
     for (const name of ["API", "Worker", "Migrator", "Listener"]) {
@@ -182,10 +184,18 @@ async function checkEditors() {
     const addRecipe = button(page, "New recipe");
     await addRecipe.click();
     const recipe = page.getByRole("dialog", { name: "New group", exact: true });
-    await recipe.getByLabel("Group name").fill("Fixture recipe");
+    const recipeName = recipe.getByLabel("Group name", { exact: true });
+    nativeLabels.recipe = await recipeName.getAttribute("aria-label");
+    await recipeName.fill("Fixture recipe");
     const service = recipe.getByRole("checkbox", { name: /Fixture API/ });
+    nativeLabels.target = await service.getAttribute("aria-label");
+    nativeLabels.targetDescription = await service.evaluate((element) => {
+      const descriptionId = element.getAttribute("aria-describedby");
+      return descriptionId && document.getElementById(descriptionId)?.textContent?.slice(0, 10);
+    });
     await service.check();
     const search = recipe.getByLabel("Add targets");
+    nativeLabels.search = await search.getAttribute("aria-label");
     await search.fill("query with no match");
     await recipe.getByText("No targets match your search.", { exact: true }).waitFor();
     await recipe.getByRole("status").filter({ hasText: "1 target selected" }).waitFor();
@@ -201,6 +211,13 @@ async function checkEditors() {
     await page.keyboard.press("Escape");
     await recipe.waitFor({ state: "hidden" });
     assert.equal(await focused(addRecipe), true);
+    assert.deepEqual(nativeLabels, {
+      project: "Project name",
+      recipe: "Group name",
+      target: "Fixture API",
+      targetDescription: "synthetic-",
+      search: "Add targets",
+    });
     assert.deepEqual(errors, []);
     console.log("Project, service, and recipe editor browser checks passed.");
   } finally {

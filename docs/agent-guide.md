@@ -1,21 +1,60 @@
 # Handy local automation guide
 
-Start Handy and enable **Local automation** in the desktop. The CLI and MCP connect to that desktop; they do not start a second runtime. Help works offline with `handy --help` and `handy <command> --help`. Use `--connection PATH` if the default profile is not discoverable.
+## Find the installed CLI
+
+The Handy desktop executable also provides the CLI. Run these offline checks in the same shell or agent host you will use for automation.
+
+```sh
+command -v handy
+handy --version
+handy --help
+handy services list --help
+```
+
+On Fedora, a user-local install can appear in the application menu before `handy` is available on `PATH`. If the install provides `~/.local/bin/handy`, make sure the agent host includes `~/.local/bin` on its `PATH`. Otherwise, inspect the installed launcher to find its executable. For a user-local launcher named `handy-local.desktop`, the following command prints its launch entry.
+
+```sh
+grep '^Exec=' "${XDG_DATA_HOME:-$HOME/.local/share}/applications/handy-local.desktop"
+```
+
+Use the executable path from the launcher. A versioned install can point into `~/.local/opt/handy/`. Pass that path as a quoted command. To use the `handy` examples in this guide without changing the install, define a function for the current shell.
+
+```sh
+HANDY_BIN='/absolute/path/to/the/installed/handy'
+"$HANDY_BIN" --version
+handy() { "$HANDY_BIN" "$@"; }
+```
+
+Use the absolute executable path for an MCP host or agent runner that does not inherit your shell configuration. Recheck the launcher after changing versions.
+
+## Connect to the desktop
+
+Open **Handy** from the application menu. Ask the desktop owner to choose **Enable local automation** if it is off. The CLI and MCP connect to that running desktop under the same local account. Access starts disabled each time Handy starts. **Automation settings** shows the connection file path while access is enabled and contains the separate **Allow definition edits** control. Enable definition edits only for reviewed definition, import or policy work that requires it. Ordinary inspection and lifecycle calls use the main automation permission.
+
+The default Linux connection file is `${XDG_DATA_HOME:-$HOME/.local/share}/app.handy.desktop/ipc/connection.json`. When the agent and desktop use different data-directory settings, set `CONNECTION` to the path shown in **Automation settings**. Pass only the path. The file contains the local access credential, so keep its contents out of prompts, terminal output and shared artifacts.
+
+```sh
+handy --connection "$CONNECTION" status --json
+```
+
+For a local MCP client, configure the installed executable with arguments `mcp` or `mcp --connection /absolute/path/to/connection.json` and use stdio transport. If the desktop is closed, access is disabled or access was rotated, reconnect after the owner enables access or confirms the current connection. Use **Disable access** to revoke automation. These controls do not release existing activations.
+
+Start with read-only discovery, then use an explicit target, session and request UUID for any authorized lifecycle change.
 
 ```sh
 handy status --json
 handy recipes list --json
+handy labs list --json
 handy services list --status failed --fields id,name,status --json
-handy start --recipe RECIPE_ID --session SESSION_ID --request-id REQUEST_UUID --json
-handy activations list --json
+handy start --lab LAB_ID --recipe RECIPE_ID --session SESSION_ID --request-id START_UUID --json
+handy activations list --lab LAB_ID --json
 handy operation get OPERATION_ID --json
-handy logs --service SERVICE_ID --max-bytes 1024 --json
-handy stop --activation ACTIVATION_ID --session SESSION_ID --request-id REQUEST_UUID --json
+handy stop --lab LAB_ID --activation ACTIVATION_ID --session SESSION_ID --request-id STOP_UUID --json
 ```
 
 Use IDs returned by list commands and the current session ID returned by `handy status`. Generate a new request UUID for each action. A start creates an activation; stop releases that activation, preserving services held by other owners. Configured start and cleanup commands may have side effects. Capture the operation and activation IDs, inspect the receipt, and use `handy operation wait ID` when a terminal outcome is needed. Reuse the same `--request-id` UUID after uncertain delivery, and query the receipt before retrying. Do not automatically replay work after a runtime restart.
 
-JSON mode returns structured results. Exit codes are 0 for success, 1 for other failures, 2 for invalid arguments, 3 for unavailable or denied access, 4 for missing or conflicting requests, 5 for a failed operation and 6 for a wait deadline. Logs are redacted and paged; follow the returned cursor for more. See the [CLI contract](plan/cli.md) for filters, limits and future commands, and the [backup instructions](../README.md#backups-and-upgrading) before upgrading or restoring a profile.
+JSON mode returns structured results. Exit codes are 0 for success, 1 for other failures, 2 for invalid arguments, 3 for unavailable or denied access, 4 for missing or conflicting requests, 5 for a failed operation and 6 for a wait deadline. Read the operation outcome in `data.state`. Use an explicit readiness wait when a workflow needs readiness evidence. See the [CLI contract](plan/cli.md) for limits and the [backup instructions](../README.md#backups-and-upgrading) before upgrading or restoring a profile.
 
 ## Inspect before creating or starting
 
@@ -25,7 +64,7 @@ Search the existing shared configuration before proposing another project, recip
 handy services list --lab LAB_ID --name TEXT --fields name,ownership,reuseAction --json
 ```
 
-The name filter is a case-insensitive substring search over redacted labels. MCP callers can pass `compact: true`, `labId` and `name` to `handy_list_services`. `reuseAction` suggests what to inspect next; it does not establish compatibility or authorize a mutation. Names are hints, not proof that definitions are equivalent. Follow continuation cursors with the same filters as needed. If targeted search does not identify a candidate, inspect the broader catalog and the intended lab's runtime separately:
+The name filter is a case-insensitive substring search over redacted labels. MCP callers can pass `compact: true`, `labId` and `name` to `handy_list_services`. `reuseAction` suggests what to inspect next; it does not establish compatibility or authorize a mutation. Names are hints, not proof that definitions are equivalent. Follow continuation cursors with the same filters. For paged discovery across labs, list the labs and page through each with `--lab LAB_ID`. The CLI rejects `--all-labs` with `--cursor`. If targeted search does not identify a candidate, inspect the broader catalog and the intended lab's runtime separately:
 
 ```sh
 handy projects list --json
@@ -44,20 +83,34 @@ Prefer a compatible existing definition rather than making a duplicate. Reusing 
 
 The optional lab resource summary reports recorded local state, not live-verified inventory. A resource with no current claims is not necessarily empty or safe to reuse. These views are sanitized and bounded. They may not reveal private paths, credentials, data contents, application-level compatibility or every external process, and observations can change after a read. Unknown, missing, redacted or stale data is not evidence of compatibility or availability. Ask the owner or use an approved inspection path for the missing facts; create a new definition or resource only when it is actually needed and authorized. MCP callers use `handy_list_projects`, `handy_list_recipes`, `handy_lab_list`, `handy_lab_inspect`, `handy_definition_inspect`, `handy_list_services`, `handy_list_activations` and `handy_launch_plan` with the corresponding exact IDs and lab scope. Set `resources: true` on `handy_lab_inspect` for the summary, and `compact: true` for filtered or paged project, recipe and service MCP lists. Follow cursors only on paged reads; the lab list itself is bounded and unpaged.
 
+## Inspect logs and readiness
+
+In the desktop, choose the lab and open **Console**. It opens at the latest retained output and follows live output. Select a service or search the text, then scroll up or choose **Load older logs** when more history is available. Use **Jump to latest** after browsing. **Clear lab logs** applies to the selected lab, including lines outside the current service or text filter.
+
+From the CLI, request a recent time window when diagnosing a failure. The first CLI page starts with the earliest retained match in that window. It returns a bounded page and exits.
+
+```sh
+handy logs --lab LAB_ID --service SERVICE_ID --since 5m \
+  --stream stderr --limit 20 --max-bytes 8192 --json
+handy wait --lab LAB_ID --activation ACTIVATION_ID --for ready --timeout 60s --json
+```
+
+Follow `data.cursor` with `--cursor` when `data.hasMore` is true. Keep the same lab, service, stream, time and text filters, and start a new query when filters change. A `gap` or `reset` means part of the earlier sequence is unavailable for that cursor. Logs are redacted, bounded and held for the current runtime session. Empty results can also mean no entries matched the filters. `stderr` is a stream; evaluate actual errors using the receipt, readiness and relevant output together. A readiness wait observes existing claims and its timeout leaves them in place.
+
 ## Switch one worktree
 
 Approve worktree bindings in the desktop. Use the service ID to list its approved bindings, then take the exact instance ID from `services list`.
 
 ```sh
-handy services list --service SERVICE_ID --json
-handy bindings list --service SERVICE_ID --json
-handy bindings inspect --binding BINDING_ID --json
+handy services list --lab LAB_ID --service SERVICE_ID --json
+handy bindings list --lab LAB_ID --service SERVICE_ID --json
+handy bindings inspect --lab LAB_ID --binding BINDING_ID --json
 handy bindings preview --instance INSTANCE_ID --binding BINDING_ID --json
 handy switch --instance INSTANCE_ID --binding BINDING_ID --preview PREVIEW_ID \
   --session SESSION_ID --request-id REQUEST_UUID --wait --json
 ```
 
-Use the session and preview IDs returned by the preview. A switch requires a sole activation owner. Release competing activations through their owners before retrying. The receipt reports the replacement and any restoration outcome. Reuse the original request UUID after uncertain delivery. Use `handy restart --instance INSTANCE_ID` to restart with the instance's selected binding.
+Use the session and preview IDs returned by the preview. A switch requires a sole activation owner. Release competing activations through their owners before retrying. The receipt reports the replacement and any restoration outcome. Reuse the original request UUID after uncertain delivery. To restart with the instance's selected binding, use `handy restart --instance INSTANCE_ID --session SESSION_ID --request-id REQUEST_UUID --wait --json`.
 
 ## Select and restore one container image
 

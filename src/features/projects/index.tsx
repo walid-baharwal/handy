@@ -442,6 +442,7 @@ export function ProjectEditor({
         <label>
           Project name
           <input
+            aria-label="Project name"
             required
             value={name}
             onChange={(event) => setName(event.target.value)}

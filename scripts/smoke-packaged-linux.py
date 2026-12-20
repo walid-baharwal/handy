@@ -168,14 +168,18 @@ class NativeUI:
 
 
 def record_stack_editor_controls(application, evidence):
-    labels = {"Add a stack", "Preview project", "Project folder", "Project name"}
+    labels = {"Add a stack", "Preview project", "Project folder", "Project name",
+              "Command name", "Start executable", "Start arguments as a JSON array",
+              "New recipe", "Group name", "Add targets", "Preview group"}
     found = []
     for node in descendants(application):
         try:
             name = node.get_name()
             if name in labels:
+                interfaces = node.get_interfaces()
                 found.append({"label": name, "role": int(node.get_role()),
-                              "editableText": "EditableText" in node.get_interfaces(),
+                              "roleName": node.get_role_name(), "text": "Text" in interfaces,
+                              "editableText": "EditableText" in interfaces,
                               "editable": node.get_state_set().contains(Atspi.StateType.EDITABLE)})
             if len(found) == 20:
                 break
@@ -358,14 +362,10 @@ def run(args):
                                       capture_output=True, text=True, check=True, timeout=10).stdout
             return {"WIDTH=880", "HEIGHT=600"} <= set(geometry.splitlines())
         wait_for("880×600 window", minimum_geometry)
-        try:
-            ui.click("Add a stack", pointer=True)
-            wait_for("project editor", lambda: ui.find(BUTTON_ROLE, "Preview project"))
-            ui.fill("Project folder", str(lab))
-            ui.fill("Project name", "Packaged smoke lab")
-        except Exception:
-            record_stack_editor_controls(application, evidence)
-            raise
+        ui.click("Add a stack", pointer=True)
+        wait_for("project editor", lambda: ui.find(BUTTON_ROLE, "Preview project"))
+        ui.fill("Project folder", str(lab))
+        ui.fill("Project name", "Packaged smoke lab")
         services = ["API fixture", "Shared fixture", "Worker fixture"]
         for index, name in enumerate(services):
             ui.click("＋ Add manually")
@@ -609,6 +609,7 @@ def run(args):
         report["passed"] = True
     except Exception:
         if "application" in locals():
+            record_stack_editor_controls(application, evidence)
             (evidence / "failure-ui.txt").write_text(text(application))
             subprocess.run((["magick", "import"] if shutil.which("magick") else ["import"]) + ["-display", os.environ["DISPLAY"], "-window", "root", str(evidence / "failure.png")],
                            stderr=native_log)
