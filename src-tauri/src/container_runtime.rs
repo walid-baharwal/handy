@@ -11,6 +11,8 @@ use crate::lab_isolation::lab_resources::{
     begin_creation, finish_creation, ExactResource, ResourceKind, ResourceLifetime, ResourceRecord,
     ResourceState,
 };
+use crate::lab_isolation::port_leases::PortLease;
+use crate::local_service_inputs::ResolvedLocalInputs;
 use crate::security::Environment;
 use serde::Serialize;
 use std::sync::{Arc, Mutex, Weak};
@@ -23,6 +25,8 @@ pub(crate) struct ContainerLaunchSettings {
     pub(crate) prepared: PreparedImage,
     pub(crate) environment: Arc<Environment>,
     pub(crate) one_shot: bool,
+    pub(crate) gateway_lease: Option<Arc<PortLease>>,
+    pub(crate) resolved_inputs: Option<Arc<ResolvedLocalInputs>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -33,6 +37,10 @@ pub struct ContainerEvidence {
     pub image_id: String,
     pub platform: String,
     pub verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_alias: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway_port: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -89,11 +97,42 @@ impl ContainerRuntime {
             image_id: self.settings.prepared.image_id().to_owned(),
             platform: self.settings.prepared.platform().to_owned(),
             verified: self.verified,
+            gateway_port: self
+                .verified
+                .then(|| self.settings.prepared.local_settings().gateway)
+                .flatten()
+                .map(|gateway| gateway.host_port),
+            network_alias: self
+                .verified
+                .then(|| self.settings.prepared.network_alias())
+                .flatten()
+                .map(str::to_owned),
         }
     }
 }
 
 impl RuntimeManager {
+    pub(crate) fn verified_network_members(
+        &self,
+        identity: &crate::execution_bindings::docker_network::NetworkIdentity,
+    ) -> std::collections::BTreeSet<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .containers
+            .iter()
+            .filter_map(|(key, entry)| {
+                let Authority::Verified(claim) = &entry.authority else {
+                    return None;
+                };
+                (key.lab_id() == identity.lab_id
+                    && entry.verified
+                    && entry.settings.prepared.network_identity() == Some(identity))
+                .then(|| claim.runtime_id().to_owned())
+            })
+            .collect()
+    }
+
     pub(crate) fn frozen_container(&self, key: &InstanceKey) -> Option<ContainerLaunchSettings> {
         self.state
             .lock()
@@ -128,6 +167,33 @@ impl RuntimeManager {
         environment: Arc<Environment>,
         one_shot: bool,
     ) -> Result<StartDisposition, String> {
+        self.launch_container_with_settings(
+            key,
+            ContainerLaunchSettings {
+                docker,
+                prepared,
+                environment,
+                one_shot,
+                gateway_lease: None,
+                resolved_inputs: None,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn launch_container_with_settings(
+        self: &Arc<Self>,
+        key: &InstanceKey,
+        settings: ContainerLaunchSettings,
+    ) -> Result<StartDisposition, String> {
+        let ContainerLaunchSettings {
+            docker,
+            prepared,
+            environment,
+            one_shot,
+            gateway_lease,
+            resolved_inputs,
+        } = settings;
         let generation = Uuid::new_v4();
         let existing = {
             let mut state = self.state.lock().unwrap();
@@ -166,6 +232,17 @@ impl RuntimeManager {
                 || existing.settings.prepared != prepared
                 || existing.settings.environment.values != environment.values
                 || existing.settings.one_shot != one_shot
+                || existing
+                    .settings
+                    .gateway_lease
+                    .as_ref()
+                    .map(|lease| lease.allocation())
+                    != gateway_lease.as_ref().map(|lease| lease.allocation())
+                || !match (&existing.settings.resolved_inputs, &resolved_inputs) {
+                    (None, None) => true,
+                    (Some(previous), Some(selected)) => Arc::ptr_eq(previous, selected),
+                    _ => false,
+                }
             {
                 return Err(
                     "INSTANCE_CONFLICT: the running instance uses a different Docker selection"
@@ -199,8 +276,21 @@ impl RuntimeManager {
             };
         }
 
+        if let Some(lease) = &gateway_lease {
+            if lease.reclaim_tcp().is_err() {
+                self.set_status(
+                    &mut self.state.lock().unwrap(),
+                    key,
+                    None,
+                    ProcessStatus::Failed,
+                    None,
+                );
+                return Err("LOCAL_GATEWAY_PORT_UNAVAILABLE: the approved loopback port could not be reclaimed".into());
+            }
+        }
+        let uses_private_inputs = resolved_inputs.is_some();
         let manifest = match self
-            .begin_docker_resource(key, &docker, &prepared, generation)
+            .begin_docker_resource(key, &docker, &prepared, generation, uses_private_inputs)
             .await
         {
             Ok(record) => record,
@@ -215,16 +305,18 @@ impl RuntimeManager {
                 return Err(error);
             }
         };
-        let launch = if one_shot {
-            lifecycle
-                .launch_one_shot(&key.encoded(), &generation.to_string(), prepared.clone())
-                .await
-        } else {
-            lifecycle
-                .launch(&key.encoded(), &generation.to_string(), prepared.clone())
-                .await
-                .map(|claim| (claim, DockerObservation::Running))
-        };
+        if let Some(lease) = &gateway_lease {
+            lease.handoff();
+        }
+        let launch = lifecycle
+            .launch_with_inputs(
+                &key.encoded(),
+                &generation.to_string(),
+                prepared.clone(),
+                resolved_inputs.as_deref(),
+                one_shot,
+            )
+            .await;
         let manifest_resource = manifest.as_ref().map(|(_, pending)| pending.id.clone());
         let mut durable = true;
         if let Some((daemon_id, pending)) = manifest {
@@ -236,6 +328,8 @@ impl RuntimeManager {
                     Some(ExactResource {
                         backend_id: claim.runtime_id().into(),
                         docker: Some(claim.durable_identity(daemon_id)),
+                        network: None,
+                        volume: None,
                         namespace: format!("handy-{}", key.lab_id()),
                         lab_id: key.lab_id().into(),
                         name: pending.intended_name.clone(),
@@ -266,6 +360,8 @@ impl RuntimeManager {
             prepared,
             environment,
             one_shot,
+            gateway_lease,
+            resolved_inputs,
         };
         let mut state = self.state.lock().unwrap();
         match launch {
@@ -304,10 +400,27 @@ impl RuntimeManager {
             }
             Err(LaunchFailure::Safe(error)) => {
                 self.set_status(&mut state, key, None, ProcessStatus::Failed, None);
-                if error == LifecycleError::LimitsUnsupported {
-                    return Err("RESOURCE_LIMIT_UNSUPPORTED: Docker could not apply and verify the requested hard limits".into());
-                }
-                Err("DOCKER_START_FAILED: the verified container could not be started".into())
+                let message = match error {
+                    LifecycleError::LimitsUnsupported =>
+                        "RESOURCE_LIMIT_UNSUPPORTED: Docker could not apply and verify the requested hard limits",
+                    LifecycleError::Network(crate::execution_bindings::docker_network::NetworkError::AliasInUse) =>
+                        "LAB_ALIAS_CONFLICT: the approved lab alias is already in use",
+                    LifecycleError::Network(_) =>
+                        "LAB_NETWORK_UNAVAILABLE: the approved lab network or attachment could not be verified",
+                    LifecycleError::LocalSettings(crate::execution_bindings::docker_settings::DockerSettingsError::PortUnavailable) =>
+                        "LOCAL_GATEWAY_PORT_UNAVAILABLE: the approved loopback port is unavailable",
+                    LifecycleError::LocalSettings(crate::execution_bindings::docker_settings::DockerSettingsError::GatewayUnsupported
+                        | crate::execution_bindings::docker_settings::DockerSettingsError::GatewayUnreachable) =>
+                        "LOCAL_GATEWAY_UNSUPPORTED: the approved loopback gateway could not be verified",
+                    LifecycleError::LocalSettings(crate::execution_bindings::docker_settings::DockerSettingsError::VolumeOccupied) =>
+                        "LOCAL_VOLUME_OCCUPIED: another container holds the approved data volume",
+                    LifecycleError::LocalSettings(crate::execution_bindings::docker_settings::DockerSettingsError::VolumeUnverified) =>
+                        "LOCAL_VOLUME_UNVERIFIED: the approved data volume could not be verified",
+                    LifecycleError::LocalSettings(_) =>
+                        "LOCAL_INPUT_UNAVAILABLE: the approved local inputs could not be verified",
+                    _ => "DOCKER_START_FAILED: the verified container could not be started",
+                };
+                Err(message.into())
             }
             Err(LaunchFailure::Unconfirmed { pending, .. }) => {
                 let authority = pending.map_or(Authority::Unconfirmed, |claim| {
@@ -342,12 +455,14 @@ impl RuntimeManager {
         docker: &LocalDockerImages,
         prepared: &PreparedImage,
         generation: Uuid,
+        uses_private_inputs: bool,
     ) -> Result<Option<(String, ResourceRecord)>, String> {
-        let Some(records) = self
-            .lab_records
-            .get()
-            .filter(|_| key.lab_id() != DEFAULT_LAB)
-        else {
+        let Some(records) = self.lab_records.get().filter(|_| {
+            key.lab_id() != DEFAULT_LAB
+                || prepared.network_identity().is_some()
+                || uses_private_inputs
+                || !prepared.local_settings().volumes.is_empty()
+        }) else {
             return Ok(None);
         };
         match records.inspect(key.lab_id()) {

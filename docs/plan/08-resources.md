@@ -1,6 +1,10 @@
-# 8 · Resource management
+# 8 · Resource management and connected labs
 
 [Roadmap](../DEVELOPMENT_PLAN.md) · [Launch planning](05-readiness.md) · [Isolated labs](06-isolation.md) · [Agent interface](cli.md)
+
+**Delivery baseline.** [PR #58](https://github.com/walid-baharwal/handy/pull/58) merged the first implementation of 8.1–8.5 at `f40f9a9`. The boxes below track acceptance evidence. The remaining work uses that code on `feature/connected-labs`. Keep a single application, resource policy, image lifecycle and portable format. Include CI repairs in the same PR.
+
+**User journey.** A teammate imports a reviewed recipe. Their agent resolves checkouts, packages, images and local credentials using the repository notes. They review the laptop budget, run a worker, API and database, try a PR image for just the API, and restore it. The worker reconnects, the database keeps its data and a fresh export still describes main. A second lab can use the same names independently.
 
 **Question before Start** — With my IDE, browser and other labs running, can I start this recipe and still have room to work?
 
@@ -46,6 +50,58 @@ Keep policy local to this profile. Key overrides by lab and stable service ID us
 - [ ] Route desktop, CLI and MCP through the same HandyApplication methods. CLI group `handy resources` exposes `status`, `usage`, `plan`, `policy`, `preview`, `apply` and `storage`. Use the existing lab, target, file/stdin, JSON, field selection and bounded result conventions. MCP uses matching `handy_resources_*` tools. Expose preview and apply only with edit permission. Check access again at commit. Bind preview to exact inputs and revisions. Display changes before saving. Document exact implemented commands and limitations in the agent guide.
 - [ ] An agent can inspect availability, plan one recipe, preview several service budgets, apply explicitly and refresh the estimate. A revoked client cannot change settings. No machine telemetry goes into portable recipes or ordinary operation logs.
 
+## 8.6 Share a reviewed baseline
+
+- [ ] Publish the existing portable JSON plus short setup notes from a clean, reviewed main configuration. Record the revision of each participating repository and exact public image pins where permitted. Keep private identifiers, registry access, machine paths, credentials and checkout instructions local. The teammate's agent handles cloning, dependency installation and image acquisition under existing approvals.
+- [ ] Reuse [portable export](../../src-tauri/src/portable_application_export.rs). Read the saved definition and baseline artifact. Never promote an activation, temporary image, restored snapshot, resource override or observed runtime to the shared baseline. If the baseline cannot be distinguished, report that explicitly. Compare normalized exports before, during and after a switch. Preserve intentional edits to saved definitions.
+- [ ] Keep the receiving profile inert until its owner binds local inputs and explicitly opts in to connectivity. Document alias requirements in setup notes if the current schema has no appropriate field. No automatic network creation on import, discovery, preview or resource estimation.
+
+## 8.7 Connect the selected services
+
+**Control case.** Start with a disposable Compose project in GitHub CI. A local override selects only an API image. Recreate just that service without dependencies and check the worker can make a new request by DNS, the database marker survives and restore works. This establishes what Compose already provides. The gap Handy fills is a reviewed switch in Versions or the authenticated CLI with the same resource and ownership checks. Keep externally managed projects separate.
+
+- [ ] Extend [ContainerBinding](../../src-tauri/src/image_catalog_bridge.rs) with an optional local connectivity setting. Default existing profiles to detached networking (`none`). Let the desktop owner opt a service into an internal, user-defined bridge for one named lab. Show the lab, stable DNS alias and who can reach it. Require explicit approval for all members. Reject collisions, unsafe aliases, mismatched engines and changes to live members requiring restart. Keep existing unconnected services working.
+- [ ] Use a single bridge per Handy profile, lab and approved local Docker engine. Persist creation intent and exact daemon/network ID plus owner labels using [lab resources](../../src-tauri/src/lab_isolation/lab_resources.rs). Serialize concurrent creation. Verify actual driver, internal mode, labels and membership. Never adopt by name, join another lab or use the host, default, external or arbitrary named networks. Retain uncertain resources with a reason. Remove only via reviewed cleanup after checking there are no endpoints or pending claims. Never tear down a project or remove volumes on switch.
+- [ ] Carry the approved network ID and alias through [PreparedImage and ContainerClaim](../../src-tauri/src/execution_bindings/docker_lifecycle.rs) and [frozen settings](../../src-tauri/src/container_runtime.rs). Use stable aliases such as `api` and `db` with internal ports. Allow only necessary local peer settings, using the existing local binding model. Keep published host ports, additional mounts, privileged settings, arbitrary Compose directives and secret values out of this increment. Never silently override an explicit Compose `network_mode: none`. Require a compatible reviewed source for connected Compose.
+- [ ] Show the effective mode and alias in the current container editor, Versions preview and scoped CLI/MCP output. Keep existing local permission checks, theme and keyboard controls. Offer actionable errors for unreachable peers, missing bindings and alias collisions. Treat internal connectivity as access between approved peers, not a guarantee that an application authenticates callers.
+
+## 8.8 One-service replacement under the same budget
+
+- [ ] Extend the existing preview, switch and restore path. Validate the candidate, platform, permissions, current owner, generation, limits, worktree and exact network before stopping anything. Preserve alias, private settings, resource limits and readiness configuration. Only the chosen service generation may change. Recheck network membership after launch. Keep the prior artifact until replacement succeeds. Restore the prior launch on confirmed failure when safe. An uncertain stop never triggers a second launch.
+- [ ] Count a shared database once in the current resource preview. Reject replacement while another activation holds the service. Preserve other labs, the previous-version record and database state. Refresh usage after switching and reset peaks only for the replaced generation. Explain a brief reconnect window. Stable DNS does not keep an open TCP connection alive.
+- [ ] Keep the existing agent commands for scoped selection, preview, switch and restore. A teammate can bind locally once, then use either desktop or agent controls without a second controller. The operation receipt distinguishes launch, observed network attachment, readiness, rollback and any cleanup still required.
+
+## 8.9 Local service settings across image changes
+
+**Included in the connected-labs batch; acceptance remains pending CI.** The internal bridge gives containers a way to reach peers. A browser on the laptop still needs a route to the gateway. This work adds narrowly scoped host access, persistent data, configuration and secret references to the existing service binding. Private-input staging currently fails closed on Windows. Live-engine reachability and the full acceptance scenario below still require evidence.
+
+### One local binding per lab and service
+
+- [ ] Store settings under the existing profile, lab and service identity independently of the selected image. Keep a revision and freeze the approved settings for each generation. The desktop and authorized agents use the existing preview, apply and receipt flow. List the exact changes, restart requirements, affected owners and compatibility risks before applying. Never change an unrelated lab or implicitly grant access to a new image.
+- [ ] Check port, mount, data-format and secret requirements against the candidate before replacing a service. A new executable can read every input it receives. Require renewed local approval when the artifact falls outside the approved trust scope. Revalidate the selected inputs at launch. If a binding changed, stop and request a fresh preview.
+
+### Smallest useful set
+
+| Setting | Behavior and limits |
+| --- | --- |
+| Browser or host access | Publish an explicitly selected gateway TCP port on IPv4 loopback only. Default to no publication. Reuse [port leases](../../src-tauri/src/lab_isolation/port_leases.rs) for a fixed port or allocate one initially and remember it. Check collisions before stopping the running service, verify the effective listener and keep its address across switch and restore. A lost port is a visible failure. Never silently move it or bind all interfaces. |
+| Persistent data | Use a named local volume per service and lab, reused by default. Offer a fresh volume or an explicitly approved existing compatible volume. Preserve the old reference and data. Verify engine identity, ownership and target before each attach. Refuse ambiguous ownership, simultaneous incompatible writers and cross-lab reuse. Stop, switch, restore and ordinary cleanup never remove volumes. |
+| Configuration files | Bind individual approved regular files read-only to explicit container paths. Validate the canonical source and target at preview and launch. Reject symlink escapes, missing files, sockets, broad directories, writable mount requests and overlapping targets. A missing file never creates a host directory. |
+| Environment and secrets | Keep non-sensitive runtime values separate from private local references. Resolve each secret only for the approved launch. Prefer a private read-only file when the service supports it. Require explicit consent for environment injection and disclose engine inspection risks. Never put raw secret values in arguments, previews, receipts, logs, exports or retained diagnostics. Clear transient copies on failure and stop. |
+| Local test endpoint | Allow an existing Secrets Manager-compatible emulator as an ordinary peer. Configure its lab DNS address, region and synthetic local credential references through the same settings. A service may use its own SDK. Require an explicit local endpoint for this scenario, with no fallback to a cloud endpoint or host credential chain. Handy does not provision a vault or need a cloud account. |
+
+### Constraints to resolve before declaring support
+
+1. **Reachability.** Prove loopback publication on the actual engine with the internal bridge in use. Host loopback inside a container targets that container. An existing host-only emulator needs a reachable, approved route. Prefer a same-lab emulator service. If the engine cannot expose the gateway safely, report it as unsupported. Never weaken the whole bridge or silently enable host networking.
+2. **State compatibility.** An image rollback cannot undo a schema migration. Keep data compatibility and backup or restore decisions separate. If compatibility is unknown or the change is destructive, require a reviewed fresh data set or a separately verified recovery path. Do not migrate silently.
+3. **Sharing.** Export only logical requirements, such as gateway port, data role, read-only config role and secret role, using existing portable slots where possible. Exclude local port assignments, paths, values, private reference names, volume identities, credentials and personal overrides. If the format cannot express a requirement safely, block export or mark it unresolved. A receiving agent maps local resources, then the owner approves them before execution.
+
+### Acceptance scenario for 8.9
+
+Use synthetic data in two disposable labs. Reach the gateway from the host, make the API read a database marker and confirm a local secret lookup by its effect without printing the value. Switch and restore only the API. Check the same gateway address, a fresh worker response from each revision, unchanged peers, unchanged resource limits and unchanged shared export. Recreate the compatible database and read the original marker. Confirm the second lab has separate data and ports. Exercise an occupied port, a replaced file, an incompatible schema and a missing secret. Check redaction on every failure. Import into a clean profile, confirm it remains inert until rebound, then repeat the request. Keep live-engine evidence separate from fixture results.
+
+**Outside scope.** General Compose passthrough, arbitrary host routes, public listeners, automatic database migrations, cloud provisioning and a new secret store or blueprint format.
+
 ## Acceptance and delivery
 
 | Scenario | Required evidence in GitHub CI |
@@ -55,7 +111,9 @@ Keep policy local to this profile. Key overrides by lab and stable service ID us
 | Policy safety | Two editors race, one loses without partial changes. Retry after restart, revoked authorization, invalid limits and malformed input are covered. Existing unconfigured launches retain their behavior. |
 | Runtime and storage | Fake Docker records exact launch arguments and rollback. Replacement clears peaks. Unsupported hard limits fail clearly. Reviewing storage cannot remove data. |
 | Client parity | Desktop, CLI and MCP agree on a fixture. Show compact output, stale preview and denied edits. Cover keyboard access and unavailable metrics. |
+| Connected replacement | Prove the Compose control first in CI and exercise the Handy path with the same disposable topology. Capture API identity before and after, a new worker request returning the selected revision, unchanged worker and database IDs, preserved DB marker, restored revision and unchanged baseline export. Report real-engine and fixture evidence separately. |
+| Failure boundaries | A second lab reuses aliases without sharing the network. Reject an unrelated bridge, a stale ID, duplicate alias, wrong daemon, unapproved peer and occupied cleanup target. A failed replacement leaves an actionable receipt and preserves its neighbors. |
 
-**Delivery order.** Agree on shared types first. Build samplers, policy and planning, runtime adapters, desktop and agent transports in parallel. Integrate together on `feature/resource-management` and push one batch. Use GitHub CI only. Merge as soon as repository protections permit and have the dedicated fixer watch main. Record the actual supported platforms and any unverified cases before marking complete.
+**Delivery order.** Agree on shared types first. Implement the provider, app lifecycle, desktop, automation and evidence in parallel. Integrate together on `feature/connected-labs` and push one batch including fixes from #58. Use GitHub CI only, with disposable synthetic data and no private infrastructure. Merge as soon as repository protections permit and have the dedicated fixer watch main. Record actual platform coverage and unverified cases before marking complete.
 
 **Deferred.** Network throttling, temperature, battery policy, advanced I/O shaping, automatic tuning and destructive storage cleanup are outside this phase.

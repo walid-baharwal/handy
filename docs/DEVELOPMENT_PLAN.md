@@ -2,7 +2,7 @@
 
 **Start here.** This is the implementation roadmap for the desktop app, CLI and MCP integration. It replaces the delivery order in the [original proposal](mcp-architecture-proposal.md). The [existing MCP guide](mcp-phase-one.md) describes the November build. The [agent guide](agent-guide.md) describes the available local automation commands.
 
-**Next action** · Implement [Phase 8 · Resource management](plan/08-resources.md) on `feature/resource-management`. Base revision `da11d48` includes the first seven phases. Continue checking main CI independently. For local use, see the [agent guide](agent-guide.md) and [Fedora backup instructions](../README.md#backups-and-upgrading).
+**Next action** · Finish [Phase 8 · Resources and connected labs](plan/08-resources.md) on `feature/connected-labs`. [PR #58](https://github.com/walid-baharwal/handy/pull/58) merged the resource controls at `f40f9a9`. Use those controls for connected services and include any CI repairs in the same delivery. For local use, see the [agent guide](agent-guide.md) and [Fedora backup instructions](../README.md#backups-and-upgrading).
 
 ## What we are building
 
@@ -23,7 +23,7 @@ Use the row for the current phase and its linked checklist. The phase numbers be
 | [5 · Dependency readiness](plan/05-readiness.md) | Start in dependency order, wait with deadlines and recover from partial failure | Graph, monitoring and one-shot increments merged; real-stack evidence outstanding | `main` |
 | [6 · Isolated labs](plan/06-isolation.md) | Run independent labs with scoped snapshots, restore and explicit cleanup | Initial isolation, resource controls and exact-container cleanup merged; volume/project-wide cleanup remains constrained | `main` |
 | [7 · Portability](plan/07-portability.md) | Export, preview and import recipes. Demonstrate the packaged workflow end to end. | Import/export and synthetic transfer fixtures merged; real-engine transfer and packaged acceptance outstanding | `main` |
-| [8 · Resource management](plan/08-resources.md) | Measure spare laptop capacity, set service budgets and estimate the extra cost of starting a lab from the desktop or an agent | Planned on 20 December 2026 | `feature/resource-management` |
+| [8 · Resources and connected labs](plan/08-resources.md) | Budget a connected lab, swap one service, restore it and share the reviewed baseline | Resource controls merged in #58. Connected workflow and CI verification in progress. | `feature/connected-labs` |
 
 ## Baseline verified on 19 December 2026
 
@@ -62,7 +62,7 @@ After the user starts implementation, continue from the first incomplete item th
 | Field | Value |
 | --- | --- |
 | Last verified feature commit | `467de6b` (Fedora 45 packaged smoke); later Phase 2 changes adjusted test fixtures. |
-| Active work | Phase 8 uses the service graph, lab ownership and generation identity shipped in phases 1–7. The first batch targets measured capacity, policy, forecasts, usage, storage and desktop/agent controls. |
+| Active work | Extend the Phase 8 implementation from #58 with opt-in lab networking, stable service discovery and baseline-safe replacement. One branch and one PR for the remaining work. |
 | Next proof | Verify Phase 8 on main CI, including the packaged Linux smoke. Keep unverified live-engine and mixed-source acceptance cases visible. |
 | PR / CI / merge | [PR #7](https://github.com/walid-baharwal/handy/pull/7) merged `72ec2bf`; [PR #8](https://github.com/walid-baharwal/handy/pull/8) merged `74919f6`; [PR #9](https://github.com/walid-baharwal/handy/pull/9) merged `2186892`; [PR #11](https://github.com/walid-baharwal/handy/pull/11) merged `a301d0b`; [PR #13](https://github.com/walid-baharwal/handy/pull/13) merged `3bf4390`; [PR #15](https://github.com/walid-baharwal/handy/pull/15) merged `eeb7d0e`. [PR #18](https://github.com/walid-baharwal/handy/pull/18) merged `5942ce1`. [PR #19](https://github.com/walid-baharwal/handy/pull/19) merged `3e12940`. [PR #21](https://github.com/walid-baharwal/handy/pull/21) merged `fc4701e`; [PR #23](https://github.com/walid-baharwal/handy/pull/23) merged `0fd1b6e`; [PR #25](https://github.com/walid-baharwal/handy/pull/25) merged `b87fb8c`; [PR #26](https://github.com/walid-baharwal/handy/pull/26) merged `8da029a`; [PR #27](https://github.com/walid-baharwal/handy/pull/27) merged `d31f0d9`; subsequent cleanup, integration and acceptance increments through [PR #39](https://github.com/walid-baharwal/handy/pull/39) reached main. These increments were merged while CI was running at the user’s request. |
 | Environment | [19 December Phase 1 packaged Linux evidence](evidence/2026-12-19-phase1/README.md); Phase 2 Fedora RPM smoke passed on `467de6b`. Later mixed-source, real-engine and packaged end-to-end paths are unverified. PRs were merged while CI was running; do not treat merge as a passing check. |

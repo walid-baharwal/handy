@@ -521,7 +521,12 @@ impl HandyApplication {
                         .or(Some(binding.worktree_binding_id.as_str()))
                 });
                 let missing_portable = strict
-                    && !definitions.portable_launch_bindings_ready(id, selected_worktree, isolated);
+                    && !definitions.portable_launch_bindings_ready(
+                        id,
+                        lab_id,
+                        selected_worktree,
+                        isolated,
+                    );
                 let scoped = strict && data.is_isolated_lab(lab_id);
                 let needs_listener_proof = matches!(
                     &policy.probe,
@@ -947,6 +952,15 @@ impl HandyApplication {
                             .as_ref()
                             .map(|evidence| evidence.generation_id.clone()),
                         lab_id: Some(operation.lab_id.clone()),
+                        network_alias: item
+                            .evidence
+                            .as_ref()
+                            .filter(|evidence| {
+                                Some(evidence.generation_id.as_str())
+                                    == runtime.generation_id.as_deref()
+                            })
+                            .and_then(|_| runtime.container.as_ref())
+                            .and_then(|evidence| evidence.network_alias.clone()),
                         outcome: if matches!(
                             item.phase,
                             NodePhase::Failed | NodePhase::Blocked | NodePhase::Cancelled
@@ -1303,12 +1317,11 @@ impl ReadinessBackend for ApplicationReadiness {
                 PreparedNode::Container(engine, image, artifact) => {
                     let result = self
                         .app
-                        .runtime
-                        .launch_container_with_mode(
+                        .launch_configured_container(
                             &key,
                             engine,
                             image,
-                            self.app.runtime.environment.clone(),
+                            &artifact,
                             node.policy.one_shot,
                         )
                         .await;
@@ -1362,10 +1375,36 @@ impl ReadinessBackend for ApplicationReadiness {
                     Err(failed_launch("EXTERNAL_INSTANCE"))
                 }
                 Ok(_) => Ok(LaunchAcknowledgement { evidence, acquired }),
-                Err(_) => Err(LaunchFailure {
-                    cause: failure("START_FAILED"),
-                    cleanup: acquired.then_some(evidence),
-                }),
+                Err(error) => {
+                    let code =
+                        error
+                            .split_once(':')
+                            .map_or("START_FAILED", |(code, _)| match code {
+                                "INVALID_CONNECTIVITY" => "INVALID_CONNECTIVITY",
+                                "LAB_ALIAS_CONFLICT" => "LAB_ALIAS_CONFLICT",
+                                "LAB_PEER_NOT_APPROVED" => "LAB_PEER_NOT_APPROVED",
+                                "LAB_NETWORK_UNAVAILABLE" => "LAB_NETWORK_UNAVAILABLE",
+                                "LAB_NETWORK_MEMBER_UNVERIFIED" => "LAB_NETWORK_MEMBER_UNVERIFIED",
+                                "LAB_NETWORK_CLEANUP_PENDING" => "LAB_NETWORK_CLEANUP_PENDING",
+                                "LAB_NETWORK_MANIFEST_CONFLICT" => "LAB_NETWORK_MANIFEST_CONFLICT",
+                                "LOCAL_INPUT_CHANGED" => "LOCAL_INPUT_CHANGED",
+                                "LOCAL_INPUT_UNAVAILABLE" => "LOCAL_INPUT_UNAVAILABLE",
+                                "LOCAL_INPUT_APPROVAL_REQUIRED" => "LOCAL_INPUT_APPROVAL_REQUIRED",
+                                "LOCAL_GATEWAY_PORT_UNAVAILABLE" => {
+                                    "LOCAL_GATEWAY_PORT_UNAVAILABLE"
+                                }
+                                "LOCAL_GATEWAY_UNSUPPORTED" => "LOCAL_GATEWAY_UNSUPPORTED",
+                                "LOCAL_VOLUME_OCCUPIED" => "LOCAL_VOLUME_OCCUPIED",
+                                "LOCAL_VOLUME_UNVERIFIED" => "LOCAL_VOLUME_UNVERIFIED",
+                                "LOCAL_VOLUME_UNCONFIRMED" => "LOCAL_VOLUME_UNCONFIRMED",
+                                "BINDING_UNRESOLVED" => "BINDING_UNRESOLVED",
+                                _ => "START_FAILED",
+                            });
+                    Err(LaunchFailure {
+                        cause: failure(code),
+                        cleanup: acquired.then_some(evidence),
+                    })
+                }
             }
         })
     }

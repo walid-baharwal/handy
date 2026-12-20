@@ -12,10 +12,19 @@ pub use lab_application::{
 #[path = "integration_application.rs"]
 mod integration_application;
 pub use integration_application::{IntegrationApply, IntegrationPreview, IntegrationReceipt};
+#[path = "container_settings_application.rs"]
+mod container_settings_application;
 #[path = "endpoint_bridge.rs"]
 mod endpoint_bridge;
 #[path = "image_catalog_bridge.rs"]
 mod image_catalog_bridge;
+#[path = "network_application.rs"]
+mod network_application;
+pub(crate) use container_settings_application::ApprovedContainerSettings;
+pub use container_settings_application::{
+    ContainerDataSettings, ContainerSettings, ContainerSettingsPreview, ContainerSettingsRequest,
+    ContainerSettingsSummary, ContainerSettingsView, GatewaySettings,
+};
 #[path = "portable_application_export.rs"]
 mod portable_application_export;
 #[path = "portable_application_import.rs"]
@@ -50,6 +59,7 @@ use crate::runtime::{
 use crate::security::Environment;
 pub use image_catalog_bridge::{ComposeSourceBinding, ContainerBinding};
 use image_catalog_bridge::{DurableBuildIntent, DurableImageIntent, ImageOperations};
+pub use network_application::{ConnectivityView, ContainerConnectivity};
 pub use readiness_application::LaunchPlanView;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -171,6 +181,8 @@ pub struct ServiceResult {
     pub generation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_alias: Option<String>,
     pub outcome: String,
     pub status: ProcessStatus,
     pub message: Option<String>,
@@ -494,6 +506,7 @@ pub struct HandyApplication {
     pub changes: Arc<Changes>,
     gate: AsyncMutex<()>,
     integration_gate: AsyncMutex<()>,
+    network_gate: AsyncMutex<()>,
     queue: tokio::sync::mpsc::Sender<Operation>,
     #[cfg(test)]
     start_limit: std::sync::atomic::AtomicUsize,
@@ -580,6 +593,7 @@ impl HandyApplication {
             changes,
             gate: AsyncMutex::new(()),
             integration_gate: AsyncMutex::new(()),
+            network_gate: AsyncMutex::new(()),
             queue,
             #[cfg(test)]
             start_limit: START_LIMIT.into(),
@@ -936,7 +950,10 @@ impl HandyApplication {
                     !data.definitions.portable_runtime_kind_valid(id)
                         || !data
                             .definitions
-                            .missing_bindings(&data.definitions.definitions.services[*id])
+                            .missing_bindings_for_lab(
+                                &data.definitions.definitions.services[*id],
+                                lab_id,
+                            )
                             .is_empty()
                 })
                 .cloned()
@@ -1227,10 +1244,12 @@ impl HandyApplication {
                         // Readiness planning checked the exact scope, including isolated lab bindings.
                         continue;
                     }
-                    if !data
-                        .definitions
-                        .portable_launch_bindings_ready(id, selected_worktree, None)
-                    {
+                    if !data.definitions.portable_launch_bindings_ready(
+                        id,
+                        lab_id,
+                        selected_worktree,
+                        None,
+                    ) {
                         return Err(AppError::new(
                             "BINDING_UNRESOLVED",
                             "Connect this service to the local resources required by its imported definition",
@@ -1250,7 +1269,10 @@ impl HandyApplication {
                     }
                     if !data
                         .definitions
-                        .missing_bindings(&data.definitions.definitions.services[id])
+                        .missing_bindings_for_lab(
+                            &data.definitions.definitions.services[id],
+                            lab_id,
+                        )
                         .is_empty()
                     {
                         return Err(AppError::new(
@@ -1623,12 +1645,8 @@ impl HandyApplication {
                     match container {
                         Ok((engine, prepared, artifact)) => {
                             let started = self
-                                .runtime
-                                .launch_container(
-                                    &instance,
-                                    engine,
-                                    prepared,
-                                    self.runtime.environment.clone(),
+                                .launch_configured_container(
+                                    &instance, engine, prepared, &artifact, false,
                                 )
                                 .await;
                             if matches!(&started, Ok(StartDisposition::Managed)) {
@@ -1709,6 +1727,14 @@ impl HandyApplication {
                 instance_id: Some(entry.instance_id),
                 generation_id: generation.clone(),
                 lab_id: Some(entry.lab_id),
+                network_alias: (operation.action == Action::Start)
+                    .then(|| {
+                        entry
+                            .container
+                            .as_ref()
+                            .and_then(|evidence| evidence.network_alias.clone())
+                    })
+                    .flatten(),
                 outcome,
                 status: entry.status,
                 message,
@@ -2628,6 +2654,7 @@ impl HandyApplication {
             instance_id: Some(entry.instance_id),
             generation_id: entry.generation_id.clone(),
             lab_id: Some(entry.lab_id),
+            network_alias: None,
             status: entry.status,
             outcome: if replacement.is_ok() {
                 "replaced"
@@ -3186,6 +3213,7 @@ impl HandyApplication {
             }
         }
         self.require_edit_safe(&data, &next)?;
+        self.check_container_settings_changes(&data, &next)?;
         self.ensure_lab_worktree_retargets(&data, &next)?;
         let result = DefinitionApplied {
             request_id: request.request_id.clone(),
@@ -3320,6 +3348,10 @@ impl HandyApplication {
         next: DefinitionDocument,
         key: Option<&str>,
     ) -> Result<(), AppError> {
+        if next.local.containers != data.definitions.local.containers {
+            network_application::validate_members(&next.local.containers)?;
+            container_settings_application::validate_container_settings_document(&next)?;
+        }
         match self.store.save(&next) {
             Ok(()) => self.publish_definitions(data, next),
             Err(error) if error.replaced => {

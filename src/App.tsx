@@ -85,7 +85,11 @@ export default function App() {
   const [portableBindingService, setPortableBindingService] = useState<string | null>(null);
   const [trustReview, setTrustReview] = useState<string | null>(null);
   const [bindingServiceId, setBindingServiceId] = useState<string | null>(null);
-  const [versionServiceId, setVersionServiceId] = useState<string | null>(null);
+  const [versionEditor, setVersionEditor] = useState<{
+    serviceId: string;
+    initialSetup?: "localSettings";
+  }>();
+  const versionServiceId = versionEditor?.serviceId;
   const [readinessServiceId, setReadinessServiceId] = useState<string | null>(null);
   const [plannedRecipe, setPlannedRecipe] = useState<Group | null>(null);
   const [endpointSettings, setEndpointSettings] = useState(false);
@@ -553,6 +557,7 @@ export default function App() {
                         <small key={result.instanceId ?? result.commandId}>
                           {config.commands[result.commandId]?.name ?? result.commandId}:{" "}
                           {result.outcome}
+                          {result.networkAlias && ` · DNS alias ${result.networkAlias}`}
                           {result.message ? ` — ${result.message}` : ""}
                         </small>
                       ))}
@@ -596,7 +601,7 @@ export default function App() {
             onPortableBindings={setPortableBindingService}
             onReviewTrust={setTrustReview}
             onBindings={setBindingServiceId}
-            onVersions={setVersionServiceId}
+            onVersions={(serviceId) => setVersionEditor({ serviceId })}
             onReadiness={setReadinessServiceId}
             onLogs={(id) => {
               setSelectedLog(id);
@@ -717,12 +722,14 @@ export default function App() {
       {versionServiceId && config.commands[versionServiceId] && (
         <VersionPicker
           labId={labId}
-          key={versionServiceId}
+          labs={labs}
+          key={instanceId(labId, versionServiceId)}
           command={config.commands[versionServiceId]}
           runtime={runtimeByInstance.get(instanceId(labId, versionServiceId))}
           sessionId={sessionId}
           configRevision={configRevision}
-          onClose={() => setVersionServiceId(null)}
+          initialSetup={versionEditor?.initialSetup}
+          onClose={() => setVersionEditor(undefined)}
         />
       )}
       {endpointSettings && (
@@ -788,7 +795,8 @@ export default function App() {
       )}
       {portableBindingService && config.commands[portableBindingService] && (
         <PortableBindingSettings
-          key={portableBindingService}
+          key={instanceId(labId, portableBindingService)}
+          labId={labId}
           command={config.commands[portableBindingService]}
           configRevision={configRevision}
           sessionId={sessionId}
@@ -801,7 +809,10 @@ export default function App() {
               setProjectEditor(config.projects[command.projectId]);
             }
             if (editor === "worktree") setBindingServiceId(command.id);
-            if (editor === "container") setVersionServiceId(command.id);
+            if (editor === "container") setVersionEditor({ serviceId: command.id });
+            if (editor === "localSettings") {
+              setVersionEditor({ serviceId: command.id, initialSetup: "localSettings" });
+            }
             if (editor === "endpoint") setEndpointSettings(true);
             if (editor === "readiness") setReadinessServiceId(command.id);
           }}

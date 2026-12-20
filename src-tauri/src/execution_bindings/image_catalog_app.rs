@@ -346,6 +346,12 @@ pub struct ImageVersionPreview {
     pub restoring: bool,
     pub pull_required: bool,
     pub expires_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connectivity: Option<crate::application::ConnectivityView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied_limits: Option<crate::execution_bindings::docker_lifecycle::DockerLimits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_settings: Option<crate::application::ContainerSettingsSummary>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -354,6 +360,8 @@ pub struct ImageSwitchIntent {
     pub scope: ImageCatalogScope,
     pub expected_generation: String,
     pub expected_owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_revision: Option<u64>,
     pub expected_current: Option<ImageArtifactRef>,
     pub artifact: ImageArtifactRef,
     pub pull_requested: bool,
@@ -368,6 +376,7 @@ pub struct ImageAuthority<'a> {
     pub actor_id: &'a str,
     pub generation_id: &'a str,
     pub owner_ids: &'a [String],
+    pub settings_revision: Option<u64>,
     pub versions: &'a ImageVersionRecord,
 }
 
@@ -665,6 +674,9 @@ impl ImageCatalogApp {
             restoring: request.restore,
             pull_required,
             expires_at: epoch_millis().saturating_add(PREVIEW_TTL.as_millis() as u64),
+            connectivity: None,
+            applied_limits: None,
+            service_settings: None,
         };
         state.previews.insert(
             preview_id,
@@ -678,6 +690,7 @@ impl ImageCatalogApp {
                     scope: request.scope,
                     expected_generation: authority.generation_id.into(),
                     expected_owner: owner.into(),
+                    settings_revision: authority.settings_revision,
                     expected_current: authority.versions.current.clone(),
                     artifact,
                     pull_requested: pull_required && request.pull_requested,
@@ -732,6 +745,7 @@ impl ImageCatalogApp {
             || preview.actor != authority.actor_id
             || preview.intent.expected_generation != authority.generation_id
             || preview.intent.expected_owner != owner
+            || preview.intent.settings_revision != authority.settings_revision
             || &preview.versions != authority.versions
             || preview.candidate.as_ref().is_some_and(|candidate| {
                 state
@@ -865,6 +879,7 @@ mod tests {
             actor_id: "mcp",
             generation_id: "generation",
             owner_ids: owners,
+            settings_revision: None,
             versions,
         }
     }

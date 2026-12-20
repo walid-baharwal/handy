@@ -181,6 +181,8 @@ pub(crate) struct LocalDefinitions {
     pub(crate) approved_endpoints: BTreeMap<String, crate::approved_endpoints::ApprovedEndpoint>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) containers: BTreeMap<String, crate::application::ContainerBinding>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) container_settings: BTreeMap<String, crate::application::ApprovedContainerSettings>,
     #[serde(default)]
     pub(crate) bindings: crate::bindings::LocalBindings,
     pub(crate) roots: BTreeMap<String, String>,
@@ -897,15 +899,22 @@ impl DefinitionDocument {
     }
 
     pub(crate) fn missing_bindings(&self, service: &ServiceDefinition) -> Vec<String> {
+        self.missing_bindings_for_lab(service, crate::instance::DEFAULT_LAB_ID)
+    }
+
+    pub(crate) fn missing_bindings_for_lab(
+        &self,
+        service: &ServiceDefinition,
+        lab_id: &str,
+    ) -> Vec<String> {
         if let Some(imported) = self.local.portable_services.get(&service.id) {
             let mut missing: BTreeSet<_> = imported
                 .slots
                 .iter()
                 .filter(|slot| {
-                    self.local
-                        .portable_slots
-                        .get(*slot)
-                        .is_none_or(|slot| !self.portable_slot_resolved(&service.id, slot))
+                    self.local.portable_slots.get(*slot).is_none_or(|slot| {
+                        !self.portable_slot_resolved_in_lab(&service.id, slot, lab_id)
+                    })
                 })
                 .cloned()
                 .collect();

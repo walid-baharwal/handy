@@ -17,6 +17,27 @@ export interface ContainerBinding {
   candidates: unknown[];
   listLocalImages: boolean;
   compose?: { worktreeBindingId: string; composePath: string; serviceId: string } | null;
+  connectivity?: { labId: string; alias: string; peers?: PeerSetting[] } | null;
+}
+
+export interface PeerSetting {
+  variable: string;
+  alias: string;
+}
+
+export interface ConnectivityView {
+  labId: string;
+  serviceId: string;
+  mode: "detached" | "internalBridge";
+  alias?: string | null;
+  peers: { serviceId: string; alias: string }[];
+  peerSettings?: PeerSetting[];
+  attached: boolean;
+}
+
+export interface AppliedContainerLimits {
+  cpuMillicores?: number | null;
+  memoryBytes?: number | null;
 }
 
 export interface RegistrySource {

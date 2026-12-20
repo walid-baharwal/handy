@@ -2585,7 +2585,13 @@ async fn completed_one_shot_generation_is_shared_until_final_release() {
 #[cfg(unix)]
 #[tokio::test]
 async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselects_next_launch() {
-    use crate::application::{ContainerBinding, LabRestoreApply, LabRestoreRequest};
+    use crate::application::{
+        ContainerBinding, ContainerConnectivity, LabRestoreApply, LabRestoreRequest,
+    };
+    use crate::application::{ContainerDataSettings, ContainerSettings, ContainerSettingsRequest};
+    use crate::definitions::DefinitionApplyRequest;
+    use crate::dependency_graph::{DependencyCondition, DependencyEdge, ReadinessPolicy};
+    use crate::execution_bindings::docker_network::PeerSetting;
     use crate::execution_bindings::image_catalog_app::{
         ImageArtifactRef, ImageCandidateRecord, ImageCatalogScope, ImageEvidence,
         ImagePreviewRequest, ImageSwitchRequest,
@@ -2593,6 +2599,7 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     use crate::instance::InstanceKey;
     use crate::lab_isolation::lab_records::LabCreateRequest;
     use crate::lab_isolation::lab_snapshots::VersionReference;
+    use crate::local_service_inputs::{LocalConfigFile, LocalSecretBinding, LocalServiceInputs};
 
     const OLD: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
     const NEW: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
@@ -2633,8 +2640,8 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
         fixture.directory.join("compose.json"),
         serde_json::to_vec(&json!({
             "services": {
-                "api": {"image": OLD, "network_mode": "none"},
-                "db": {"image": OLD, "network_mode": "none"},
+                "api": {"image": OLD},
+                "db": {"image": OLD},
                 "neighbor": {"image": NEW, "network_mode": "none"}
             }
         }))
@@ -2660,7 +2667,18 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
         }),
         ..candidate.clone()
     };
-    for service in ["api", "db"] {
+    let session = app.changes.session_id.clone();
+    let create = || {
+        app.create_lab(LabCreateRequest {
+            name: "Mixed use".into(),
+            expected_session_id: session.clone(),
+            request_id: Uuid::new_v4().to_string(),
+        })
+        .unwrap()
+    };
+    let lab = create();
+    let neighbor_lab = create();
+    for service in ["db", "api"] {
         app.save_container_binding(
             service,
             Some(ContainerBinding {
@@ -2678,6 +2696,18 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
                 } else {
                     Vec::new()
                 },
+                connectivity: Some(ContainerConnectivity {
+                    lab_id: lab.lab_id.clone(),
+                    alias: service.into(),
+                    peers: if service == "api" {
+                        vec![PeerSetting {
+                            variable: "DB_HOST".into(),
+                            alias: "db".into(),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                }),
                 list_local_images: false,
             }),
             app.snapshot().config_revision,
@@ -2685,17 +2715,113 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
         .await
         .unwrap();
     }
-    let session = app.changes.session_id.clone();
-    let create = || {
-        app.create_lab(LabCreateRequest {
-            name: "Mixed use".into(),
-            expected_session_id: session.clone(),
-            request_id: Uuid::new_v4().to_string(),
-        })
+    apply_readiness_policy(
+        &fixture,
+        "api",
+        ReadinessPolicy {
+            dependencies: vec![DependencyEdge {
+                service_id: "db".into(),
+                condition: DependencyCondition::Started,
+            }],
+            ..ReadinessPolicy::default()
+        },
+    );
+    let config = fixture.directory.join("approved-api.txt");
+    std::fs::write(&config, "approved fixture").unwrap();
+    let configure = |lab_id: &str, service_id: &str, settings, candidate: Option<&str>| {
+        ContainerSettingsRequest {
+            lab_id: lab_id.into(),
+            service_id: service_id.into(),
+            expected_config_revision: app.snapshot().config_revision,
+            settings,
+            approved_candidate_id: candidate.map(str::to_owned),
+            approve_restore: false,
+        }
+    };
+    let apply = |preview: crate::application::ContainerSettingsPreview| {
+        app.apply_definition(
+            DefinitionApplyRequest {
+                preview_id: preview.preview_id,
+                expected_session_id: preview.session_id,
+                expected_config_revision: preview.config_revision,
+                request_id: Uuid::new_v4().to_string(),
+            },
+            Actor::desktop(),
+        )
         .unwrap()
     };
-    let lab = create();
-    let neighbor_lab = create();
+    let api_settings = ContainerSettings {
+        inputs: LocalServiceInputs {
+            files: vec![LocalConfigFile {
+                source: config.clone(),
+                target: "/app/settings.txt".into(),
+            }],
+            ..LocalServiceInputs::default()
+        },
+        ..ContainerSettings::default()
+    };
+    for (id, settings) in [
+        ("api", api_settings.clone()),
+        (
+            "db",
+            ContainerSettings {
+                data: Some(ContainerDataSettings {
+                    target: "/data".into(),
+                    format: "fixture-v1".into(),
+                    fresh: false,
+                }),
+                ..ContainerSettings::default()
+            },
+        ),
+    ] {
+        let preview = app
+            .preview_container_settings(configure(&lab.lab_id, id, Some(settings), None))
+            .await
+            .unwrap();
+        apply(preview);
+    }
+    let missing_secret = ContainerSettings {
+        inputs: LocalServiceInputs {
+            secrets: vec![LocalSecretBinding {
+                name: "FIXTURE_PASSWORD".into(),
+                reference: format!("HANDY_MISSING_FIXTURE_{}", Uuid::new_v4().simple()),
+                target: Some("/app/fixture-secret".into()),
+                allow_environment: false,
+            }],
+            ..LocalServiceInputs::default()
+        },
+        ..ContainerSettings::default()
+    };
+    let preview = app
+        .preview_container_settings(configure(
+            &neighbor_lab.lab_id,
+            "api",
+            Some(missing_secret),
+            None,
+        ))
+        .await
+        .unwrap();
+    apply(preview);
+    let failed = app
+        .submit_in_lab(
+            start_request(app, command_target("api")),
+            Actor::desktop(),
+            &neighbor_lab.lab_id,
+        )
+        .unwrap();
+    let failed = finished(app, &failed).await;
+    assert_ne!(failed.state, "succeeded");
+    assert!(
+        !app.runtime
+            .entry_instance(&InstanceKey::new(&neighbor_lab.lab_id, "api"))
+            .managed
+    );
+    let preview = app
+        .preview_container_settings(configure(&neighbor_lab.lab_id, "api", None, None))
+        .await
+        .unwrap();
+    apply(preview);
+    let baseline = app.desktop_container_binding("api").unwrap().0;
     let first = app
         .submit_in_lab(
             start_request(app, group_target("first")),
@@ -2731,6 +2857,25 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     };
     let original_api = observed(&key);
     let original_db = observed(&db);
+    let docker_container = |id: &str| {
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fake_config.join("state")).unwrap()).unwrap();
+        state[id].clone()
+    };
+    let db_volume = docker_container(&original_db.1)["Mounts"][0]["Name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(docker_container(&original_api.1)["Mounts"][0]["RW"], false);
+    assert_eq!(
+        docker_container(&original_api.1)["Mounts"][0]["Destination"],
+        "/app/settings.txt"
+    );
+    let volumes = fake_config.join("volume-state");
+    let mut volume_state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&volumes).unwrap()).unwrap();
+    volume_state[&db_volume]["FixtureMarker"] = "preserved marker".into();
+    std::fs::write(&volumes, serde_json::to_vec(&volume_state).unwrap()).unwrap();
     let compose_manifest = app.lab_resource_manifest(&lab.lab_id).unwrap();
     assert!(compose_manifest.resources.values().any(|resource| {
         matches!(&resource.state, crate::lab_isolation::lab_resources::ResourceState::Owned { identity }
@@ -2756,7 +2901,35 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
             })
             .expect("the selected service has a verified Compose project")
     };
+    let attachment = |id: &str, alias: &str| {
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fake_config.join("state")).unwrap()).unwrap();
+        state[id]["NetworkSettings"]["Networks"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|endpoint| {
+                endpoint["Aliases"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|value| value.as_str() == Some(alias))
+            })
+            .and_then(|endpoint| endpoint["NetworkID"].as_str())
+            .map(str::to_owned)
+    };
     let original_neighbor = observed(&neighbor);
+    let network = attachment(&original_api.1, "api").expect("API attaches to the lab bridge");
+    assert_eq!(
+        attachment(&original_db.1, "db").as_deref(),
+        Some(network.as_str())
+    );
+    assert_eq!(attachment(&original_neighbor.1, "api"), None);
+    assert!(
+        app.container_connectivity(&lab.lab_id, "api")
+            .unwrap()
+            .attached
+    );
     let original_project = compose_project(&lab.lab_id, &original_api.1);
     assert_ne!(
         original_project,
@@ -2811,6 +2984,31 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
         .unwrap_err();
     assert_eq!(incompatible.code, "COMPOSE_PLATFORM_CONFLICT");
     assert_eq!(observed(&key), original_api);
+    let unapproved = app
+        .preview_image_switch(pick(), Actor::desktop())
+        .await
+        .unwrap_err();
+    assert_eq!(unapproved.code, "LOCAL_INPUT_APPROVAL_REQUIRED");
+    let approval = app
+        .preview_container_settings(configure(
+            &lab.lab_id,
+            "api",
+            Some(api_settings),
+            Some("new-api"),
+        ))
+        .await
+        .unwrap();
+    assert!(!approval.restart_required);
+    apply(approval);
+
+    std::fs::write(&config, "changed fixture").unwrap();
+    let changed = app
+        .preview_image_switch(pick(), Actor::desktop())
+        .await
+        .unwrap_err();
+    assert_eq!(changed.code, "LOCAL_INPUT_CHANGED");
+    assert_eq!(observed(&key), original_api);
+    std::fs::write(&config, "approved fixture").unwrap();
 
     let preview = app
         .preview_image_switch(pick(), Actor::desktop())
@@ -2831,6 +3029,11 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     let replacement = observed(&key);
     assert_ne!(replacement.0, original_api.0);
     assert_eq!(replacement.2, NEW);
+    assert_eq!(
+        attachment(&replacement.1, "api").as_deref(),
+        Some(network.as_str())
+    );
+    assert_eq!(app.desktop_container_binding("api").unwrap().0, baseline);
     assert_eq!(
         compose_project(&lab.lab_id, &replacement.1),
         original_project
@@ -2873,6 +3076,11 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     assert_eq!(finished(app, &restored).await.state, "succeeded");
     let restored_api = observed(&key);
     assert_eq!(restored_api.2, OLD);
+    assert_eq!(
+        attachment(&restored_api.1, "api").as_deref(),
+        Some(network.as_str())
+    );
+    assert_eq!(app.desktop_container_binding("api").unwrap().0, baseline);
     assert_eq!(
         compose_project(&lab.lab_id, &restored_api.1),
         original_project
@@ -2963,6 +3171,15 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     assert_eq!(finished(app, &relaunched).await.state, "succeeded");
     assert_eq!(observed(&key).2, OLD);
     assert_eq!(observed(&neighbor), original_neighbor);
+    let new_db = observed(&db);
+    assert_ne!(new_db.1, original_db.1);
+    assert_eq!(docker_container(&new_db.1)["Mounts"][0]["Name"], db_volume);
+    let volume_state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(volumes).unwrap()).unwrap();
+    assert_eq!(
+        volume_state[&db_volume]["FixtureMarker"],
+        "preserved marker"
+    );
     fixture.close().await;
 }
 

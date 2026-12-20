@@ -108,6 +108,16 @@ Restore changes the image selection only. Use the separate lab snapshot controls
 
 MCP clients use `handy_image_list` or `handy_image_refresh` with `labId` and `serviceId`, then `handy_image_preview` with the same scope, `expectedSessionId`, and either `candidateId` or `restore: true`. Use `pullRequested: true` only in a new preview after explicit consent. Submit `handy_image_switch` or `handy_image_restore` with `previewId`, `expectedSessionId` and `requestId`, then poll `handy_operation` with `id` set to the operation ID or request UUID. A desktop preview stays in the desktop. An agent should create its own preview through CLI or MCP.
 
+### Replace a service in a connected lab
+
+The desktop owner chooses **Internal bridge** and a stable DNS alias for each approved member in one named lab. Handy verifies membership on the approved local engine. Services share an internal network only when their bindings opt in to the same lab and engine. Peers should authenticate callers where the application requires it. A stable alias lets peers connect again after a switch. Expect a brief reconnect window for open connections.
+
+Use the same `images list`, `images preview`, `images switch` and `images restore` commands above. List reports `data.connectivity` for the selected lab and service. Review the mode, alias, approved peers and observed attachment in list and preview before applying. Check the operation result and the new generation's verified network alias when present. Check readiness separately, using the activation or service status. A rollback or pending cleanup is part of the operation outcome. The CLI and MCP can inspect and apply the same reviewed image change. Network configuration and cleanup decisions stay with the desktop owner.
+
+For local inputs, read `data.serviceSettings` in the same image list and preview. It reports the selected lab and service, settings revision, approved loopback publication when present, and counts or presence for local input categories. File and mount paths, reference names, environment variables and values stay in the desktop. Ask the owner to review any required local settings and approve the exact candidate or restore image before repeating a blocked preview. Resource and image approval are scoped to the recipient lab. The emulator configuration, when present, uses an explicit same-lab endpoint.
+
+To share the original setup after a switch, use portable recipe export rather than a live lab snapshot. See the [reviewed baseline setup notes](portable/README.md#share-a-reviewed-main-baseline).
+
 ## Discover published images and observe approved endpoints
 
 Use a source ID configured in the desktop and the exact commit you want to verify. Discovery reports qualifying publication evidence without pulling the image.
@@ -172,7 +182,7 @@ In MCP, use `handy_recipe_export` with `target: {kind, id}`, `handy_recipe_impor
 
 ## Inspect and review resource budgets
 
-Use the existing desktop runtime and choose one lab. The CPU headroom is an estimate in millicores. Memory, swap, storage and VRAM are measured separately in bytes. An unavailable measurement carries a reason. Coverage varies by platform and device. Linux can report GPU devices and dedicated VRAM when the driver exposes those counters. Windows and macOS currently report limited host telemetry.
+Use the existing desktop runtime and choose one lab. The CPU headroom is an estimate in millicores. Memory, swap, storage and VRAM are measured separately in bytes. An unavailable measurement carries a reason. Coverage varies by platform and device. Linux can report GPU devices and dedicated VRAM when the driver exposes those counters. NVIDIA devices can also be detected with VRAM unknown. Windows and macOS provide native RAM and CPU samples where supported. Managed native process usage is currently limited to Linux.
 
 ```sh
 handy resources status --lab LAB_ID --json

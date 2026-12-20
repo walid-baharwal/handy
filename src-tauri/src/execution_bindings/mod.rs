@@ -2,6 +2,8 @@ pub mod build_requests;
 pub mod compose;
 pub mod docker_images;
 pub mod docker_lifecycle;
+pub mod docker_network;
+pub mod docker_settings;
 pub mod image_catalog;
 pub mod image_catalog_app;
 pub mod image_source;

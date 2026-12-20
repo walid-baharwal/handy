@@ -12,7 +12,16 @@ impl HandyApplication {
         &self,
         service_id: &str,
     ) -> Result<PortableBindingView, AppError> {
+        self.list_portable_binding_requirements_for_lab(service_id, crate::instance::DEFAULT_LAB_ID)
+    }
+
+    pub fn list_portable_binding_requirements_for_lab(
+        &self,
+        service_id: &str,
+        lab_id: &str,
+    ) -> Result<PortableBindingView, AppError> {
         let data = self.data.lock().unwrap();
+        data.require_known_lab(lab_id)?;
         let document = &data.definitions;
         let service = document
             .definitions
@@ -30,7 +39,7 @@ impl HandyApplication {
                 .and_then(|id| document.local.bindings.worktrees.get(id));
             for id in &imported.slots {
                 let slot = &document.local.portable_slots[id];
-                let resolved = document.portable_slot_resolved(service_id, slot);
+                let resolved = document.portable_slot_resolved_in_lab(service_id, slot, lab_id);
                 let mut choices = Vec::new();
                 match slot.kind {
                     SlotKind::ProjectRoot if !resolved => {

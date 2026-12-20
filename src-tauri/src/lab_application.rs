@@ -135,7 +135,7 @@ impl HandyApplication {
             return Err(lab_error(LabError::SessionChanged));
         }
         let _guard = self.gate.lock().await;
-        let (records, preview, bindings) = {
+        let (records, preview, bindings, network_bindings) = {
             let mut data = self.data.lock().unwrap();
             data.require_known_lab(&request.lab_id)?;
             if data.lab_in_use(&request.lab_id) || data.closing {
@@ -165,8 +165,38 @@ impl HandyApplication {
                     Some((identity.instance_id.clone(), binding))
                 })
                 .collect();
+            let network_targets: BTreeSet<_> = preview
+                .review()
+                .targets
+                .iter()
+                .filter_map(|target| {
+                    target
+                        .identity
+                        .network
+                        .as_ref()
+                        .map(|identity| identity.daemon_id.clone())
+                })
+                .collect();
+            let mut network_bindings = BTreeMap::new();
+            if !network_targets.is_empty() {
+                for binding in data.definitions.local.containers.values() {
+                    let engine = (
+                        binding.docker_executable.clone(),
+                        binding.docker_config.clone(),
+                        binding.docker_context.clone(),
+                    );
+                    network_bindings
+                        .entry(engine)
+                        .or_insert_with(|| binding.clone());
+                }
+            }
             data.lab_cleanup_active.insert(request.lab_id.clone());
-            (data.lab_records.clone(), preview, bindings)
+            (
+                data.lab_records.clone(),
+                preview,
+                bindings,
+                (network_targets, network_bindings),
+            )
         };
         let cleanup_guard = CleanupAdmission {
             app: Arc::clone(self),
@@ -176,6 +206,20 @@ impl HandyApplication {
         for (instance, binding) in bindings {
             if let Ok(engine) = self.local_container_engine(&binding).await {
                 engines.insert(instance, engine);
+            }
+        }
+        let (network_targets, network_bindings) = network_bindings;
+        let mut network_engines = BTreeMap::new();
+        for binding in network_bindings.into_values() {
+            if let Ok(engine) = self.local_container_engine(&binding).await {
+                if let Ok(daemon_id) = engine.daemon_id().await {
+                    if network_targets.contains(&daemon_id) {
+                        network_engines.insert(daemon_id, engine);
+                        if network_engines.len() == network_targets.len() {
+                            break;
+                        }
+                    }
+                }
             }
         }
         let handle = tokio::runtime::Handle::current();
@@ -190,7 +234,7 @@ impl HandyApplication {
                 &preview_id,
                 false,
                 confirmed,
-                &mut LabCleanupBackend::new(&profile, engines, handle),
+                &mut LabCleanupBackend::new(&profile, engines, network_engines, handle),
             )
         })
         .await;
@@ -1434,6 +1478,7 @@ impl HandyApplication {
         let isolated = data.isolated_process_binding(key.lab_id(), key.command_id())?;
         if !data.definitions.portable_launch_bindings_ready(
             key.command_id(),
+            key.lab_id(),
             Some(&binding.id),
             isolated.as_ref(),
         ) {

@@ -64,6 +64,8 @@ pub fn create_private_directory(
         let identity = ExactResource {
             backend_id,
             docker: None,
+            network: None,
+            volume: None,
             namespace: namespace(lab_id),
             lab_id: lab_id.into(),
             name: pending.intended_name.clone(),

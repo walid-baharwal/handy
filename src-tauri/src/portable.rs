@@ -114,6 +114,30 @@ pub enum SlotKind {
     Environment,
     Port,
     LabRoot,
+    LoopbackPort,
+    PersistentData,
+    ConfigFile,
+    SecretInput,
+    ContainerEnvironment,
+    LocalEndpoint,
+}
+
+pub(crate) const CONTAINER_INPUT_SLOTS: [(SlotKind, &str); 6] = [
+    (SlotKind::LoopbackPort, "Local loopback publication"),
+    (SlotKind::PersistentData, "Local persistent data"),
+    (SlotKind::ConfigFile, "Local read-only configuration file"),
+    (SlotKind::SecretInput, "Local secret input"),
+    (
+        SlotKind::ContainerEnvironment,
+        "Local container environment",
+    ),
+    (SlotKind::LocalEndpoint, "Local emulator endpoint"),
+];
+
+impl SlotKind {
+    pub(crate) fn is_container_input(self) -> bool {
+        CONTAINER_INPUT_SLOTS.iter().any(|(kind, _)| *kind == self)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -559,9 +583,16 @@ impl<'a> Records<'a> {
         }
         unique(&service.bindings)?;
         if service.bindings.iter().any(|id| {
-            self.slots
-                .get(id.as_str())
-                .is_none_or(|slot| slot.kind == SlotKind::ComposeSource)
+            self.slots.get(id.as_str()).is_none_or(|slot| {
+                slot.kind == SlotKind::ComposeSource
+                    || slot.kind.is_container_input()
+                        && !matches!(
+                            service.launch,
+                            LaunchSpec::PublishedContainer { .. }
+                                | LaunchSpec::BoundContainer { .. }
+                                | LaunchSpec::ComposeService { .. }
+                        )
+            })
         }) {
             return Err(PortableError::InvalidReference);
         }

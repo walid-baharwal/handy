@@ -1,3 +1,6 @@
+import type { AppliedContainerLimits, ConnectivityView } from "../execution/types";
+import type { ContainerSettingsSummary } from "../execution/localSettingsTypes";
+
 export interface ImageArtifact {
   kind: "published" | "local";
   identity: string;
@@ -62,6 +65,9 @@ export interface ImagePreview {
   restoring: boolean;
   pullRequired: boolean;
   expiresAt: number;
+  connectivity?: ConnectivityView | null;
+  appliedLimits?: AppliedContainerLimits | null;
+  serviceSettings?: ContainerSettingsSummary | null;
 }
 
 export interface ImageSwitchRequest {
