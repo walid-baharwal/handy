@@ -346,6 +346,10 @@ pub struct ImageVersionPreview {
     pub restoring: bool,
     pub pull_required: bool,
     pub expires_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connectivity: Option<crate::application::ConnectivityView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied_limits: Option<crate::execution_bindings::docker_lifecycle::DockerLimits>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -665,6 +669,8 @@ impl ImageCatalogApp {
             restoring: request.restore,
             pull_required,
             expires_at: epoch_millis().saturating_add(PREVIEW_TTL.as_millis() as u64),
+            connectivity: None,
+            applied_limits: None,
         };
         state.previews.insert(
             preview_id,

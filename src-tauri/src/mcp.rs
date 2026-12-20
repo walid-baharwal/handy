@@ -641,6 +641,7 @@ impl HandyMcp {
                             "limit",
                         ],
                     )?;
+                    let scope = request.scope.clone();
                     let page = if name == "handy_image_refresh" {
                         let page = self.app.refresh_images(request).await?;
                         self.access.with_authorized(&self.generation, || Ok(()))?;
@@ -648,7 +649,12 @@ impl HandyMcp {
                     } else {
                         self.app.list_images(request)?
                     };
-                    let mut result = json!({"sessionId":self.app.changes.session_id,"data":page});
+                    let connectivity = self
+                        .app
+                        .container_connectivity(&scope.lab_id, &scope.service_id)?;
+                    let mut data = typed_result(page)?;
+                    data["connectivity"] = typed_result(connectivity)?;
+                    let mut result = json!({"sessionId":self.app.changes.session_id,"data":data});
                     self.app.runtime.environment.project_agent(&mut result);
                     result
                 }
@@ -905,9 +911,9 @@ pub fn tools() -> Vec<Tool> {
         ("handy_endpoint_observe", "Send one bounded HEAD request to an approved endpoint and report status and timing. Redirects are disallowed.", endpoint, true),
         ("handy_image_build_preview", "Review a credential-free offline build from a clean approved worktree at its exact commit. Returns archive and recipe identities, limits and argument names. Open the build review in the desktop to approve and run it.", build_preview, true),
         ("handy_image_discover", "Explicitly discover published OCI candidates from one desktop-approved source. Does not pull or build.", discover, true),
-        ("handy_image_list", "List a cached page of image candidates for one lab service.", image_list.clone(), true),
-        ("handy_image_refresh", "Explicitly refresh the image catalog from approved sources for one lab service.", image_list, true),
-        ("handy_image_preview", "Preview one candidate or the previous selection. A pull requires explicit pullRequested consent.", image_preview, true),
+        ("handy_image_list", "List cached image candidates and approved connectivity for one lab service.", image_list.clone(), true),
+        ("handy_image_refresh", "Refresh the local image catalog and report approved connectivity for one lab service.", image_list, true),
+        ("handy_image_preview", "Preview one candidate or the previous selection, including the scoped connectivity review. A pull requires explicit pullRequested consent.", image_preview, true),
         ("handy_image_switch", "Apply the exact previewed image selection to one service instance.", image_mutation.clone(), false),
         ("handy_image_restore", "Apply an explicit preview of one service instance's previous image selection.", image_mutation, false),
         ("handy_list_bindings", "List approved binding metadata without private paths or credentials.", binding_list, true),

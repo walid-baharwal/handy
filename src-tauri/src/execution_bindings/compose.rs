@@ -12,6 +12,7 @@ pub enum ComposeError {
     ServiceMissing,
     ImageNotPinned,
     UnsupportedConfiguration,
+    ConnectedSourceRequired,
     DependencyNotSelected,
     DependencyOrderingUnavailable,
     Backend(DockerReadError),
@@ -25,6 +26,7 @@ pub struct ComposePlan {
     source: PathBuf,
     image: ComposeImage,
     platform: String,
+    connected: bool,
 }
 
 enum ComposeImage {
@@ -43,6 +45,10 @@ impl ComposePlan {
 
     pub fn service_id(&self) -> &str {
         &self.service_id
+    }
+
+    pub(crate) fn connected(&self) -> bool {
+        self.connected
     }
 
     pub fn selection(&self, pull_requested: bool) -> ImageSelection<'_> {
@@ -116,6 +122,13 @@ pub async fn inspect_compose(
 /// selected-service planner. No Compose subprocess, environment interpolation,
 /// includes, file extensions or transport occur in this path.
 pub(crate) fn inspect_compose_json(inputs: ComposeInputs<'_>) -> Result<ComposePlan, ComposeError> {
+    inspect_compose_json_for_connectivity(inputs, false)
+}
+
+pub(crate) fn inspect_compose_json_for_connectivity(
+    inputs: ComposeInputs<'_>,
+    connected: bool,
+) -> Result<ComposePlan, ComposeError> {
     if !valid_project(inputs.project_name)
         || !valid_platform(inputs.selected_platform)
         || !valid_service(inputs.service_id)
@@ -144,7 +157,10 @@ pub(crate) fn inspect_compose_json(inputs: ComposeInputs<'_>) -> Result<ComposeP
     }) {
         return Err(ComposeError::UnsupportedConfiguration);
     }
-    parse_selected_value(value, inputs, source)
+    if connected && (value.get("networks").is_some() || value.get("volumes").is_some()) {
+        return Err(ComposeError::ConnectedSourceRequired);
+    }
+    parse_selected_value(value, inputs, source, connected)
 }
 
 fn parse_selected(
@@ -154,13 +170,14 @@ fn parse_selected(
 ) -> Result<ComposePlan, ComposeError> {
     let projection: Value =
         serde_json::from_slice(output).map_err(|_| ComposeError::InvalidResponse)?;
-    parse_selected_value(projection, inputs, source)
+    parse_selected_value(projection, inputs, source, false)
 }
 
 fn parse_selected_value(
     projection: Value,
     inputs: ComposeInputs<'_>,
     source: PathBuf,
+    connected: bool,
 ) -> Result<ComposePlan, ComposeError> {
     let services = projection
         .get("services")
@@ -171,12 +188,17 @@ fn parse_selected_value(
         .and_then(Value::as_object)
         .ok_or(ComposeError::ServiceMissing)?;
     check_dependencies(selected, inputs.explicit_services)?;
+    if connected && selected.contains_key("network_mode") {
+        return Err(ComposeError::ConnectedSourceRequired);
+    }
     if selected.keys().any(|field| {
         !matches!(
             field.as_str(),
             "image" | "platform" | "network_mode" | "depends_on"
         )
-    }) || selected.get("network_mode").and_then(Value::as_str) != Some("none")
+    }) || selected
+        .get("network_mode")
+        .is_some_and(|mode| mode.as_str() != Some("none"))
         || selected
             .get("platform")
             .is_some_and(|platform| platform.as_str() != Some(inputs.selected_platform))
@@ -208,6 +230,7 @@ fn parse_selected_value(
         source,
         image,
         platform: inputs.selected_platform.into(),
+        connected,
     })
 }
 
@@ -370,6 +393,19 @@ mod local_json_tests {
         let selected = inspect_compose_json(request()).unwrap();
         assert_eq!(selected.project_name(), "handy-fixture");
         assert_eq!(selected.service_id(), "api");
+        assert!(matches!(
+            inspect_compose_json_for_connectivity(request(), true),
+            Err(ComposeError::ConnectedSourceRequired)
+        ));
+        std::fs::write(&source, serde_json::to_vec(&json!({
+            "services": {"api": {"image": "sha256:1111111111111111111111111111111111111111111111111111111111111111"}}
+        })).unwrap()).unwrap();
+        assert!(inspect_compose_json_for_connectivity(request(), true)
+            .unwrap()
+            .connected());
+        assert!(!inspect_compose_json_for_connectivity(request(), false)
+            .unwrap()
+            .connected());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

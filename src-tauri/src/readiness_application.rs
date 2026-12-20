@@ -947,6 +947,15 @@ impl HandyApplication {
                             .as_ref()
                             .map(|evidence| evidence.generation_id.clone()),
                         lab_id: Some(operation.lab_id.clone()),
+                        network_alias: item
+                            .evidence
+                            .as_ref()
+                            .filter(|evidence| {
+                                Some(evidence.generation_id.as_str())
+                                    == runtime.generation_id.as_deref()
+                            })
+                            .and_then(|_| runtime.container.as_ref())
+                            .and_then(|evidence| evidence.network_alias.clone()),
                         outcome: if matches!(
                             item.phase,
                             NodePhase::Failed | NodePhase::Blocked | NodePhase::Cancelled
@@ -1303,14 +1312,7 @@ impl ReadinessBackend for ApplicationReadiness {
                 PreparedNode::Container(engine, image, artifact) => {
                     let result = self
                         .app
-                        .runtime
-                        .launch_container_with_mode(
-                            &key,
-                            engine,
-                            image,
-                            self.app.runtime.environment.clone(),
-                            node.policy.one_shot,
-                        )
+                        .launch_configured_container(&key, engine, image, node.policy.one_shot)
                         .await;
                     if matches!(&result, Ok(StartDisposition::Managed)) {
                         self.app
@@ -1362,10 +1364,25 @@ impl ReadinessBackend for ApplicationReadiness {
                     Err(failed_launch("EXTERNAL_INSTANCE"))
                 }
                 Ok(_) => Ok(LaunchAcknowledgement { evidence, acquired }),
-                Err(_) => Err(LaunchFailure {
-                    cause: failure("START_FAILED"),
-                    cleanup: acquired.then_some(evidence),
-                }),
+                Err(error) => {
+                    let code =
+                        error
+                            .split_once(':')
+                            .map_or("START_FAILED", |(code, _)| match code {
+                                "INVALID_CONNECTIVITY" => "INVALID_CONNECTIVITY",
+                                "LAB_ALIAS_CONFLICT" => "LAB_ALIAS_CONFLICT",
+                                "LAB_PEER_NOT_APPROVED" => "LAB_PEER_NOT_APPROVED",
+                                "LAB_NETWORK_UNAVAILABLE" => "LAB_NETWORK_UNAVAILABLE",
+                                "LAB_NETWORK_MEMBER_UNVERIFIED" => "LAB_NETWORK_MEMBER_UNVERIFIED",
+                                "LAB_NETWORK_CLEANUP_PENDING" => "LAB_NETWORK_CLEANUP_PENDING",
+                                "LAB_NETWORK_MANIFEST_CONFLICT" => "LAB_NETWORK_MANIFEST_CONFLICT",
+                                _ => "START_FAILED",
+                            });
+                    Err(LaunchFailure {
+                        cause: failure(code),
+                        cleanup: acquired.then_some(evidence),
+                    })
+                }
             }
         })
     }

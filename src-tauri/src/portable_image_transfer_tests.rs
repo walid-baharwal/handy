@@ -59,6 +59,7 @@ impl DockerFixture {
         app.save_container_binding(
             service,
             Some(ContainerBinding {
+                connectivity: None,
                 compose: None,
                 docker_executable: self.executable.clone(),
                 docker_config: self.root.clone(),
@@ -72,6 +73,168 @@ impl DockerFixture {
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn portable_baseline_uses_saved_pin_across_switch_and_restore() {
+    use crate::execution_bindings::image_catalog_app::{
+        ImageCandidateRecord, ImageCatalogScope, ImageEvidence, ImagePreviewRequest,
+        ImageSwitchRequest,
+    };
+
+    let (directory, app) = profile(AUTHOR_REF, AUTHOR_TOKEN);
+    let docker = DockerFixture::new(&directory, "baseline-private-engine", "portable_cached");
+    let service = "baseline-fixture-api";
+    app.save_project(
+        project("baseline-fixture", &directory),
+        vec![command("baseline-fixture", service, "Fixture API")],
+        app.snapshot().config_revision,
+    )
+    .unwrap();
+    let pinned = ImageArtifactRef::Published {
+        repository: REPOSITORY.into(),
+        digest: image_id("3"),
+        platform: PLATFORM.into(),
+    };
+    let temporary = ImageArtifactRef::Local {
+        image_id: image_id("1"),
+        platform: PLATFORM.into(),
+        exact_build: None,
+    };
+    docker.bind(&app, service, pinned).await;
+    let (mut binding, revision) = app.desktop_container_binding(service).unwrap();
+    let binding = binding.as_mut().unwrap();
+    binding.candidates.push(ImageCandidateRecord {
+        candidate_id: "fixture-alternate".into(),
+        source_id: "fixture".into(),
+        pull_request: None,
+        commit: None,
+        tag: None,
+        recorded_at: 1,
+        evidence: ImageEvidence::InspectedLocalImage,
+        artifact: Some(temporary.clone()),
+    });
+    app.save_container_binding(service, Some(binding.clone()), revision)
+        .await
+        .unwrap();
+    let target = TargetRef {
+        kind: TargetKind::Project,
+        id: "baseline-fixture".into(),
+    };
+    let export = || {
+        app.export_portable_recipe(PortableExportRequest {
+            target: target.clone(),
+        })
+        .unwrap()
+        .projection
+        .bundle
+    };
+    let saved = export();
+    assert!(
+        matches!(&saved.services[0].launch, LaunchSpec::PublishedContainer { image, .. } if image.digest == image_id("3"))
+    );
+    let (endpoint, client) = super::automation(app.clone(), &directory).await;
+    let (failed, images) = super::tool(
+        &client,
+        "handy_image_list",
+        serde_json::json!({
+            "labId":"default","serviceId":service,
+        }),
+    )
+    .await;
+    assert!(!failed, "{images}");
+    let connectivity = &images["data"]["connectivity"];
+    assert_eq!(connectivity["labId"], "default");
+    assert_eq!(connectivity["serviceId"], service);
+    assert_eq!(connectivity["mode"], "detached");
+    assert_eq!(connectivity["attached"], false);
+    assert!(connectivity.get("networkId").is_none());
+    assert!(connectivity.get("daemonId").is_none());
+    assert!(!images.to_string().contains("baseline-private-engine"));
+    client.cancel().await.unwrap();
+    drop(endpoint);
+    let start = app
+        .submit(
+            start_request(&app, command_target(service)),
+            Actor::desktop(),
+        )
+        .unwrap();
+    assert_eq!(finished(&app, &start).await.state, "succeeded");
+    let scope = ImageCatalogScope {
+        lab_id: "default".into(),
+        service_id: service.into(),
+    };
+    for (restoring, expected) in [(false, image_id("1")), (true, image_id("2"))] {
+        let preview = app
+            .preview_image_switch(
+                ImagePreviewRequest {
+                    scope: scope.clone(),
+                    candidate_id: (!restoring).then(|| "fixture-alternate".into()),
+                    restore: restoring,
+                    pull_requested: false,
+                    expected_session_id: app.changes.session_id.clone(),
+                },
+                Actor::agent(),
+            )
+            .await
+            .unwrap();
+        let operation = app
+            .admit_image_operation(
+                ImageSwitchRequest {
+                    preview_id: preview.preview_id,
+                    expected_session_id: app.changes.session_id.clone(),
+                    request_id: Uuid::new_v4().to_string(),
+                },
+                Actor::agent(),
+                restoring,
+            )
+            .unwrap();
+        assert_eq!(finished(&app, &operation).await.state, "succeeded");
+        assert_eq!(
+            app.runtime.entry(service).container.unwrap().image_id,
+            expected
+        );
+        assert_eq!(export(), saved);
+    }
+
+    assert_eq!(
+        release(
+            &app,
+            start.activation_id.as_deref().unwrap(),
+            Actor::desktop()
+        )
+        .await
+        .state,
+        "succeeded"
+    );
+    docker.bind(&app, service, temporary).await;
+    let edited = export();
+    assert!(matches!(
+        &edited.services[0].launch,
+        LaunchSpec::BoundContainer { .. }
+    ));
+    let exported = serde_json::to_string(&edited).unwrap();
+    assert!(!exported.contains("baseline-private-engine"));
+    assert!(!exported.contains(&image_id("1")));
+
+    app.fail_definition_directory_sync(true);
+    let pending = app
+        .save_group(
+            Group {
+                id: "pending-baseline".into(),
+                name: "Pending baseline".into(),
+                targets: vec![command_target(service)],
+            },
+            app.snapshot().config_revision,
+        )
+        .unwrap_err();
+    assert_eq!(pending.code, "CONFIG_DURABILITY_UNCERTAIN");
+    let export_error = app
+        .export_portable_recipe(PortableExportRequest { target })
+        .unwrap_err();
+    assert_eq!(export_error.code, "CONFIG_DURABILITY_UNCERTAIN");
+    app.fail_definition_directory_sync(false);
+    close_profile(app, &directory).await;
 }
 
 #[tokio::test]
@@ -334,6 +497,7 @@ async fn portable_compose_requires_recipient_source_and_equal_public_pin() {
         app.save_container_binding(
             service_id,
             Some(ContainerBinding {
+                connectivity: None,
                 compose: Some(ComposeSourceBinding {
                     worktree_binding_id: source_binding_id,
                     compose_path: filename.into(),

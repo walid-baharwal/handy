@@ -76,6 +76,7 @@ export interface RuntimeEntry extends InstanceIdentity {
     imageId: string;
     platform: string;
     verified: boolean;
+    networkAlias?: string | null;
   };
   exitCode?: number;
   startedAt?: number;
@@ -138,6 +139,7 @@ export interface Operation {
     outcome: string;
     status: ProcessStatus;
     message?: string;
+    networkAlias?: string | null;
   })[];
   error?: { code: string; message: string };
   createdAt: number;

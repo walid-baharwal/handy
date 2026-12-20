@@ -441,6 +441,14 @@ impl HandyApplication {
             return Err(portable_error(PortableError::InvalidReference));
         }
         let data = self.data.lock().unwrap();
+        if data.unconfirmed_definitions.is_some() {
+            return Err(AppError::new(
+                "CONFIG_DURABILITY_UNCERTAIN",
+                "Handy could not confirm the saved baseline. Resolve the pending definition save before exporting.",
+            ));
+        }
+        // Project the saved definitions only. Runtime selections, launch limits,
+        // lab restores and network attachment do not change the shared baseline.
         let document = &data.definitions;
         let found = selection(document, local_target(&request.target))?;
         let mut catalog = Catalog {

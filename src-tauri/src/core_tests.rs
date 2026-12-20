@@ -2585,7 +2585,11 @@ async fn completed_one_shot_generation_is_shared_until_final_release() {
 #[cfg(unix)]
 #[tokio::test]
 async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselects_next_launch() {
-    use crate::application::{ContainerBinding, LabRestoreApply, LabRestoreRequest};
+    use crate::application::{
+        ContainerBinding, ContainerConnectivity, LabRestoreApply, LabRestoreRequest,
+    };
+    use crate::dependency_graph::{DependencyCondition, DependencyEdge, ReadinessPolicy};
+    use crate::execution_bindings::docker_network::PeerSetting;
     use crate::execution_bindings::image_catalog_app::{
         ImageArtifactRef, ImageCandidateRecord, ImageCatalogScope, ImageEvidence,
         ImagePreviewRequest, ImageSwitchRequest,
@@ -2633,8 +2637,8 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
         fixture.directory.join("compose.json"),
         serde_json::to_vec(&json!({
             "services": {
-                "api": {"image": OLD, "network_mode": "none"},
-                "db": {"image": OLD, "network_mode": "none"},
+                "api": {"image": OLD},
+                "db": {"image": OLD},
                 "neighbor": {"image": NEW, "network_mode": "none"}
             }
         }))
@@ -2660,7 +2664,18 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
         }),
         ..candidate.clone()
     };
-    for service in ["api", "db"] {
+    let session = app.changes.session_id.clone();
+    let create = || {
+        app.create_lab(LabCreateRequest {
+            name: "Mixed use".into(),
+            expected_session_id: session.clone(),
+            request_id: Uuid::new_v4().to_string(),
+        })
+        .unwrap()
+    };
+    let lab = create();
+    let neighbor_lab = create();
+    for service in ["db", "api"] {
         app.save_container_binding(
             service,
             Some(ContainerBinding {
@@ -2678,6 +2693,18 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
                 } else {
                     Vec::new()
                 },
+                connectivity: Some(ContainerConnectivity {
+                    lab_id: lab.lab_id.clone(),
+                    alias: service.into(),
+                    peers: if service == "api" {
+                        vec![PeerSetting {
+                            variable: "DB_HOST".into(),
+                            alias: "db".into(),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                }),
                 list_local_images: false,
             }),
             app.snapshot().config_revision,
@@ -2685,17 +2712,18 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
         .await
         .unwrap();
     }
-    let session = app.changes.session_id.clone();
-    let create = || {
-        app.create_lab(LabCreateRequest {
-            name: "Mixed use".into(),
-            expected_session_id: session.clone(),
-            request_id: Uuid::new_v4().to_string(),
-        })
-        .unwrap()
-    };
-    let lab = create();
-    let neighbor_lab = create();
+    apply_readiness_policy(
+        &fixture,
+        "api",
+        ReadinessPolicy {
+            dependencies: vec![DependencyEdge {
+                service_id: "db".into(),
+                condition: DependencyCondition::Started,
+            }],
+            ..ReadinessPolicy::default()
+        },
+    );
+    let baseline = app.desktop_container_binding("api").unwrap();
     let first = app
         .submit_in_lab(
             start_request(app, group_target("first")),
@@ -2756,7 +2784,35 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
             })
             .expect("the selected service has a verified Compose project")
     };
+    let attachment = |id: &str, alias: &str| {
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fake_config.join("state")).unwrap()).unwrap();
+        state[id]["NetworkSettings"]["Networks"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|endpoint| {
+                endpoint["Aliases"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|value| value.as_str() == Some(alias))
+            })
+            .and_then(|endpoint| endpoint["NetworkID"].as_str())
+            .map(str::to_owned)
+    };
     let original_neighbor = observed(&neighbor);
+    let network = attachment(&original_api.1, "api").expect("API attaches to the lab bridge");
+    assert_eq!(
+        attachment(&original_db.1, "db").as_deref(),
+        Some(network.as_str())
+    );
+    assert_eq!(attachment(&original_neighbor.1, "api"), None);
+    assert!(
+        app.container_connectivity(&lab.lab_id, "api")
+            .unwrap()
+            .attached
+    );
     let original_project = compose_project(&lab.lab_id, &original_api.1);
     assert_ne!(
         original_project,
@@ -2832,6 +2888,11 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     assert_ne!(replacement.0, original_api.0);
     assert_eq!(replacement.2, NEW);
     assert_eq!(
+        attachment(&replacement.1, "api").as_deref(),
+        Some(network.as_str())
+    );
+    assert_eq!(app.desktop_container_binding("api").unwrap(), baseline);
+    assert_eq!(
         compose_project(&lab.lab_id, &replacement.1),
         original_project
     );
@@ -2873,6 +2934,11 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     assert_eq!(finished(app, &restored).await.state, "succeeded");
     let restored_api = observed(&key);
     assert_eq!(restored_api.2, OLD);
+    assert_eq!(
+        attachment(&restored_api.1, "api").as_deref(),
+        Some(network.as_str())
+    );
+    assert_eq!(app.desktop_container_binding("api").unwrap(), baseline);
     assert_eq!(
         compose_project(&lab.lab_id, &restored_api.1),
         original_project

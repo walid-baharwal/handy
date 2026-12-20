@@ -33,6 +33,8 @@ pub struct ContainerEvidence {
     pub image_id: String,
     pub platform: String,
     pub verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_alias: Option<String>,
 }
 
 #[derive(Clone)]
@@ -89,11 +91,37 @@ impl ContainerRuntime {
             image_id: self.settings.prepared.image_id().to_owned(),
             platform: self.settings.prepared.platform().to_owned(),
             verified: self.verified,
+            network_alias: self
+                .verified
+                .then(|| self.settings.prepared.network_alias())
+                .flatten()
+                .map(str::to_owned),
         }
     }
 }
 
 impl RuntimeManager {
+    pub(crate) fn verified_network_members(
+        &self,
+        identity: &crate::execution_bindings::docker_network::NetworkIdentity,
+    ) -> std::collections::BTreeSet<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .containers
+            .iter()
+            .filter_map(|(key, entry)| {
+                let Authority::Verified(claim) = &entry.authority else {
+                    return None;
+                };
+                (key.lab_id() == identity.lab_id
+                    && entry.verified
+                    && entry.settings.prepared.network_identity() == Some(identity))
+                .then(|| claim.runtime_id().to_owned())
+            })
+            .collect()
+    }
+
     pub(crate) fn frozen_container(&self, key: &InstanceKey) -> Option<ContainerLaunchSettings> {
         self.state
             .lock()
@@ -236,6 +264,7 @@ impl RuntimeManager {
                     Some(ExactResource {
                         backend_id: claim.runtime_id().into(),
                         docker: Some(claim.durable_identity(daemon_id)),
+                        network: None,
                         namespace: format!("handy-{}", key.lab_id()),
                         lab_id: key.lab_id().into(),
                         name: pending.intended_name.clone(),
@@ -304,10 +333,16 @@ impl RuntimeManager {
             }
             Err(LaunchFailure::Safe(error)) => {
                 self.set_status(&mut state, key, None, ProcessStatus::Failed, None);
-                if error == LifecycleError::LimitsUnsupported {
-                    return Err("RESOURCE_LIMIT_UNSUPPORTED: Docker could not apply and verify the requested hard limits".into());
-                }
-                Err("DOCKER_START_FAILED: the verified container could not be started".into())
+                let message = match error {
+                    LifecycleError::LimitsUnsupported =>
+                        "RESOURCE_LIMIT_UNSUPPORTED: Docker could not apply and verify the requested hard limits",
+                    LifecycleError::Network(crate::execution_bindings::docker_network::NetworkError::AliasInUse) =>
+                        "LAB_ALIAS_CONFLICT: the approved lab alias is already in use",
+                    LifecycleError::Network(_) =>
+                        "LAB_NETWORK_UNAVAILABLE: the approved lab network or attachment could not be verified",
+                    _ => "DOCKER_START_FAILED: the verified container could not be started",
+                };
+                Err(message.into())
             }
             Err(LaunchFailure::Unconfirmed { pending, .. }) => {
                 let authority = pending.map_or(Authority::Unconfirmed, |claim| {
@@ -346,7 +381,7 @@ impl RuntimeManager {
         let Some(records) = self
             .lab_records
             .get()
-            .filter(|_| key.lab_id() != DEFAULT_LAB)
+            .filter(|_| key.lab_id() != DEFAULT_LAB || prepared.network_identity().is_some())
         else {
             return Ok(None);
         };

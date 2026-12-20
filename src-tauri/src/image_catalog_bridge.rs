@@ -1,6 +1,6 @@
 use super::*;
 use crate::execution_bindings::compose::{
-    inspect_compose_json, ComposeError, ComposeInputs, ComposePlan,
+    inspect_compose_json_for_connectivity, ComposeError, ComposeInputs, ComposePlan,
 };
 use crate::execution_bindings::docker_images::{DockerImage, LocalDockerImages, SelectorCache};
 use crate::execution_bindings::docker_lifecycle::{DockerLifecycle, PreparedImage};
@@ -26,6 +26,8 @@ pub struct ContainerBinding {
     pub artifact: ImageArtifactRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compose: Option<ComposeSourceBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connectivity: Option<ContainerConnectivity>,
     #[serde(default)]
     pub candidates: Vec<ImageCandidateRecord>,
     #[serde(default)]
@@ -66,6 +68,12 @@ impl ComposeSourceBinding {
 }
 
 impl ContainerBinding {
+    pub(super) fn connectivity_for(&self, lab_id: &str) -> Option<&ContainerConnectivity> {
+        self.connectivity
+            .as_ref()
+            .filter(|member| member.lab_id == lab_id)
+    }
+
     pub(crate) fn validate(&self) -> bool {
         self.docker_executable.is_absolute()
             && self.docker_config.is_absolute()
@@ -76,6 +84,10 @@ impl ContainerBinding {
                 .compose
                 .as_ref()
                 .is_none_or(ComposeSourceBinding::valid)
+            && self
+                .connectivity
+                .as_ref()
+                .is_none_or(ContainerConnectivity::valid)
             && self.candidates.len() <= 200
     }
 }
@@ -245,9 +257,13 @@ fn compose_error(error: ComposeError) -> AppError {
             "COMPOSE_DEPENDENCY_UNSUPPORTED",
             "Declare dependencies in Handy and omit depends_on from this isolated Compose service",
         ),
+        ConnectedSourceRequired => (
+            "COMPOSE_CONNECTIVITY_UNSUPPORTED",
+            "Connected Compose must omit network_mode and custom network and port declarations",
+        ),
         _ => (
             "COMPOSE_CONFIGURATION_UNSUPPORTED",
-            "Use self-contained Compose JSON with an immutable image and network_mode set to none",
+            "Use self-contained Compose JSON with an immutable image and no custom networking",
         ),
     };
     AppError::new(code, message)
@@ -300,14 +316,17 @@ fn compose_plan(
     }
     let hash = format!("{:x}", fingerprint.finalize());
     let project = format!("handy-{}", &hash[..32]);
-    let plan = inspect_compose_json(ComposeInputs {
-        approved_root: &canonical,
-        compose_path: &compose.compose_path,
-        project_name: &project,
-        service_id: &compose.service_id,
-        explicit_services: &[&compose.service_id],
-        selected_platform: &platform,
-    })
+    let plan = inspect_compose_json_for_connectivity(
+        ComposeInputs {
+            approved_root: &canonical,
+            compose_path: &compose.compose_path,
+            project_name: &project,
+            service_id: &compose.service_id,
+            explicit_services: &[&compose.service_id],
+            selected_platform: &platform,
+        },
+        binding.connectivity_for(&scope.lab_id).is_some(),
+    )
     .map_err(compose_error)?;
     let matches = match (plan.selection(false), &binding.artifact) {
         (
@@ -540,13 +559,18 @@ impl HandyApplication {
         request: ImagePreviewRequest,
         actor: Actor,
     ) -> Result<ImageVersionPreview, AppError> {
-        let (binding, artifact) = {
+        let _network_guard = self.network_gate.lock().await;
+        let (binding, artifact, generation, previous) = {
             let data = self.data.lock().unwrap();
             let binding = scope_binding(&data, &request.scope)?;
             let compose = compose_plan(&data, &request.scope, &binding)?;
             let key = instance(&request.scope);
-            self.sole_binding_owner(&data, &key)?;
+            let (_, entry) = self.sole_binding_owner(&data, &key)?;
             self.require_verified_image_instance(&key)?;
+            let previous = self
+                .runtime
+                .frozen_container(&key)
+                .ok_or_else(|| image_error(ImageCatalogError::StalePreview))?;
             cache_catalog_configuration(&data, &request.scope, &binding)?;
             let current = versions(&data, &request.scope);
             let artifact = data
@@ -561,8 +585,12 @@ impl HandyApplication {
                 ));
             }
             validate_compose_candidate(compose.as_ref(), &artifact)?;
-            (binding, artifact)
+            (binding, artifact, entry.generation_id, previous)
         };
+        if let Some(identity) = previous.prepared.network_identity() {
+            self.verify_scoped_bridge(&previous.docker, identity)
+                .await?;
+        }
         let engine = self.local_container_engine(&binding).await?;
         let observed = observe_image(&engine, &artifact).await?;
         let cache = SelectorCache::new(&observed);
@@ -573,7 +601,12 @@ impl HandyApplication {
         let key = instance(&request.scope);
         let (owner, entry) = self.sole_binding_owner(&data, &key)?;
         self.require_verified_image_instance(&key)?;
+        if entry.generation_id != generation {
+            return Err(image_error(ImageCatalogError::StalePreview));
+        }
         let scope = request.scope.clone();
+        let connectivity = self.connectivity_view(&data, &scope.lab_id, &scope.service_id)?;
+        let limits = previous.prepared.limits();
         let owners = [owner];
         let versions = versions(&data, &scope);
         if versions.current.as_ref() == Some(&artifact)
@@ -603,6 +636,11 @@ impl HandyApplication {
                 &cache.views(),
                 &builds,
             )
+            .map(|mut preview| {
+                preview.connectivity = Some(connectivity);
+                preview.applied_limits = (!limits.is_empty()).then_some(limits);
+                preview
+            })
             .map_err(image_error)
     }
 
@@ -944,8 +982,14 @@ impl HandyApplication {
             next.local.registry_sources.remove(service_id);
         }
         if let Some(binding) = next.local.containers.get(service_id) {
+            if let Some(member) = &binding.connectivity {
+                data.require_known_lab(&member.lab_id)?;
+            }
             let scope = ImageCatalogScope {
-                lab_id: DEFAULT_LAB_ID.into(),
+                lab_id: binding
+                    .connectivity
+                    .as_ref()
+                    .map_or_else(|| DEFAULT_LAB_ID.into(), |member| member.lab_id.clone()),
                 service_id: service_id.into(),
             };
             compose_plan(&data, &scope, binding)?;
@@ -972,8 +1016,42 @@ impl HandyApplication {
         let key = instance(&intent.scope);
         let lifecycle = self.instance_lifecycle_lock(&key);
         let _lifecycle = lifecycle.lock().await;
+        let started = std::time::Instant::now();
         let result = self.replace_image(&intent, &key).await;
+        self.monitor_replacement(&key);
         let entry = self.runtime.entry_instance(&key);
+        if entry
+            .container
+            .as_ref()
+            .is_some_and(|container| container.network_alias.is_some())
+            && entry.generation_id.as_deref() != Some(intent.expected_generation.as_str())
+        {
+            use crate::readiness_scheduler::{LaunchEvidence, NodePhase, NodeResult};
+            let evidence = entry
+                .generation_id
+                .as_ref()
+                .map(|generation| LaunchEvidence {
+                    generation_id: generation.clone(),
+                    worktree_revision: None,
+                    image_id: entry
+                        .container
+                        .as_ref()
+                        .map(|container| container.image_id.clone()),
+                });
+            operation.readiness.push(NodeResult {
+                service_id: key.command_id().into(),
+                instance_id: entry.instance_id.clone(),
+                phase: match entry.status {
+                    ProcessStatus::Completed => NodePhase::Completed,
+                    ProcessStatus::Running if entry.health == "healthy" => NodePhase::Ready,
+                    ProcessStatus::Running => NodePhase::Started,
+                    _ => NodePhase::Failed,
+                },
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                evidence,
+                cause: None,
+            });
+        }
         operation.state = if result.is_ok() {
             "succeeded"
         } else {
@@ -985,11 +1063,16 @@ impl HandyApplication {
             command_id: intent.scope.service_id.clone(),
             instance_id: Some(entry.instance_id),
             generation_id: entry.generation_id.clone(),
-            lab_id: Some(entry.lab_id),
-            outcome: if operation.error.is_none() {
-                "replaced"
-            } else {
-                "failed"
+            lab_id: Some(entry.lab_id.clone()),
+            network_alias: entry
+                .container
+                .as_ref()
+                .and_then(|evidence| evidence.network_alias.clone()),
+            outcome: match operation.error.as_ref().map(|error| error.code.as_str()) {
+                None => "replaced",
+                Some("REPLACEMENT_RESTORED") => "restored",
+                Some("REPLACEMENT_CLEANUP_PENDING") => "cleanupPending",
+                Some(_) => "failed",
             }
             .into(),
             status: entry.status,
@@ -1030,8 +1113,6 @@ impl HandyApplication {
                 .insert(activation.id.clone(), activation);
         }
         self.checkpoint(&mut data, operation);
-        drop(data);
-        self.monitor_replacement(&key);
     }
 
     async fn replace_image(
@@ -1039,6 +1120,7 @@ impl HandyApplication {
         intent: &ImageSwitchIntent,
         key: &InstanceKey,
     ) -> Result<(), AppError> {
+        let _network_guard = self.network_gate.lock().await;
         let (binding, previous) = {
             let data = self.data.lock().unwrap();
             let (owner, entry) = self.sole_binding_owner(&data, key)?;
@@ -1082,9 +1164,32 @@ impl HandyApplication {
             )
             .await?;
         let limits = previous.prepared.limits();
-        let prepared = prepared
+        let mut prepared = prepared
             .with_limits(limits)
             .map_err(|_| image_limit_error())?;
+        prepared
+            .preserve_network_from(&previous.prepared)
+            .map_err(|_| {
+                AppError::new(
+                    "LAB_NETWORK_CHANGED",
+                    "The replacement cannot preserve verified connectivity",
+                )
+            })?;
+        if let Some(identity) = previous.prepared.network_identity() {
+            self.verify_scoped_bridge(&engine, identity).await?;
+            if !binding
+                .connectivity_for(key.lab_id())
+                .is_some_and(|member| {
+                    Some(member.alias.as_str()) == previous.prepared.network_alias()
+                        && member.peers.as_slice() == previous.prepared.network_peers()
+                })
+            {
+                return Err(AppError::new(
+                    "LAB_NETWORK_CHANGED",
+                    "The approved lab membership changed",
+                ));
+            }
+        }
         DockerLifecycle::new(&engine)
             .require_limit_support(limits)
             .await
@@ -1100,11 +1205,12 @@ impl HandyApplication {
                 "The original container was not released",
             ));
         }
+        let identity = prepared.network_identity().cloned();
         if self
             .runtime
             .launch_container_with_mode(
                 key,
-                engine,
+                Arc::clone(&engine),
                 prepared,
                 previous.environment.clone(),
                 previous.one_shot,
@@ -1112,6 +1218,16 @@ impl HandyApplication {
             .await
             .is_ok()
         {
+            if let Some(identity) = &identity {
+                self.verify_scoped_bridge(&engine, identity)
+                    .await
+                    .map_err(|_| {
+                        AppError::new(
+                        "REPLACEMENT_CLEANUP_PENDING",
+                        "The replacement launched but exact lab membership could not be confirmed",
+                    )
+                    })?;
+            }
             return Ok(());
         }
         if self.runtime.entry_instance(key).managed {
@@ -1124,7 +1240,7 @@ impl HandyApplication {
             .runtime
             .launch_container_with_mode(
                 key,
-                previous.docker,
+                Arc::clone(&previous.docker),
                 previous.prepared,
                 previous.environment,
                 previous.one_shot,
@@ -1132,9 +1248,20 @@ impl HandyApplication {
             .await
             .is_ok()
         {
+            if let Some(identity) = &identity {
+                self.verify_scoped_bridge(&previous.docker, identity).await.map_err(|_| {
+                    AppError::new("REPLACEMENT_CLEANUP_PENDING", "The previous image launched but exact lab membership could not be confirmed")
+                })?;
+            }
             return Err(AppError::new(
                 "REPLACEMENT_RESTORED",
                 "Replacement failed; the previous image was restored",
+            ));
+        }
+        if self.runtime.entry_instance(key).managed {
+            return Err(AppError::new(
+                "REPLACEMENT_CLEANUP_PENDING",
+                "The previous image could not be restored and retains its cleanup obligation",
             ));
         }
         Err(AppError::new(

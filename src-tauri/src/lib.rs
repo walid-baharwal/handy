@@ -93,7 +93,9 @@ mod desktop {
     use crate::lab_isolation::lab_resources::CleanupReview;
     use crate::lab_isolation::lab_snapshots::{LabSnapshot, RestoreIntent, RestoreReview};
 
-    use crate::application::{ResourcePlan, ResourcePolicyView, ResourceStatus, ResourceUsageView};
+    use crate::application::{
+        ConnectivityView, ResourcePlan, ResourcePolicyView, ResourceStatus, ResourceUsageView,
+    };
     use crate::model::{Config, Group, HandyCommand, Project, TargetRef};
     use crate::portable::{
         PortableBindingRequest, PortableBindingView, PortableExportPreview, PortableExportRequest,
@@ -257,6 +259,15 @@ mod desktop {
     ) -> Result<serde_json::Value, AppError> {
         let (binding, config_revision) = state.core.desktop_container_binding(&service_id)?;
         Ok(serde_json::json!({ "binding": binding, "configRevision": config_revision }))
+    }
+
+    #[tauri::command]
+    fn get_container_connectivity(
+        lab_id: String,
+        service_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<ConnectivityView, AppError> {
+        state.core.container_connectivity(&lab_id, &service_id)
     }
 
     #[tauri::command]
@@ -1009,6 +1020,7 @@ mod desktop {
                 apply_image_version,
                 get_desktop_container_binding,
                 save_desktop_container_binding,
+                get_container_connectivity,
                 list_approved_endpoints,
                 save_approved_endpoint,
                 remove_approved_endpoint,

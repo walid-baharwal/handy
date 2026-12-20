@@ -82,10 +82,18 @@ class NativeUI:
                 continue
         return None
 
-    def click(self, label, scope=None, role=BUTTON_ROLE, exact=True):
+    def click(self, label, scope=None, role=BUTTON_ROLE, exact=True, pointer=False):
         node = wait_for(label, lambda: self.find(role, label, scope, exact))
-        node.get_component_iface().scroll_to(Atspi.ScrollType.ANYWHERE)
-        assert node.get_action_iface().do_action(0), "Could not activate " + label
+        component = node.get_component_iface()
+        component.scroll_to(Atspi.ScrollType.ANYWHERE)
+        if pointer:
+            bounds = component.get_extents(Atspi.CoordType.SCREEN)
+            assert bounds.width > 0 and bounds.height > 0, "No visible bounds for " + label
+            subprocess.run([str(self.xdotool), "mousemove", "--sync",
+                            str(bounds.x + bounds.width // 2), str(bounds.y + bounds.height // 2),
+                            "click", "1"], check=True, timeout=10)
+        else:
+            assert node.get_action_iface().do_action(0), "Could not activate " + label
         time.sleep(0.15)
 
     def fill(self, label, value, index=0, exact=True):
@@ -93,12 +101,14 @@ class NativeUI:
             entries = []
             for node in descendants(self.app):
                 try:
-                    if (node.get_role() in (Atspi.Role.ENTRY, Atspi.Role.TEXT)
-                            and node.get_state_set().contains(Atspi.StateType.EDITABLE)):
-                        name = node.get_name() or ""
-                        matches = name == label if exact else label in name
-                        if matches:
-                            entries.append(node)
+                    name = node.get_name() or ""
+                    matches = name == label if exact else label in name
+                    if not matches:
+                        continue
+                    if ("EditableText" in node.get_interfaces()
+                            or (node.get_role() in (Atspi.Role.ENTRY, Atspi.Role.TEXT)
+                                and node.get_state_set().contains(Atspi.StateType.EDITABLE))):
+                        entries.append(node)
                 except GLib.Error:
                     continue
             return entries[index] if len(entries) > index else None
@@ -124,6 +134,23 @@ class NativeUI:
                     if current is None:
                         break
         return None
+
+
+def record_stack_editor_controls(application, evidence):
+    labels = {"Add a stack", "Preview project", "Project folder", "Project name"}
+    found = []
+    for node in descendants(application):
+        try:
+            name = node.get_name()
+            if name in labels:
+                found.append({"label": name, "role": int(node.get_role()),
+                              "editableText": "EditableText" in node.get_interfaces(),
+                              "editable": node.get_state_set().contains(Atspi.StateType.EDITABLE)})
+            if len(found) == 20:
+                break
+        except GLib.Error:
+            continue
+    (evidence / "stack-editor-controls.json").write_text(json.dumps(found, indent=2) + "\n")
 
 
 class McpClient:
@@ -290,9 +317,14 @@ def run(args):
                            "print(name + ' ready', flush=True)\n"
                            "print(os.environ['HANDY_SMOKE_SECRET'], flush=True)\n"
                            "while True: time.sleep(1)\n")
-        ui.click("Add a stack")
-        ui.fill("Project folder", str(lab))
-        ui.fill("Project name", "Packaged smoke lab")
+        try:
+            ui.click("Add a stack", pointer=True)
+            wait_for("project editor", lambda: ui.find(BUTTON_ROLE, "Preview project"))
+            ui.fill("Project folder", str(lab))
+            ui.fill("Project name", "Packaged smoke lab")
+        except Exception:
+            record_stack_editor_controls(application, evidence)
+            raise
         services = ["API fixture", "Shared fixture", "Worker fixture"]
         for index, name in enumerate(services):
             ui.click("＋ Add manually")

@@ -50,6 +50,9 @@ jobs:
       - run: cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --locked
       - run: cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --features core --locked
       - run: pnpm test
+      - name: Compose replacement control
+        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 scripts/compose-control.py
       - run: pnpm tauri build --bundles ${{ matrix.bundles }}
       - name: Upload Linux RPM
         if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -73,7 +76,8 @@ jobs:
             exit 1
           fi
           scratch=$(mktemp -d "${RUNNER_TEMP}/handy-ci-smoke.XXXXXX")
-          mkdir -p "$scratch/package" "$scratch/home" "$scratch/evidence"
+          evidence="${RUNNER_TEMP}/handy-smoke-evidence"
+          mkdir -p "$scratch/package" "$scratch/home" "$evidence"
           echo "Extracting the RPM payload"
           bsdtar -xf "${packages[0]}" -C "$scratch/package"
           binary="$scratch/package/usr/bin/handy"
@@ -83,4 +87,11 @@ jobs:
           fi
           echo "Starting the native packaged smoke scenario"
           dbus-run-session -- env HOME="$scratch/home" TMPDIR="$scratch" \
-            /usr/bin/python3 -u scripts/smoke-packaged-linux.py "$binary" --evidence "$scratch/evidence"
+            /usr/bin/python3 -u scripts/smoke-packaged-linux.py "$binary" --evidence "$evidence"
+      - name: Upload packaged smoke selector diagnostics
+        if: failure() && runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: handy-linux-smoke-selectors
+          path: ${{ runner.temp }}/handy-smoke-evidence/stack-editor-controls.json
+          if-no-files-found: ignore

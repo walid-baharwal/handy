@@ -16,6 +16,7 @@ pub enum ResourceKind {
     TemporaryDirectory,
     DockerVolume,
     DockerContainer,
+    DockerNetwork,
     ComposeService,
     ComposeProject,
     TestPrefix,
@@ -34,6 +35,8 @@ pub struct ExactResource {
     pub backend_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker: Option<crate::execution_bindings::docker_lifecycle::DurableDockerIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<crate::execution_bindings::docker_network::NetworkIdentity>,
     pub namespace: String,
     pub lab_id: String,
     pub name: String,
@@ -47,6 +50,7 @@ pub enum RetentionReason {
     UnconfirmedDeletion,
     BackendUnavailable,
     IdentityChanged,
+    NetworkOccupied,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -186,6 +190,48 @@ pub fn finish_creation(
     })
 }
 
+/// Close a creation intent only when the caller confirms no native create ran.
+pub fn cancel_unstarted_creation(
+    records: &LabRecords,
+    lab_id: &str,
+    revision: u64,
+    resource_id: &str,
+) -> Result<(), LabError> {
+    records.mutate_manifest(lab_id, revision, |resources| {
+        let resource = resources
+            .get_mut(resource_id)
+            .ok_or(LabError::ManifestConflict)?;
+        if resource.state != ResourceState::CreationPending {
+            return Err(LabError::ManifestConflict);
+        }
+        resource.state = ResourceState::Removed;
+        Ok(())
+    })
+}
+
+pub fn retain_unconfirmed_creation(
+    records: &LabRecords,
+    lab_id: &str,
+    revision: u64,
+    resource_id: &str,
+    observed: Option<ExactResource>,
+) -> Result<(), LabError> {
+    records.mutate_manifest(lab_id, revision, |resources| {
+        let resource = resources
+            .get_mut(resource_id)
+            .ok_or(LabError::ManifestConflict)?;
+        if resource.state != ResourceState::CreationPending {
+            return Err(LabError::ManifestConflict);
+        }
+        let identity = observed.filter(|identity| exact_matches(lab_id, resource, identity));
+        resource.state = ResourceState::Retained {
+            identity,
+            reason: RetentionReason::UnconfirmedCreation,
+        };
+        Ok(())
+    })
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CleanupTarget {
@@ -236,7 +282,23 @@ pub fn preview_cleanup(
         retained_resource_ids: Vec::new(),
         includes_durable_data: false,
     };
+    let unconfirmed_container = manifest.resources.values().any(|resource| {
+        matches!(
+            resource.kind,
+            ResourceKind::DockerContainer | ResourceKind::ComposeService
+        ) && matches!(
+            resource.state,
+            ResourceState::CreationPending | ResourceState::Retained { identity: None, .. }
+        )
+    });
     for resource in manifest.resources.values() {
+        if resource.kind == ResourceKind::DockerNetwork
+            && unconfirmed_container
+            && resource.state != ResourceState::Removed
+        {
+            review.retained_resource_ids.push(resource.id.clone());
+            continue;
+        }
         if matches!(
             resource.kind,
             ResourceKind::DockerVolume | ResourceKind::ComposeProject | ResourceKind::TestPrefix
@@ -267,6 +329,9 @@ pub fn preview_cleanup(
             review.retained_resource_ids.push(resource.id.clone());
         }
     }
+    review
+        .targets
+        .sort_by_key(|target| target.identity.kind == ResourceKind::DockerNetwork);
     Ok(CleanupPreview {
         review,
         deadline: Instant::now() + CLEANUP_TTL,
@@ -278,6 +343,7 @@ pub enum Observation {
     Missing,
     Exact(ExactResource),
     Changed,
+    Occupied,
     Unavailable,
 }
 
@@ -320,6 +386,7 @@ pub fn apply_cleanup(
     for target in review.targets {
         let outcome = match backend.inspect(&target.identity) {
             Observation::Missing => CleanupOutcome::Removed,
+            Observation::Occupied => CleanupOutcome::Retained(RetentionReason::NetworkOccupied),
             Observation::Unavailable => {
                 CleanupOutcome::Retained(RetentionReason::BackendUnavailable)
             }
@@ -376,25 +443,37 @@ fn exact_matches(lab_id: &str, resource: &ResourceRecord, identity: &ExactResour
         && valid_part(&identity.backend_id)
         && match resource.kind {
             ResourceKind::DockerContainer | ResourceKind::ComposeService => {
-                identity.docker.as_ref().is_some_and(|docker| {
-                    let instance_scope = format!("{}:{lab_id}", lab_id.len());
-                    docker.instance_id.starts_with(&instance_scope)
-                        && docker.instance_id.len() > instance_scope.len()
-                        && docker.generation_id == resource.created_by
-                        && valid_part(&docker.daemon_id)
-                        && crate::execution_bindings::image_source::valid_sha256(&docker.image_id)
-                        && match (&docker.compose_project, &docker.compose_service) {
-                            (Some(project), Some(service)) => {
-                                resource.kind == ResourceKind::ComposeService
-                                    && valid_part(project)
-                                    && valid_part(service)
+                identity.network.is_none()
+                    && identity.docker.as_ref().is_some_and(|docker| {
+                        let instance_scope = format!("{}:{lab_id}", lab_id.len());
+                        docker.instance_id.starts_with(&instance_scope)
+                            && docker.instance_id.len() > instance_scope.len()
+                            && docker.generation_id == resource.created_by
+                            && valid_part(&docker.daemon_id)
+                            && crate::execution_bindings::image_source::valid_sha256(
+                                &docker.image_id,
+                            )
+                            && match (&docker.compose_project, &docker.compose_service) {
+                                (Some(project), Some(service)) => {
+                                    resource.kind == ResourceKind::ComposeService
+                                        && valid_part(project)
+                                        && valid_part(service)
+                                }
+                                (None, None) => resource.kind == ResourceKind::DockerContainer,
+                                _ => false,
                             }
-                            (None, None) => resource.kind == ResourceKind::DockerContainer,
-                            _ => false,
-                        }
-                })
+                    })
             }
-            _ => identity.docker.is_none(),
+            ResourceKind::DockerNetwork => {
+                identity.docker.is_none()
+                    && identity.network.as_ref().is_some_and(|network| {
+                        network.lab_id == lab_id
+                            && network.owner_token == resource.created_by
+                            && network.network_id == identity.backend_id
+                            && valid_part(&network.daemon_id)
+                    })
+            }
+            _ => identity.docker.is_none() && identity.network.is_none(),
         }
 }
 
@@ -439,4 +518,62 @@ pub fn resolve_private_resource_directory(
         return Err(LabError::ManifestConflict);
     }
     Ok(root)
+}
+
+#[cfg(test)]
+mod network_cleanup_tests {
+    use super::*;
+    use crate::execution_bindings::docker_network::NetworkIdentity;
+
+    #[test]
+    fn review_retains_bridges_with_unconfirmed_container_intent() {
+        let lab = "default";
+        let network_id = "a".repeat(64);
+        let token = Uuid::new_v4().to_string();
+        let name = resource_name(lab, "bridge");
+        let network = ResourceRecord {
+            id: "bridge".into(),
+            kind: ResourceKind::DockerNetwork,
+            lifetime: ResourceLifetime::Disposable,
+            intended_name: name.clone(),
+            created_by: token.clone(),
+            logical_slot: Some("network-fixture".into()),
+            state: ResourceState::Owned {
+                identity: ExactResource {
+                    backend_id: network_id.clone(),
+                    docker: None,
+                    network: Some(NetworkIdentity {
+                        daemon_id: "fixture-daemon".into(),
+                        network_id,
+                        lab_id: lab.into(),
+                        owner_token: token,
+                    }),
+                    namespace: namespace(lab),
+                    lab_id: lab.into(),
+                    name,
+                    kind: ResourceKind::DockerNetwork,
+                },
+            },
+        };
+        let mut manifest = LabManifest::new(lab);
+        manifest.resources.insert("bridge".into(), network);
+        let review = preview_cleanup(&manifest, false, false).unwrap();
+        assert_eq!(review.review().targets.len(), 1);
+
+        manifest.resources.insert(
+            "pending".into(),
+            ResourceRecord {
+                id: "pending".into(),
+                kind: ResourceKind::DockerContainer,
+                lifetime: ResourceLifetime::Disposable,
+                intended_name: resource_name(lab, "pending"),
+                created_by: Uuid::new_v4().to_string(),
+                logical_slot: None,
+                state: ResourceState::CreationPending,
+            },
+        );
+        let review = preview_cleanup(&manifest, false, false).unwrap();
+        assert!(review.review().targets.is_empty());
+        assert_eq!(review.review().retained_resource_ids, ["bridge", "pending"]);
+    }
 }

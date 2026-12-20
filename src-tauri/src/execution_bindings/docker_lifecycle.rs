@@ -1,5 +1,9 @@
 use super::compose::ComposePlan;
 use super::docker_images::{DockerReadError, LocalDockerImages, SelectorCache};
+use super::docker_network::{
+    valid_alias, valid_peer_settings, verify_bridge, NetworkClaim, NetworkError, NetworkIdentity,
+    PeerSetting,
+};
 use super::image_source::{
     resolve_selected, verify_running_image, ExactLocalBuild, ImageSelection, LaunchImage,
     RuntimeVerification, SelectionError,
@@ -19,6 +23,7 @@ pub enum LifecycleError {
     InvalidIdentity,
     InvalidLogLimit,
     LimitsUnsupported,
+    Network(NetworkError),
     StaleGeneration,
     IdentityMismatch,
     ExitedBeforeAcknowledgement,
@@ -60,12 +65,30 @@ pub struct PreparedImage {
     backend_session_id: u64,
     compose: Option<ComposeIdentity>,
     limits: DockerLimits,
+    network: Option<ContainerNetwork>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ContainerNetwork {
+    claim: NetworkClaim,
+    alias: String,
+    peers: Vec<PeerSetting>,
+}
+
+impl ContainerNetwork {
+    fn is_instance_lab(&self, instance: &str) -> bool {
+        let lab = &self.claim.identity().lab_id;
+        instance
+            .strip_prefix(&format!("{}:{lab}", lab.len()))
+            .is_some_and(|service| !service.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ComposeIdentity {
     project: String,
     service: String,
+    connected: bool,
 }
 
 impl PreparedImage {
@@ -75,6 +98,52 @@ impl PreparedImage {
 
     pub fn platform(&self) -> &str {
         &self.platform
+    }
+
+    pub fn with_network(
+        mut self,
+        claim: NetworkClaim,
+        alias: &str,
+        peers: Vec<PeerSetting>,
+    ) -> Result<Self, LifecycleError> {
+        if !valid_alias(alias)
+            || !valid_peer_settings(&peers)
+            || self.compose.as_ref().is_some_and(|plan| !plan.connected)
+        {
+            return Err(LifecycleError::Network(NetworkError::InvalidIdentity));
+        }
+        self.network = Some(ContainerNetwork {
+            claim,
+            alias: alias.into(),
+            peers,
+        });
+        Ok(self)
+    }
+
+    pub fn network_identity(&self) -> Option<&NetworkIdentity> {
+        self.network
+            .as_ref()
+            .map(|network| network.claim.identity())
+    }
+
+    pub fn network_alias(&self) -> Option<&str> {
+        self.network.as_ref().map(|network| network.alias.as_str())
+    }
+
+    pub fn network_peers(&self) -> &[PeerSetting] {
+        self.network
+            .as_ref()
+            .map_or(&[], |network| network.peers.as_slice())
+    }
+
+    pub fn preserve_network_from(&mut self, previous: &Self) -> Result<(), LifecycleError> {
+        if self.compose != previous.compose
+            || (self.network.is_some() && self.network != previous.network)
+        {
+            return Err(LifecycleError::Network(NetworkError::IdentityMismatch));
+        }
+        self.network = previous.network.clone();
+        Ok(())
     }
 
     pub(crate) fn limits(&self) -> DockerLimits {
@@ -251,6 +320,7 @@ impl<'a> DockerLifecycle<'a> {
             backend_session_id: self.docker.session_id(),
             compose: None,
             limits: DockerLimits::default(),
+            network: None,
         })
     }
 
@@ -278,6 +348,7 @@ impl<'a> DockerLifecycle<'a> {
         image.compose = Some(ComposeIdentity {
             project: plan.project_name().into(),
             service: plan.service_id().into(),
+            connected: plan.connected(),
         });
         Ok(image)
     }
@@ -318,6 +389,28 @@ impl<'a> DockerLifecycle<'a> {
         self.require_limit_support(image.limits)
             .await
             .map_err(LaunchFailure::Safe)?;
+        if let Some(network) = &image.network {
+            if !network.is_instance_lab(instance) {
+                return Err(LaunchFailure::Safe(LifecycleError::Network(
+                    NetworkError::InvalidIdentity,
+                )));
+            }
+            tokio::time::timeout(Duration::from_secs(8), self.verify_alias_available(network))
+                .await
+                .map_err(|_| {
+                    LaunchFailure::Safe(LifecycleError::Network(NetworkError::Unavailable))
+                })?
+                .map_err(LaunchFailure::Safe)?;
+        } else {
+            self.verify_prepared_network(&image)
+                .await
+                .map_err(LaunchFailure::Safe)?;
+        }
+        let peer_env: Vec<_> = image
+            .network_peers()
+            .iter()
+            .map(|peer| format!("{}={}", peer.variable, peer.alias))
+            .collect();
         let cpu_arg = image
             .limits
             .cpu_millicores
@@ -331,7 +424,6 @@ impl<'a> DockerLifecycle<'a> {
             "run",
             "--detach",
             "--pull=never",
-            "--network=none",
             "--name",
             &name,
             "--label",
@@ -339,6 +431,19 @@ impl<'a> DockerLifecycle<'a> {
             "--label",
             &generation_label,
         ];
+        if let Some(network) = &image.network {
+            args.extend([
+                "--network",
+                &network.claim.identity().network_id,
+                "--network-alias",
+                &network.alias,
+            ]);
+            for setting in &peer_env {
+                args.extend(["--env", setting]);
+            }
+        } else {
+            args.insert(4, "--network=none");
+        }
         let compose_labels = image.compose.as_ref().map(|compose| {
             [
                 format!("{COMPOSE_PROJECT_LABEL}={}", compose.project),
@@ -394,6 +499,14 @@ impl<'a> DockerLifecycle<'a> {
             }
             return Err(LaunchFailure::Safe(LifecycleError::LimitsUnsupported));
         }
+        if let Some(network) = &claim.image.network {
+            if let Err(error) = self.verify_attachment(&claim.id, network, &inspected).await {
+                if let Err(cleanup_error) = self.stop(&claim).await {
+                    return Err(unconfirmed(cleanup_error, generation, Some(claim)));
+                }
+                return Err(LaunchFailure::Safe(error));
+            }
+        }
         let observed = observation(inspected.state);
         if matches!(observed, DockerObservation::Running)
             || (allow_exit && matches!(observed, DockerObservation::Exited(_)))
@@ -410,7 +523,7 @@ impl<'a> DockerLifecycle<'a> {
 
     /// Verifies the exact backend claim before reporting the Docker running bit.
     pub async fn is_running(&self, claim: &ContainerClaim) -> Result<bool, LifecycleError> {
-        Ok(self.inspect_claim(claim).await?.state.running)
+        Ok(self.observe(claim).await? == DockerObservation::Running)
     }
 
     pub(crate) async fn observe(
@@ -420,6 +533,12 @@ impl<'a> DockerLifecycle<'a> {
         let inspected = self.inspect_claim(claim).await?;
         if !inspected.has_limits(claim.image.limits) {
             return Err(LifecycleError::LimitsUnsupported);
+        }
+        if inspected.state.running {
+            if let Some(network) = &claim.image.network {
+                self.verify_attachment(&claim.id, network, &inspected)
+                    .await?;
+            }
         }
         Ok(observation(inspected.state))
     }
@@ -488,13 +607,15 @@ impl<'a> DockerLifecycle<'a> {
             {
                 return Err(LifecycleError::InvalidIdentity);
             }
-            self.inspect_claim(&previous).await?;
+            self.observe(&previous).await?;
             self.check_image(&previous.image).await?;
             let mut selected = self
                 .prepare(inputs.selection, inputs.cache, inputs.local_builds)
                 .await?
                 .with_limits(previous.image.limits)?;
             selected.compose = previous.image.compose.clone();
+            selected.preserve_network_from(&previous.image)?;
+            self.verify_prepared_network(&selected).await?;
             self.require_limit_support(selected.limits).await?;
             Ok(selected)
         }
@@ -580,6 +701,110 @@ impl<'a> DockerLifecycle<'a> {
         Ok(data)
     }
 
+    pub(crate) async fn verify_prepared_network(
+        &self,
+        image: &PreparedImage,
+    ) -> Result<(), LifecycleError> {
+        if let Some(network) = &image.network {
+            self.verify_network_claim(network).await?;
+        } else if image
+            .compose
+            .as_ref()
+            .is_some_and(|compose| compose.connected)
+        {
+            return Err(LifecycleError::Network(NetworkError::InvalidIdentity));
+        }
+        Ok(())
+    }
+
+    async fn verify_network_claim(
+        &self,
+        network: &ContainerNetwork,
+    ) -> Result<Vec<String>, LifecycleError> {
+        let (claim, members) = verify_bridge(self.docker, network.claim.identity())
+            .await
+            .map_err(LifecycleError::Network)?;
+        if claim != network.claim {
+            return Err(LifecycleError::Network(NetworkError::IdentityMismatch));
+        }
+        Ok(members)
+    }
+
+    async fn verify_alias_available(
+        &self,
+        network: &ContainerNetwork,
+    ) -> Result<(), LifecycleError> {
+        for id in self.verify_network_claim(network).await? {
+            let container = self.inspect_container(&id).await?;
+            let endpoint = container
+                .network_settings
+                .as_ref()
+                .and_then(|settings| settings.networks.get(network.claim.name()))
+                .filter(|endpoint| endpoint.network_id == network.claim.identity().network_id)
+                .ok_or(LifecycleError::Network(NetworkError::IdentityMismatch))?;
+            if container
+                .name
+                .as_deref()
+                .is_some_and(|name| name.trim_start_matches('/') == network.alias)
+                || endpoint
+                    .aliases
+                    .as_ref()
+                    .is_some_and(|aliases| aliases.contains(&network.alias))
+                || endpoint
+                    .dns_names
+                    .as_ref()
+                    .is_some_and(|names| names.contains(&network.alias))
+            {
+                return Err(LifecycleError::Network(NetworkError::AliasInUse));
+            }
+        }
+        Ok(())
+    }
+
+    async fn verify_attachment(
+        &self,
+        id: &str,
+        network: &ContainerNetwork,
+        container: &ContainerInfo,
+    ) -> Result<(), LifecycleError> {
+        let confirmed = container.network_settings.as_ref().is_some_and(|settings| {
+            settings.networks.len() == 1
+                && settings
+                    .networks
+                    .get(network.claim.name())
+                    .is_some_and(|endpoint| {
+                        endpoint.network_id == network.claim.identity().network_id
+                            && endpoint
+                                .aliases
+                                .as_ref()
+                                .is_some_and(|aliases| aliases.contains(&network.alias))
+                    })
+        });
+        let peers_verified = network.peers.iter().all(|peer| {
+            let prefix = format!("{}=", peer.variable);
+            let expected = format!("{prefix}{}", peer.alias);
+            let mut matching = container
+                .config
+                .env
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter(|value| value.starts_with(&prefix));
+            matching.next() == Some(&expected) && matching.next().is_none()
+        });
+        if !confirmed
+            || !peers_verified
+            || !self
+                .verify_network_claim(network)
+                .await?
+                .iter()
+                .any(|member| member == id)
+        {
+            return Err(LifecycleError::Network(NetworkError::IdentityMismatch));
+        }
+        Ok(())
+    }
+
     async fn check_image(&self, expected: &PreparedImage) -> Result<(), LifecycleError> {
         if expected.backend_session_id != self.docker.session_id() {
             return Err(LifecycleError::IdentityMismatch);
@@ -595,18 +820,8 @@ impl<'a> DockerLifecycle<'a> {
         if claim.image.backend_session_id != self.docker.session_id() {
             return Err(LifecycleError::IdentityMismatch);
         }
-        let output = self
-            .docker
-            .run(&["container", "inspect", "--", &claim.id])
-            .await?;
-        let mut containers: Vec<ContainerInfo> =
-            serde_json::from_slice(&output).map_err(|_| LifecycleError::IdentityMismatch)?;
-        if containers.len() != 1 {
-            return Err(LifecycleError::IdentityMismatch);
-        }
-        let container = containers.pop().unwrap();
-        if container.id != claim.id
-            || container.image != claim.image.id
+        let container = self.inspect_container(&claim.id).await?;
+        if container.image != claim.image.id
             || container.config.labels.get(INSTANCE_LABEL) != Some(&claim.instance)
             || container.config.labels.get(GENERATION_LABEL) != Some(&claim.generation)
         {
@@ -616,6 +831,16 @@ impl<'a> DockerLifecycle<'a> {
             container.config.labels.get(COMPOSE_PROJECT_LABEL) != Some(&compose.project)
                 || container.config.labels.get(COMPOSE_SERVICE_LABEL) != Some(&compose.service)
         }) {
+            return Err(LifecycleError::IdentityMismatch);
+        }
+        Ok(container)
+    }
+
+    async fn inspect_container(&self, id: &str) -> Result<ContainerInfo, LifecycleError> {
+        let output = self.docker.run(&["container", "inspect", "--", id]).await?;
+        let [container]: [ContainerInfo; 1] =
+            serde_json::from_slice(&output).map_err(|_| LifecycleError::IdentityMismatch)?;
+        if container.id != id {
             return Err(LifecycleError::IdentityMismatch);
         }
         Ok(container)
@@ -674,6 +899,24 @@ struct ContainerInfo {
     config: ContainerConfig,
     state: ContainerState,
     host_config: Option<ContainerHostConfig>,
+    name: Option<String>,
+    network_settings: Option<ContainerNetworkSettings>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerNetworkSettings {
+    networks: HashMap<String, ContainerNetworkEndpoint>,
+}
+
+#[derive(Deserialize)]
+struct ContainerNetworkEndpoint {
+    #[serde(rename = "NetworkID")]
+    network_id: String,
+    #[serde(rename = "Aliases")]
+    aliases: Option<Vec<String>>,
+    #[serde(rename = "DNSNames")]
+    dns_names: Option<Vec<String>>,
 }
 
 impl ContainerInfo {
@@ -720,6 +963,7 @@ fn observation(state: ContainerState) -> DockerObservation {
 #[serde(rename_all = "PascalCase")]
 struct ContainerConfig {
     labels: HashMap<String, String>,
+    env: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -904,6 +1148,181 @@ mod tests {
                 && includes_fixture_limits(call)
         }));
         lifecycle.stop(&claim).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_bridge_alias_switch_restore_keeps_peers_and_other_lab() {
+        use crate::execution_bindings::docker_network::{
+            create_bridge, observe_bridge, remove_empty_bridge, NetworkIntent,
+        };
+        use crate::instance::InstanceKey;
+
+        let (fixture, docker) = Fixture::new("mixed_lab").await;
+        let lifecycle = DockerLifecycle::new(&docker);
+        let lab = "a".repeat(32);
+        let other_lab = "b".repeat(32);
+        let first = NetworkIntent::new(&lab, "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa").unwrap();
+        let second =
+            NetworkIntent::new(&other_lab, "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb").unwrap();
+        let bridge = create_bridge(&docker, &first).await.unwrap();
+        let other_bridge = create_bridge(&docker, &second).await.unwrap();
+        let available = [
+            docker.inspect(OLD).await.unwrap(),
+            docker.inspect(NEW).await.unwrap(),
+        ];
+        let cache = SelectorCache::new(&available);
+        let prepared = lifecycle.prepare(local(OLD), &cache, &[]).await.unwrap();
+        let generate = || uuid::Uuid::new_v4().to_string();
+        let db = lifecycle
+            .launch(
+                &InstanceKey::new(&lab, "db").encoded(),
+                &generate(),
+                prepared
+                    .clone()
+                    .with_network(bridge.clone(), "db", vec![])
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let neighbor = lifecycle
+            .launch(
+                &InstanceKey::new(&other_lab, "db").encoded(),
+                &generate(),
+                prepared
+                    .clone()
+                    .with_network(other_bridge.clone(), "db", vec![])
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let api_instance = InstanceKey::new(&lab, "api").encoded();
+        let api = lifecycle
+            .launch(
+                &api_instance,
+                &generate(),
+                prepared
+                    .clone()
+                    .with_network(
+                        bridge.clone(),
+                        "api",
+                        vec![PeerSetting {
+                            variable: "DB_HOST".into(),
+                            alias: "db".into(),
+                        }],
+                    )
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let api_id = api.runtime_id().to_owned();
+        let collision = lifecycle
+            .launch(
+                &InstanceKey::new(&lab, "unrelated").encoded(),
+                &generate(),
+                prepared
+                    .clone()
+                    .with_network(bridge.clone(), "api", vec![])
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            collision,
+            Err(LaunchFailure::Safe(LifecycleError::Network(
+                NetworkError::AliasInUse
+            )))
+        );
+        let cross_lab = lifecycle
+            .launch(
+                &InstanceKey::new(&other_lab, "unrelated").encoded(),
+                &generate(),
+                prepared
+                    .with_network(bridge.clone(), "api", vec![])
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            cross_lab,
+            Err(LaunchFailure::Safe(LifecycleError::Network(
+                NetworkError::InvalidIdentity
+            )))
+        );
+        assert_eq!(
+            remove_empty_bridge(&docker, bridge.identity()).await,
+            Err(NetworkError::Occupied)
+        );
+
+        let original_generation = api.generation().to_owned();
+        let selected_generation = generate();
+        let restored_generation = generate();
+        let rollback = generate();
+        let switched = lifecycle
+            .replace(
+                api,
+                ReplacementInputs {
+                    expected_generation: &original_generation,
+                    next_generation: &selected_generation,
+                    rollback_generation: &rollback,
+                    selection: local(NEW),
+                    cache: &cache,
+                    local_builds: &[],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(switched.image_id(), NEW);
+        assert_ne!(switched.runtime_id(), api_id);
+        assert!(lifecycle.is_running(&db).await.unwrap());
+        assert!(lifecycle.is_running(&neighbor).await.unwrap());
+        let restored = lifecycle
+            .replace(
+                switched,
+                ReplacementInputs {
+                    expected_generation: &selected_generation,
+                    next_generation: &restored_generation,
+                    rollback_generation: &rollback,
+                    selection: local(OLD),
+                    cache: &cache,
+                    local_builds: &[],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(restored.image_id(), OLD);
+        assert!(lifecycle.is_running(&db).await.unwrap());
+        assert!(lifecycle.is_running(&neighbor).await.unwrap());
+        let calls = fixture.calls();
+        let api_launches = calls
+            .iter()
+            .filter(|call| {
+                call.windows(2)
+                    .any(|pair| pair[0] == "--network-alias" && pair[1] == "api")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(api_launches.len(), 3);
+        assert!(api_launches.iter().all(|call| {
+            call.windows(2)
+                .any(|pair| pair[0] == "--network" && pair[1] == bridge.identity().network_id)
+                && call
+                    .windows(2)
+                    .any(|pair| pair[0] == "--env" && pair[1] == "DB_HOST=db")
+        }));
+        let mut stale = bridge.identity().clone();
+        stale.daemon_id = "unrelated-daemon".into();
+        assert_eq!(
+            observe_bridge(&docker, &stale).await,
+            Err(NetworkError::IdentityMismatch)
+        );
+
+        lifecycle.stop(&restored).await.unwrap();
+        lifecycle.stop(&db).await.unwrap();
+        remove_empty_bridge(&docker, bridge.identity())
+            .await
+            .unwrap();
+        assert_eq!(
+            observe_bridge(&docker, bridge.identity()).await.unwrap(),
+            None
+        );
+        assert!(lifecycle.is_running(&neighbor).await.unwrap());
     }
 
     #[tokio::test]

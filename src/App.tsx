@@ -553,6 +553,7 @@ export default function App() {
                         <small key={result.instanceId ?? result.commandId}>
                           {config.commands[result.commandId]?.name ?? result.commandId}:{" "}
                           {result.outcome}
+                          {result.networkAlias && ` · DNS alias ${result.networkAlias}`}
                           {result.message ? ` — ${result.message}` : ""}
                         </small>
                       ))}
@@ -717,7 +718,8 @@ export default function App() {
       {versionServiceId && config.commands[versionServiceId] && (
         <VersionPicker
           labId={labId}
-          key={versionServiceId}
+          labs={labs}
+          key={instanceId(labId, versionServiceId)}
           command={config.commands[versionServiceId]}
           runtime={runtimeByInstance.get(instanceId(labId, versionServiceId))}
           sessionId={sessionId}
