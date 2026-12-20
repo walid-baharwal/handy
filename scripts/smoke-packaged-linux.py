@@ -87,7 +87,8 @@ class NativeUI:
     def find(self, role, label, scope=None, exact=True):
         for node in descendants(scope or self.app):
             try:
-                if node.get_role() == role and (node.get_name() == label if exact else label in node.get_name()):
+                if ((role is None or node.get_role() == role)
+                        and (node.get_name() == label if exact else label in node.get_name())):
                     return node
             except GLib.Error:
                 continue
@@ -153,32 +154,59 @@ class NativeUI:
         return None
 
     def console_service_state(self, service, state):
-        services = self.find(Atspi.Role.LANDMARK, "Services with session output")
+        services = self.find(None, "Services with session output")
+        if services is None:
+            # Some WebKit versions omit the named aside from the accessibility tree.
+            for node in descendants(self.app):
+                try:
+                    if (node.get_role() in (BUTTON_ROLE, Atspi.Role.TOGGLE_BUTTON)
+                            and "Action" in node.get_interfaces()
+                            and any(line == "all services" or line.startswith("all services ")
+                                    for line in normalized_labels(node))):
+                        services = node.get_parent()
+                        break
+                except GLib.Error:
+                    continue
         if services is None:
             return None
-        expected = f"{service} {state} ·".casefold()
+        service = service.casefold()
+        state = f"{state.casefold()} ·"
         for node in descendants(services):
             try:
-                if (node.get_role() == Atspi.Role.TOGGLE_BUTTON
-                        and node.get_name().casefold().startswith(expected)):
+                if (node.get_role() not in (BUTTON_ROLE, Atspi.Role.TOGGLE_BUTTON)
+                        or "Action" not in node.get_interfaces()):
+                    continue
+                labels = normalized_labels(node)
+                if (any(label.startswith(f"{service} {state}") for label in labels)
+                        or (service in labels and any(label.startswith(state) for label in labels))):
                     return node
             except GLib.Error:
                 continue
         return None
 
 
+def normalized_labels(node):
+    return {" ".join(line.split()).casefold() for line in text(node).splitlines()}
+
+
 def record_stack_editor_controls(application, evidence):
     labels = {"Add a stack", "Preview project", "Project folder", "Project name",
               "Command name", "Start executable", "Start arguments as a JSON array",
-              "New recipe", "Group name", "Add targets", "Preview group"}
+              "New recipe", "Group name", "Add targets", "Preview group",
+              "Console", "Services with session output", "Session log output"}
+    console_labels = ("All services", "API fixture", "Shared fixture", "Worker fixture")
     found = []
     for node in descendants(application):
         try:
             name = node.get_name()
-            if name in labels:
+            label = name if name in labels else next(
+                (known for known in console_labels
+                 if name == known or (name and name.startswith(known + " "))), None)
+            if label is not None:
                 interfaces = node.get_interfaces()
-                found.append({"label": name, "role": int(node.get_role()),
+                found.append({"label": label, "role": int(node.get_role()),
                               "roleName": node.get_role_name(), "text": "Text" in interfaces,
+                              "action": "Action" in interfaces,
                               "editableText": "EditableText" in interfaces,
                               "editable": node.get_state_set().contains(Atspi.StateType.EDITABLE)})
             if len(found) == 20:
