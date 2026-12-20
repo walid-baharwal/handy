@@ -1,4 +1,14 @@
 #[cfg(feature = "core")]
+mod agent_control;
+#[cfg(feature = "core")]
+mod agent_control_definitions;
+#[cfg(feature = "core")]
+mod agent_control_docker;
+#[cfg(feature = "core")]
+pub mod agent_control_lab;
+#[cfg(feature = "core")]
+mod agent_control_quit;
+#[cfg(feature = "core")]
 pub mod application;
 #[cfg(feature = "core")]
 pub mod approved_endpoints;
@@ -174,9 +184,9 @@ mod desktop {
         enabled: bool,
         state: State<'_, AppState>,
     ) -> Result<ConnectionStatus, String> {
-        let status = state.endpoint.set_enabled(enabled)?;
+        let status = state.endpoint.set_enabled(enabled);
         state.core.changes.notify();
-        Ok(status)
+        status
     }
 
     #[tauri::command]
@@ -185,6 +195,16 @@ mod desktop {
         state: State<'_, AppState>,
     ) -> Result<ConnectionStatus, String> {
         let status = state.endpoint.set_definition_edits(enabled)?;
+        state.core.changes.notify();
+        Ok(status)
+    }
+
+    #[tauri::command]
+    fn set_full_agent_control(
+        enabled: bool,
+        state: State<'_, AppState>,
+    ) -> Result<ConnectionStatus, String> {
+        let status = state.endpoint.set_full_agent_control(enabled)?;
         state.core.changes.notify();
         Ok(status)
     }
@@ -1014,9 +1034,14 @@ mod desktop {
             .plugin(tauri_plugin_dialog::init())
             .setup(|app| {
                 let directory = app.path().app_data_dir()?;
+                let (quit_sender, mut agent_quits) = tokio::sync::mpsc::channel(1);
                 let (core, endpoint) = tauri::async_runtime::block_on(async {
                     let core = HandyApplication::open(directory.clone())?;
-                    let endpoint = LocalEndpoint::start(core.clone(), &directory)?;
+                    let endpoint = LocalEndpoint::start_with_agent_quit(
+                        core.clone(),
+                        &directory,
+                        Some(quit_sender),
+                    )?;
                     Ok::<_, String>((core, endpoint))
                 })
                 .map_err(std::io::Error::other)?;
@@ -1050,6 +1075,12 @@ mod desktop {
                     endpoint,
                     quitting: AtomicBool::new(false),
                     shutdown_complete: AtomicBool::new(false),
+                });
+                let quit_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    while agent_quits.recv().await.is_some() {
+                        begin_quit(&quit_app);
+                    }
                 });
                 let open = MenuItem::with_id(app, "open", "Open Handy", true, None::<&str>)?;
                 let quit = MenuItem::with_id(app, "quit", "Quit Handy", true, None::<&str>)?;
@@ -1122,6 +1153,7 @@ mod desktop {
                 get_operation,
                 set_mcp_access,
                 set_definition_edits,
+                set_full_agent_control,
                 list_execution_bindings,
                 preview_binding_change,
                 preview_binding_switch,

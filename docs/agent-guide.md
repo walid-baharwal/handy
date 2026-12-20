@@ -56,6 +56,36 @@ Use IDs returned by list commands and the current session ID returned by `handy 
 
 JSON mode returns structured results. Exit codes are 0 for success, 1 for other failures, 2 for invalid arguments, 3 for unavailable or denied access, 4 for missing or conflicting requests, 5 for a failed operation and 6 for a wait deadline. Read the operation outcome in `data.state`. Use an explicit readiness wait when a workflow needs readiness evidence. See the [CLI contract](plan/cli.md) for limits and the [backup instructions](../README.md#backups-and-upgrading) before upgrading or restoring a profile.
 
+## Use owner-approved desktop actions
+
+Ask the owner to enable **Full agent control** in **Automation settings** for tasks that need an allowlisted desktop action. Discover actions from the connected desktop. Use each descriptor's exact `action`, input example and schema, when supplied, and destructive flag. The narrower commands in this guide remain available through their own access controls. See the [desktop control guide](agent-control.md).
+
+```sh
+handy control list --json
+handy control get_snapshot --stdin --json <<'JSON'
+{"labId":"default"}
+JSON
+```
+
+For an action, supply one UTF-8 JSON object up to 256 KiB with `--stdin` or `--file PATH`. Use the same camelCase keys accepted by the desktop action. Pass the action's input object directly. The CLI adds the MCP envelope. `--json` returns one standard response with the action result inside `data`. Keep local inputs in private files or on stdin and use approved references for secrets.
+
+To create or update a project, use `preview_desktop_project` with `{project, commands, expectedConfigRevision}`. Use `get_project` with `{id}` to read an existing stack and its current configuration revision. Omit `commands` for a project-only edit that preserves the saved service list and execution settings. When supplying `commands`, include every service that should remain and match `project.commandIds` to the ordered IDs.
+
+Review the diff with the owner, including any services the preview removes. Once approved, run `handy control apply_definition --file apply-request.json --confirm --json` with `{request: {previewId, expectedSessionId, expectedConfigRevision, requestId}}` in the file. Keep the input and original request UUID to recover from uncertain delivery. For removal, discover `delete_project` and confirm the exact project ID and current `expectedRevision` with the owner before passing `--confirm`.
+
+Full-control `save_project`, `save_group`, `submit_binding_operation`, and `configure_lab_process` also require `--confirm` after owner approval. Consult `data.actions[].destructive` in `handy control list --json` for each action on the running desktop.
+
+Full agent control applies to the current desktop authorization. Ask the owner to turn it off when the task completes. After authorization is revoked or rotated, reconnect using the current connection file and owner approval.
+
+### Replace a legacy service with structured execution
+
+Use this path when the owner provides the exact executable and arguments for a saved service. Legacy shell text stays private and requires review in the desktop when the service keeps using it.
+
+1. Call `get_project` with `{id}`. Keep the returned `data.project`, the full ordered `data.commands` array, and `data.configRevision`.
+2. Keep the existing service ID and add `execution: {start: {executable, args}, status?, cleanup?}` to just that service row. If supplied, `status` and `cleanup` each use their own `{executable, args}`. Use only values the owner has reviewed. The withheld legacy shell markers can stay in the command rows returned by `get_project`.
+3. Send `preview_desktop_project` with the saved `project`, the updated complete `commands` array, and `expectedConfigRevision` set to `data.configRevision`. Review the exact replacement with the owner, then apply that preview with `control apply_definition --confirm` and the usual session, revision, preview, and request IDs.
+4. Call `review_definition_trust` with `{serviceId}` after applying. Use its `configRevision` and `executionRevision` in `approve_definition_trust` with `{serviceId, expectedConfigRevision, executionRevision, expectedExecution}`. Supply the exact structured execution from step 2 as `expectedExecution`. If Handy reports a mismatch, inspect the current review before any retry. Approval and starting the service are separate actions.
+
 ## Inspect before creating or starting
 
 Search the existing shared configuration before proposing another project, recipe or service. When an exact service ID is already known, begin with `handy definitions inspect --service SERVICE_ID --json` and `handy services list --lab LAB_ID --service SERVICE_ID --json`. When you know part of a name, narrow the selected lab first:

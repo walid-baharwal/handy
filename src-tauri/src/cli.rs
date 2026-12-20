@@ -42,6 +42,7 @@ const HELP: &str = "Handy local automation\n\
   endpoints             List, inspect or observe approved endpoints\n\
   resources             Inspect, forecast and review local resource policy\n\
   integration           Review a disposable integration scenario\n\
+  control               Discover or invoke owner-approved desktop actions\n\
   mcp                   Forward MCP over standard input and output\n\
 \nHandy must be open with local automation enabled. Help and version work offline.\n\
 Use --json for a single JSON result. Run handy COMMAND --help for options.\n\
@@ -51,6 +52,7 @@ Example: handy services list --status failed --fields id,name,status --json\n\
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
+    Control,
     LabList,
     LabCreate,
     LabInspect,
@@ -126,6 +128,7 @@ impl Command {
                 },
                 _ => Err(Failure::arguments("Usage: handy labs list|create|inspect|snapshot|restore")),
             },
+            "control" => Ok(Self::Control),
             "status" => Ok(Self::Status),
             "projects" => {
                 subcommand(arguments, "list")?;
@@ -276,6 +279,7 @@ impl Command {
             return true;
         }
         match self {
+            Self::Control => matches!(option, "--file" | "--stdin" | "--confirm"),
             Self::LabCreate => matches!(option, "--name" | "--session" | "--request-id"),
             Self::ResourcesStatus | Self::ResourcesUsage | Self::ResourcesPolicy => {
                 matches!(option, "--lab" | "--fields")
@@ -365,6 +369,7 @@ impl Command {
 
     fn tool(self) -> &'static str {
         match self {
+            Self::Control => "handy_control",
             Self::LabList => "handy_lab_list",
             Self::LabCreate => "handy_lab_create",
             Self::LabInspect => "handy_lab_inspect",
@@ -435,6 +440,17 @@ enum JsonInput {
 }
 
 impl JsonInput {
+    fn from_source(file: Option<PathBuf>, stdin: bool, option: &str) -> Result<Self, Failure> {
+        match (file, stdin) {
+            (Some(path), false) if path == PathBuf::from("-") => Ok(Self::Stdin),
+            (Some(path), false) => Ok(Self::File(path)),
+            (None, true) => Ok(Self::Stdin),
+            _ => Err(Failure::arguments(format!(
+                "Provide either {option} PATH or --stdin"
+            ))),
+        }
+    }
+
     fn read_bytes(self) -> Result<Vec<u8>, Failure> {
         let reader: Box<dyn Read> = match self {
             Self::File(path) => {
@@ -612,6 +628,23 @@ fn parse(
     let name = option_value(&mut arguments, "command")?;
     let mut command = Command::parse(&name, &mut arguments)?;
     let mut request = Map::new();
+    if command == Command::Control {
+        let action = option_value(&mut arguments, "control action")?;
+        if action.len() > 96
+            || !action
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_lowercase)
+            || !action
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        {
+            return Err(Failure::arguments(
+                "Use an exact action name from handy control list",
+            ));
+        }
+        request.insert("action".into(), Value::String(action));
+    }
     if matches!(command, Command::Get | Command::Wait) {
         let id = option_value(&mut arguments, "operation ID")?;
         request.insert("id".into(), Value::String(id));
@@ -635,7 +668,11 @@ fn parse(
             }
             let path = inline
                 .map(OsString::from)
-                .or_else(|| arguments.next())
+                .or_else(|| {
+                    arguments.next_if(|value| {
+                        command != Command::Control || !value.to_string_lossy().starts_with("--")
+                    })
+                })
                 .filter(|path| !path.is_empty())
                 .ok_or_else(|| Failure::arguments(format!("{flag} requires a path")))?;
             file = Some(PathBuf::from(path));
@@ -644,12 +681,12 @@ fn parse(
         let value = match (flag, inline) {
             (
                 "--wait" | "--verbose" | "--stdin" | "--restore" | "--allow-pull" | "--all-labs"
-                | "--dry-run" | "--resources",
+                | "--dry-run" | "--resources" | "--confirm",
                 None,
             ) => "true".into(),
             (
                 "--wait" | "--verbose" | "--stdin" | "--restore" | "--allow-pull" | "--all-labs"
-                | "--dry-run" | "--resources",
+                | "--dry-run" | "--resources" | "--confirm",
                 Some(_),
             ) => {
                 return Err(Failure::arguments(format!("{flag} does not take a value")));
@@ -738,7 +775,23 @@ fn parse(
     }
 
     let mut definition_input = None;
-    if command == Command::RecipeExport {
+    if command == Command::Control {
+        if request["action"] == "list" {
+            if file.is_some() || !flags.is_empty() {
+                return Err(Failure::arguments("Usage: handy control list [--json]"));
+            }
+            request.insert("input".into(), json!({}));
+        } else {
+            definition_input = Some(JsonInput::from_source(
+                file,
+                flags.contains_key("--stdin"),
+                "--file",
+            )?);
+            if flags.contains_key("--confirm") {
+                request.insert("confirm".into(), Value::Bool(true));
+            }
+        }
+    } else if command == Command::RecipeExport {
         let (kind, id) = match (flags.get("--recipe"), flags.get("--project")) {
             (Some(id), None) => ("recipe", id),
             (None, Some(id)) => ("project", id),
@@ -750,12 +803,11 @@ fn parse(
         };
         request.insert("target".into(), json!({"kind":kind,"id":id}));
     } else if command == Command::RecipeImportPreview {
-        definition_input = match (file, flags.contains_key("--stdin")) {
-            (Some(path), false) if path == PathBuf::from("-") => Some(JsonInput::Stdin),
-            (Some(path), false) => Some(JsonInput::File(path)),
-            (None, true) => Some(JsonInput::Stdin),
-            _ => return Err(Failure::arguments("Provide either --input PATH or --stdin")),
-        };
+        definition_input = Some(JsonInput::from_source(
+            file,
+            flags.contains_key("--stdin"),
+            "--input",
+        )?);
         if let Some(reuse) = flags.get("--reuse") {
             let choices: Vec<Value> = serde_json::from_str(reuse).map_err(|_| {
                 Failure::arguments("--reuse requires a JSON array of bundleId and localId objects")
@@ -783,12 +835,11 @@ fn parse(
             | Command::IntegrationPreview
             | Command::ResourcesPreview
     ) {
-        definition_input = match (file, flags.contains_key("--stdin")) {
-            (Some(path), false) if path == PathBuf::from("-") => Some(JsonInput::Stdin),
-            (Some(path), false) => Some(JsonInput::File(path)),
-            (None, true) => Some(JsonInput::Stdin),
-            _ => return Err(Failure::arguments("Provide either --file PATH or --stdin")),
-        };
+        definition_input = Some(JsonInput::from_source(
+            file,
+            flags.contains_key("--stdin"),
+            "--file",
+        )?);
     } else if matches!(
         command,
         Command::DefinitionApply | Command::RecipeImportApply | Command::ResourcesApply
@@ -1034,6 +1085,7 @@ fn parse(
 
 fn command_help(name: &str) -> Option<&'static str> {
     Some(match name {
+        "control" => "Usage: handy control list [--json]\n       handy control ACTION (--file PATH | --stdin) [--confirm] [--json]\nUse the desktop owner's full agent control permission. List shows the exact allowed action names and their inputs. Provide one UTF-8 JSON object, up to 256 KiB. Pass --confirm only after the owner approves a destructive action.",
         "status" => "Usage: handy status [--json]\nReport session, revisions, service counts and active acquisitions.",
         "projects" => "Usage: handy projects list [--limit N] [--cursor CURSOR] [--json]",
         "recipes" => "Usage: handy recipes list [--limit N] [--cursor CURSOR] [--json]\n       handy recipes export (--recipe ID | --project ID) [--json]\n       handy recipes import preview (--input PATH | --stdin) [--reuse JSON] [--json]\n       handy recipes import apply --preview ID --session ID --config-revision N --request-id UUID [--json]\nExport returns the portable bundle and omissions. Preview shows required local bindings; apply leaves execution pending local review.",
@@ -1064,6 +1116,7 @@ struct Reply {
     session: Option<String>,
     revision: Option<u64>,
     data: Value,
+    include_null_data: bool,
 }
 
 impl Reply {
@@ -1080,7 +1133,17 @@ impl Reply {
             session,
             revision,
             data,
+            include_null_data: false,
         })
+    }
+
+    fn control(value: Value) -> Result<Self, Failure> {
+        if !value.get("sessionId").is_some_and(Value::is_string) || value.get("data").is_none() {
+            return Err(Failure::invalid_response());
+        }
+        let mut reply = Self::read(value)?;
+        reply.include_null_data = true;
+        Ok(reply)
     }
 
     fn receipt(value: Value, verbose: bool) -> Result<Self, Failure> {
@@ -1139,7 +1202,7 @@ impl Reply {
         if let Some(revision) = self.revision {
             envelope.insert("revision".into(), json!(revision));
         }
-        if !self.data.is_null() {
+        if self.include_null_data || !self.data.is_null() {
             envelope.insert("data".into(), self.data);
         }
         envelope
@@ -1208,6 +1271,7 @@ impl Failure {
             | "INVALID_ENDPOINT"
             | "RESOURCE_POLICY_INVALID"
             | "INVALID_CONNECTIVITY"
+            | "CONTROL_CONFIRMATION_REQUIRED"
             | "INVALID_LOCAL_INPUTS"
             | "INVALID_LOCAL_DATA"
             | "INVALID_PORTABLE_JSON"
@@ -1242,6 +1306,7 @@ impl Failure {
             | "HANDY_UNAVAILABLE"
             | "RUNTIME_UNAVAILABLE"
             | "DEFINITION_EDITS_DISABLED"
+            | "FULL_AGENT_CONTROL_DISABLED"
             | "EXECUTION_UNAPPROVED"
             | "DOCKER_UNAVAILABLE"
             | "LAB_NETWORK_UNAVAILABLE"
@@ -1255,7 +1320,8 @@ impl Failure {
             | "REGISTRY_ACCESS_DENIED"
             | "PULL_APPROVAL_REQUIRED"
             | "BUILD_APPROVAL_REQUIRED" => 3,
-            "STALE_SESSION"
+            "ACTION_NOT_FOUND"
+            | "STALE_SESSION"
             | "SESSION_CHANGED"
             | "STALE_REVISION"
             | "CONFIG_CONFLICT"
@@ -1495,7 +1561,9 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
         verbose,
     } = options;
     if let Some(input) = definition_input {
-        if command == Command::RecipeImportPreview {
+        if command == Command::Control {
+            arguments.insert("input".into(), Value::Object(input.read()?));
+        } else if command == Command::RecipeImportPreview {
             let json = String::from_utf8(input.read_bytes()?)
                 .map_err(|_| Failure::arguments("Provide UTF-8 portable recipe JSON"))?;
             serde_json::from_str::<Map<String, Value>>(&json)
@@ -1578,6 +1646,9 @@ async fn execute(options: Options) -> Result<Reply, Failure> {
         }
         Err(error) => return Err(error),
     };
+    if command == Command::Control {
+        return Reply::control(result);
+    }
     if !(command.writes() || command == Command::Get) {
         let reply = Reply::read(result).map_err(|error| {
             if matches!(
@@ -1742,6 +1813,73 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_requires_an_exact_action_and_one_json_input_source() {
+        let args = |parts: &[&str]| parse(parts.iter().map(OsString::from), None, true);
+        let discovery = args(&["control", "list"]).unwrap();
+        assert_eq!(discovery.command.tool(), "handy_control");
+        assert_eq!(
+            Value::Object(discovery.arguments),
+            json!({"action": "list", "input": {}})
+        );
+        assert!(discovery.definition_input.is_none());
+
+        let action = args(&["control", "get_snapshot", "--stdin"]).unwrap();
+        assert_eq!(action.command.tool(), "handy_control");
+        assert_eq!(
+            Value::Object(action.arguments),
+            json!({"action": "get_snapshot"})
+        );
+        assert!(matches!(action.definition_input, Some(JsonInput::Stdin)));
+        let confirmed = args(&[
+            "control",
+            "delete_project",
+            "--file",
+            "fixture.json",
+            "--confirm",
+        ])
+        .unwrap();
+        assert_eq!(
+            Value::Object(confirmed.arguments),
+            json!({"action": "delete_project", "confirm": true})
+        );
+        assert!(matches!(
+            confirmed.definition_input,
+            Some(JsonInput::File(_))
+        ));
+        for invalid in [
+            &[],
+            &["list", "--stdin"][..],
+            &["list", "--confirm"][..],
+            &["get_snapshot"][..],
+            &["GetSnapshot", "--stdin"][..],
+            &["get_snapshot", "--file", "--stdin"][..],
+            &["get_snapshot", "--file", "fixture.json", "--stdin"][..],
+            &["delete_project", "--stdin", "--confirm=true"][..],
+            &["get_snapshot", "{\"labId\":\"default\"}"][..],
+        ] {
+            let command = ["control"].into_iter().chain(invalid.iter().copied());
+            assert!(parse(command.map(OsString::from), None, true).is_err());
+        }
+        assert!(command_help("control").unwrap().contains("control list"));
+    }
+
+    #[test]
+    fn control_preserves_exact_desktop_result_with_standard_json_envelope() {
+        for data in [
+            json!(null),
+            json!(72),
+            json!(["item"]),
+            json!({"sessionId": "inner", "revision": 2}),
+        ] {
+            let reply = Reply::control(json!({"sessionId": "outer", "data": data})).unwrap();
+            let machine = reply.object(true);
+            assert_eq!(machine["sessionId"], "outer");
+            assert_eq!(machine.get("data"), Some(&data));
+        }
+        assert!(Reply::control(json!({"sessionId": "outer"})).is_err());
+    }
 
     #[test]
     fn service_discovery_name_filter_is_scoped_and_bounded() {

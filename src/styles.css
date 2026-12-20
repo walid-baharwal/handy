@@ -1195,6 +1195,13 @@ textarea:focus {
 .mcp-copy small {
   font-size: 13px;
 }
+.full-agent-status {
+  width: fit-content;
+  padding: 2px 6px;
+  font-weight: 700;
+  color: var(--paper);
+  background: var(--red-deep);
+}
 .mcp-actions {
   display: flex;
   flex-wrap: wrap;

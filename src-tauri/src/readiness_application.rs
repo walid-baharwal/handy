@@ -74,6 +74,21 @@ impl HandyApplication {
         policy: ReadinessPolicy,
         expected_config_revision: u64,
     ) -> Result<DefinitionPreview, AppError> {
+        self.preview_readiness_settings_as(
+            service_id,
+            policy,
+            expected_config_revision,
+            &Actor::desktop(),
+        )
+    }
+
+    pub(crate) fn preview_readiness_settings_as(
+        &self,
+        service_id: &str,
+        policy: ReadinessPolicy,
+        expected_config_revision: u64,
+        actor: &Actor,
+    ) -> Result<DefinitionPreview, AppError> {
         let mut data = self.data.lock().unwrap();
         self.reconcile_definition_commit(&mut data)?;
         self.check_definition_revision(&data, expected_config_revision)?;
@@ -101,8 +116,7 @@ impl HandyApplication {
             kind: DefinitionKind::Service,
             id: service_id.into(),
         };
-        let mut preview =
-            self.create_definition_preview(&mut data, next, vec![target], &Actor::desktop())?;
+        let mut preview = self.create_definition_preview(&mut data, next, vec![target], actor)?;
         if previous != policy {
             preview.validation.diff.push(DefinitionDiff {
                 field: format!("{service_id}.readiness"),

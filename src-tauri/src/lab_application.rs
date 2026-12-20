@@ -356,11 +356,21 @@ impl HandyApplication {
         self: &Arc<Self>,
         request: LabCleanupApply,
     ) -> Result<LabCleanupResult, AppError> {
+        self.apply_lab_cleanup_with(request, |admit| admit()).await
+    }
+
+    pub(crate) async fn apply_lab_cleanup_with(
+        self: &Arc<Self>,
+        request: LabCleanupApply,
+        authorize_admission: impl FnOnce(&mut dyn FnMut() -> Result<(), AppError>) -> Result<(), AppError>
+            + Send,
+    ) -> Result<LabCleanupResult, AppError> {
         if request.expected_session_id != self.changes.session_id {
             return Err(lab_error(LabError::SessionChanged));
         }
         let _guard = self.gate.lock().await;
-        let (records, preview, bindings, network_bindings) = {
+        let mut admitted = None;
+        authorize_admission(&mut || {
             let mut data = self.data.lock().unwrap();
             data.require_known_lab(&request.lab_id)?;
             if data.lab_in_use(&request.lab_id) || data.closing {
@@ -416,17 +426,20 @@ impl HandyApplication {
                 }
             }
             data.lab_cleanup_active.insert(request.lab_id.clone());
-            (
+            admitted = Some((
                 data.lab_records.clone(),
                 preview,
                 bindings,
                 (network_targets, network_bindings),
-            )
-        };
-        let cleanup_guard = CleanupAdmission {
-            app: Arc::clone(self),
-            lab_id: request.lab_id.clone(),
-        };
+                CleanupAdmission {
+                    app: Arc::clone(self),
+                    lab_id: request.lab_id.clone(),
+                },
+            ));
+            Ok(())
+        })?;
+        let (records, preview, bindings, network_bindings, cleanup_guard) =
+            admitted.ok_or_else(|| lab_error(LabError::ManifestConflict))?;
         let mut engines = BTreeMap::new();
         for (instance, binding) in bindings {
             if let Ok(engine) = self.local_container_engine(&binding).await {
@@ -816,80 +829,109 @@ impl HandyApplication {
         &self,
         request: LabRestoreApply,
     ) -> Result<RestoreIntent, AppError> {
-        self.apply_lab_restore_with(request, |records, intent| {
-            records.apply_desired_restore(intent).map_err(lab_error)
-        })
-        .await
+        self.apply_lab_restore_with(request, |commit| commit())
+            .await
     }
 
     pub(crate) async fn apply_lab_restore_with(
         &self,
         request: LabRestoreApply,
-        commit: impl FnOnce(&LabRecords, &RestoreIntent) -> Result<(), AppError> + Send,
+        authorize_commit: impl FnOnce(
+                &mut dyn FnMut() -> Result<RestoreIntent, AppError>,
+            ) -> Result<RestoreIntent, AppError>
+            + Send,
+    ) -> Result<RestoreIntent, AppError> {
+        self.apply_lab_restore_with_admission(request, |admit| admit(), authorize_commit)
+            .await
+    }
+
+    pub(crate) async fn apply_lab_restore_with_admission(
+        &self,
+        request: LabRestoreApply,
+        authorize_admission: impl FnOnce(&mut dyn FnMut() -> Result<(), AppError>) -> Result<(), AppError>
+            + Send,
+        authorize_commit: impl FnOnce(
+                &mut dyn FnMut() -> Result<RestoreIntent, AppError>,
+            ) -> Result<RestoreIntent, AppError>
+            + Send,
     ) -> Result<RestoreIntent, AppError> {
         if request.expected_session_id != self.changes.session_id {
             return Err(lab_error(LabError::SessionChanged));
         }
         let _guard = self.gate.lock().await;
-        let pending = self
-            .data
-            .lock()
-            .unwrap()
-            .lab_restore_previews
-            .remove(&request.preview_id)
-            .filter(|pending| pending.token.review().lab_id == request.lab_id)
-            .ok_or_else(|| snapshot_error(SnapshotError::PreviewChanged))?;
+        let mut admitted = None;
+        authorize_admission(&mut || {
+            let mut data = self.data.lock().unwrap();
+            let matches_lab = data
+                .lab_restore_previews
+                .get(&request.preview_id)
+                .is_some_and(|pending| pending.token.review().lab_id == request.lab_id);
+            if !matches_lab {
+                return Err(snapshot_error(SnapshotError::PreviewChanged));
+            }
+            admitted = data.lab_restore_previews.remove(&request.preview_id);
+            Ok(())
+        })?;
+        let pending = admitted.ok_or_else(|| snapshot_error(SnapshotError::PreviewChanged))?;
         let evidence = self
             .local_snapshot_evidence(&request.lab_id, &pending.snapshot, &pending.selected)
             .await?;
-        let mut data = self.data.lock().unwrap();
-        let (services, resources, config, manifest) =
-            self.restore_target(&data, &request.lab_id)?;
-        if data.operations.values().any(|operation| {
-            operation.lab_id == request.lab_id && Data::active_operation(operation)
-        }) || data.lab_cleanup_active.contains(&request.lab_id)
-        {
-            return Err(snapshot_error(SnapshotError::PreviewChanged));
-        }
-        let intent = lab_snapshots::apply_restore(
-            pending.token,
-            &request.preview_id,
-            TargetLab {
-                lab_id: &request.lab_id,
-                config_revision: config,
-                manifest_revision: manifest,
-                services: &services,
-                available_versions: &evidence.versions,
-                available_credentials: &evidence.credentials,
-                compatible_resources: &resources,
-            },
-        )
-        .map_err(snapshot_error)?;
-        for change in &intent.changes {
-            if let VersionReference::Worktree { binding_id, .. } = &change.selected {
-                let key = InstanceKey::new(&intent.lab_id, &change.service_id);
-                let binding = data
-                    .definitions
-                    .local
-                    .bindings
-                    .worktrees
-                    .get(binding_id)
-                    .ok_or_else(|| snapshot_error(SnapshotError::PreviewChanged))?;
-                self.ensure_replacement_worktree_root(&data, &key, binding)?;
+        let mut pending = Some(pending);
+        authorize_commit(&mut || {
+            let pending = pending
+                .take()
+                .ok_or_else(|| snapshot_error(SnapshotError::PreviewChanged))?;
+            let mut data = self.data.lock().unwrap();
+            let (services, resources, config, manifest) =
+                self.restore_target(&data, &request.lab_id)?;
+            if data.operations.values().any(|operation| {
+                operation.lab_id == request.lab_id && Data::active_operation(operation)
+            }) || data.lab_cleanup_active.contains(&request.lab_id)
+            {
+                return Err(snapshot_error(SnapshotError::PreviewChanged));
             }
-        }
-        commit(&data.lab_records, &intent)?;
-        for change in &intent.changes {
-            data.binding_overrides
-                .remove(&InstanceKey::new(&intent.lab_id, &change.service_id));
-            super::image_catalog_bridge::clear_scoped_image_override(
-                &mut data,
-                &intent.lab_id,
-                &change.service_id,
-            );
-        }
-        self.changes.notify();
-        Ok(intent)
+            let intent = lab_snapshots::apply_restore(
+                pending.token,
+                &request.preview_id,
+                TargetLab {
+                    lab_id: &request.lab_id,
+                    config_revision: config,
+                    manifest_revision: manifest,
+                    services: &services,
+                    available_versions: &evidence.versions,
+                    available_credentials: &evidence.credentials,
+                    compatible_resources: &resources,
+                },
+            )
+            .map_err(snapshot_error)?;
+            for change in &intent.changes {
+                if let VersionReference::Worktree { binding_id, .. } = &change.selected {
+                    let key = InstanceKey::new(&intent.lab_id, &change.service_id);
+                    let binding = data
+                        .definitions
+                        .local
+                        .bindings
+                        .worktrees
+                        .get(binding_id)
+                        .ok_or_else(|| snapshot_error(SnapshotError::PreviewChanged))?;
+                    self.ensure_replacement_worktree_root(&data, &key, binding)?;
+                }
+            }
+            data.lab_records
+                .apply_desired_restore(&intent)
+                .map_err(lab_error)?;
+            for change in &intent.changes {
+                data.binding_overrides
+                    .remove(&InstanceKey::new(&intent.lab_id, &change.service_id));
+                super::image_catalog_bridge::clear_scoped_image_override(
+                    &mut data,
+                    &intent.lab_id,
+                    &change.service_id,
+                );
+            }
+            self.changes.notify();
+            Ok(intent)
+        })
     }
 
     fn restore_target(

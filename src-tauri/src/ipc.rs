@@ -1,4 +1,5 @@
-use crate::application::{Actor, HandyApplication};
+use crate::agent_control_quit::AgentQuit;
+use crate::application::{Actor, AppError, HandyApplication};
 use crate::mcp::HandyMcp;
 use fs2::FileExt;
 use interprocess::local_socket::{
@@ -12,7 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Duration};
 use uuid::Uuid;
@@ -46,12 +47,13 @@ impl InstanceGuard {
 }
 
 #[derive(Clone, Default)]
-pub struct Access(Arc<Mutex<AutomationAccess>>);
+pub struct Access(Arc<Mutex<AutomationAccess>>, AgentQuit);
 
 #[derive(Default)]
 struct AutomationAccess {
     token: Option<String>,
     definition_edits: bool,
+    full_agent_control: bool,
 }
 
 impl AutomationAccess {
@@ -65,6 +67,10 @@ impl AutomationAccess {
             expected.len() == token.len() && difference == 0
         })
     }
+
+    fn permits_definition_edits(&self) -> bool {
+        self.definition_edits || self.full_agent_control
+    }
 }
 
 impl Access {
@@ -72,28 +78,64 @@ impl Access {
         self.0.lock().unwrap().authorized(token)
     }
 
+    pub(crate) fn require_full_agent_control(&self, token: &str) -> Result<(), AppError> {
+        self.with_full_agent_control(token, || Ok(()))
+    }
+
+    pub(crate) fn request_graceful_quit(
+        &self,
+        token: &str,
+        confirmed: bool,
+    ) -> Result<(), AppError> {
+        self.with_full_agent_control(token, || self.1.request(confirmed))
+    }
+
+    pub(crate) fn with_full_agent_control<T>(
+        &self,
+        token: &str,
+        action: impl FnOnce() -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        self.with_current_token(token, |access| {
+            if !access.full_agent_control {
+                return Err(AppError::new(
+                    "FULL_AGENT_CONTROL_DISABLED",
+                    "Enable Full agent control in Handy",
+                ));
+            }
+            action()
+        })
+    }
+
     pub(crate) fn with_authorized<T>(
         &self,
         token: &str,
-        action: impl FnOnce() -> Result<T, crate::application::AppError>,
-    ) -> Result<T, crate::application::AppError> {
-        let access = self.0.lock().unwrap();
-        if !access.authorized(token) {
-            return Err(crate::application::AppError::new(
-                "ACCESS_REVOKED",
-                "Local automation access was revoked",
-            ));
-        }
-        action()
+        action: impl FnOnce() -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        self.with_current_token(token, |_| action())
     }
 
     pub(crate) fn with_definition_edits<T>(
         &self,
         token: &str,
-        action: impl FnOnce() -> Result<T, crate::application::AppError>,
-    ) -> Result<T, crate::application::AppError> {
-        use crate::application::AppError;
-        // Hold until apply finishes so rotation or disable cannot race an authorized commit.
+        action: impl FnOnce() -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        self.with_current_token(token, |access| {
+            if !access.permits_definition_edits() {
+                return Err(AppError::new(
+                    "DEFINITION_EDITS_DISABLED",
+                    "Enable Allow definition edits in Handy before applying definitions",
+                ));
+            }
+            action()
+        })
+    }
+
+    fn with_current_token<T>(
+        &self,
+        token: &str,
+        action: impl FnOnce(&AutomationAccess) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        // Serialize synchronous admission or commit against permission changes.
         let access = self.0.lock().unwrap();
         if !access.authorized(token) {
             return Err(AppError::new(
@@ -101,13 +143,7 @@ impl Access {
                 "Local automation access was revoked",
             ));
         }
-        if !access.definition_edits {
-            return Err(AppError::new(
-                "DEFINITION_EDITS_DISABLED",
-                "Enable Allow definition edits in Handy before applying definitions",
-            ));
-        }
-        action()
+        action(&access)
     }
 }
 
@@ -124,6 +160,7 @@ struct Connection {
 pub struct ConnectionStatus {
     pub enabled: bool,
     pub definition_edits_enabled: bool,
+    pub full_agent_control_enabled: bool,
     pub connection_file: String,
 }
 
@@ -234,6 +271,14 @@ fn check_peer(stream: &Stream) -> io::Result<()> {
 
 impl LocalEndpoint {
     pub fn start(app: Arc<HandyApplication>, directory: &Path) -> Result<Self, String> {
+        Self::start_with_agent_quit(app, directory, None)
+    }
+
+    pub(crate) fn start_with_agent_quit(
+        app: Arc<HandyApplication>,
+        directory: &Path,
+        agent_quit: Option<mpsc::Sender<()>>,
+    ) -> Result<Self, String> {
         let directory = directory.join("ipc");
         private_directory(&directory)?;
         let connection_file = directory.join("connection.json");
@@ -278,7 +323,7 @@ impl LocalEndpoint {
             fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600))
                 .map_err(|error| error.to_string())?;
         }
-        let access = Access::default();
+        let access = Access(Arc::default(), AgentQuit(agent_quit));
         let server_access = access.clone();
         let session_id = app.changes.session_id.clone();
         let slots = Arc::new(Semaphore::new(32));
@@ -313,7 +358,8 @@ impl LocalEndpoint {
     fn status_for(&self, access: &AutomationAccess) -> ConnectionStatus {
         ConnectionStatus {
             enabled: access.token.is_some(),
-            definition_edits_enabled: access.definition_edits,
+            definition_edits_enabled: access.permits_definition_edits(),
+            full_agent_control_enabled: access.full_agent_control,
             connection_file: self.connection_file.display().to_string(),
         }
     }
@@ -328,6 +374,15 @@ impl LocalEndpoint {
             return Err("Enable local automation before allowing definition edits".into());
         }
         access.definition_edits = enabled;
+        Ok(self.status_for(&access))
+    }
+
+    pub fn set_full_agent_control(&self, enabled: bool) -> Result<ConnectionStatus, String> {
+        let mut access = self.access.0.lock().unwrap();
+        if enabled && access.token.is_none() {
+            return Err("Enable local automation before allowing full agent control".into());
+        }
+        access.full_agent_control = enabled;
         Ok(self.status_for(&access))
     }
 
@@ -462,4 +517,97 @@ pub async fn bridge(connection: PathBuf) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn live_token(status: ConnectionStatus) -> String {
+        let bytes = fs::read(status.connection_file).unwrap();
+        serde_json::from_slice::<Connection>(&bytes).unwrap().token
+    }
+
+    #[tokio::test]
+    async fn full_agent_control_is_explicit_and_does_not_survive_revocation() {
+        let directory = std::env::temp_dir().join(format!("h-{}", Uuid::new_v4().simple()));
+        let app = HandyApplication::open(directory.clone()).unwrap();
+        let endpoint = LocalEndpoint::start(app.clone(), &directory).unwrap();
+        let access = endpoint.access.clone();
+        assert!(endpoint.set_full_agent_control(true).is_err());
+        let first = live_token(endpoint.set_enabled(true).unwrap());
+        assert_eq!(
+            access.require_full_agent_control(&first).unwrap_err().code,
+            "FULL_AGENT_CONTROL_DISABLED"
+        );
+
+        let granted = endpoint.set_full_agent_control(true).unwrap();
+        assert!(granted.full_agent_control_enabled && granted.definition_edits_enabled);
+        assert_eq!(
+            access.with_full_agent_control(&first, || Ok(42)).unwrap(),
+            42
+        );
+        assert!(access.with_definition_edits(&first, || Ok(())).is_ok());
+        endpoint.set_definition_edits(false).unwrap();
+        assert!(access.with_definition_edits(&first, || Ok(())).is_ok());
+
+        let revoked = endpoint.set_full_agent_control(false).unwrap();
+        assert!(!revoked.full_agent_control_enabled && !revoked.definition_edits_enabled);
+        assert_eq!(
+            access
+                .with_full_agent_control(&first, || -> Result<(), _> {
+                    panic!("a revoked action must not run")
+                })
+                .unwrap_err()
+                .code,
+            "FULL_AGENT_CONTROL_DISABLED"
+        );
+        assert!(access.authorized(&first));
+
+        endpoint.set_full_agent_control(true).unwrap();
+        let rotated = endpoint.set_enabled(true).unwrap();
+        assert!(!rotated.full_agent_control_enabled && !rotated.definition_edits_enabled);
+        let second = live_token(rotated);
+        assert_eq!(
+            access.require_full_agent_control(&first).unwrap_err().code,
+            "ACCESS_REVOKED"
+        );
+        assert_eq!(
+            access.require_full_agent_control(&second).unwrap_err().code,
+            "FULL_AGENT_CONTROL_DISABLED"
+        );
+
+        endpoint.set_definition_edits(true).unwrap();
+        endpoint.set_full_agent_control(true).unwrap();
+        let narrowed = endpoint.set_full_agent_control(false).unwrap();
+        assert!(!narrowed.full_agent_control_enabled && narrowed.definition_edits_enabled);
+        assert!(access.with_definition_edits(&second, || Ok(())).is_ok());
+        endpoint.set_full_agent_control(true).unwrap();
+        let disabled = endpoint.set_enabled(false).unwrap();
+        assert!(!disabled.enabled && !disabled.full_agent_control_enabled);
+        assert!(!disabled.definition_edits_enabled);
+        assert_eq!(
+            access.require_full_agent_control(&second).unwrap_err().code,
+            "ACCESS_REVOKED"
+        );
+
+        let before_restart = live_token(endpoint.set_enabled(true).unwrap());
+        endpoint.set_full_agent_control(true).unwrap();
+        drop(endpoint);
+        assert_eq!(
+            access
+                .require_full_agent_control(&before_restart)
+                .unwrap_err()
+                .code,
+            "ACCESS_REVOKED"
+        );
+        crate::core_tests::shutdown_owner(app, &directory).await;
+        let reopened = HandyApplication::open(directory.clone()).unwrap();
+        let endpoint = LocalEndpoint::start(reopened.clone(), &directory).unwrap();
+        let status = endpoint.status();
+        assert!(!status.enabled && !status.full_agent_control_enabled);
+        assert!(!status.definition_edits_enabled);
+        drop(endpoint);
+        crate::core_tests::close_profile(reopened, &directory).await;
+    }
 }

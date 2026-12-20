@@ -5,7 +5,9 @@ use handy_lib::ipc::LocalEndpoint;
 use handy_lib::security::Environment;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 use uuid::Uuid;
@@ -40,6 +42,10 @@ async fn run(connection: Option<&Path>, arguments: &[&str]) -> std::process::Out
 
 async fn machine(connection: &Path, arguments: &[&str], exit: i32) -> Value {
     let output = run(Some(connection), arguments).await;
+    machine_output(output, exit)
+}
+
+fn machine_output(output: std::process::Output, exit: i32) -> Value {
     let stdout = std::str::from_utf8(&output.stdout).unwrap();
     assert_eq!(output.status.code(), Some(exit), "{stdout}");
     assert_eq!(stdout.lines().count(), 1);
@@ -57,6 +63,10 @@ async fn offline_help_and_machine_errors_do_not_start_the_desktop() {
     let help = run(Some(&missing), &["logs", "--help"]).await;
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("--since"));
+    let control_help = run(Some(&missing), &["control", "--help"]).await;
+    assert!(control_help.status.success());
+    let control_help = String::from_utf8_lossy(&control_help.stdout);
+    assert!(control_help.contains("control list") && control_help.contains("--confirm"));
     let version = run(Some(&missing), &["--version"]).await;
     assert!(version.status.success());
     assert!(String::from_utf8_lossy(&version.stdout).contains(env!("CARGO_PKG_VERSION")));
@@ -83,6 +93,137 @@ async fn offline_help_and_machine_errors_do_not_start_the_desktop() {
     let unavailable = machine(&missing, &["status", "--json"], 3).await;
     assert_eq!(unavailable["error"]["code"], "HANDY_UNAVAILABLE");
     assert!(std::fs::read_dir(&profile.0).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn control_rejects_malformed_json_before_connecting() {
+    let profile = TempProfile::new();
+    let missing = profile.0.join("missing-connection.json");
+    let malformed = profile.0.join("malformed.json");
+    std::fs::write(&malformed, b"[\"fixture\"]").unwrap();
+    let response = machine(
+        &missing,
+        &[
+            "control",
+            "get_snapshot",
+            "--file",
+            malformed.to_str().unwrap(),
+            "--json",
+        ],
+        2,
+    )
+    .await;
+    assert_eq!(response["error"]["code"], "INVALID_ARGUMENTS");
+    assert_eq!(
+        response["error"]["message"],
+        "Provide one UTF-8 JSON object"
+    );
+}
+
+#[tokio::test]
+async fn native_cli_control_requires_owner_consent_and_dispatches_exact_input() {
+    let profile = TempProfile::new();
+    let environment = Arc::new(Environment::from_values(Default::default()));
+    let app = HandyApplication::with_environment(profile.0.clone(), environment).unwrap();
+    let endpoint = LocalEndpoint::start(app.clone(), &profile.0).unwrap();
+    let connection = PathBuf::from(endpoint.set_enabled(true).unwrap().connection_file);
+
+    let denied = machine(&connection, &["control", "list", "--json"], 3).await;
+    assert_eq!(denied["error"]["code"], "FULL_AGENT_CONTROL_DISABLED");
+    endpoint.set_full_agent_control(true).unwrap();
+
+    let list = machine(&connection, &["control", "list", "--json"], 0).await;
+    let actions = list["data"]["actions"].as_array().unwrap();
+    assert!(actions
+        .iter()
+        .any(|entry| entry["action"] == "get_snapshot"));
+    assert!(actions.iter().all(|entry| entry["description"].is_string()));
+    let apply_definition = actions
+        .iter()
+        .find(|entry| entry["action"] == "apply_definition")
+        .expect("apply_definition is listed");
+    assert_eq!(apply_definition["destructive"], true);
+
+    let input = profile.0.join("exact input.json");
+    std::fs::write(&input, br#"{"labId":"default"}"#).unwrap();
+    let path = input.to_str().unwrap();
+    let snapshot = machine(
+        &connection,
+        &["control", "get_snapshot", "--file", path, "--json"],
+        0,
+    )
+    .await;
+    assert_eq!(snapshot["sessionId"], app.changes.session_id.as_str());
+    assert_eq!(
+        snapshot["data"]["sessionId"],
+        app.changes.session_id.as_str()
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_handy"))
+        .arg("--connection")
+        .arg(&connection)
+        .args(["control", "get_snapshot", "--stdin", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"labId":"default"}"#)
+        .await
+        .unwrap();
+    let piped = timeout(Duration::from_secs(40), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        machine_output(piped, 0)["data"]["sessionId"],
+        app.changes.session_id.as_str()
+    );
+
+    let unknown = machine(
+        &connection,
+        &["control", "unknown_action", "--file", path, "--json"],
+        4,
+    )
+    .await;
+    assert_eq!(unknown["error"]["code"], "ACTION_NOT_FOUND");
+    let unconfirmed = machine(
+        &connection,
+        &["control", "clear_logs", "--file", path, "--json"],
+        2,
+    )
+    .await;
+    assert_eq!(
+        unconfirmed["error"]["code"],
+        "CONTROL_CONFIRMATION_REQUIRED"
+    );
+    let confirmed = machine(
+        &connection,
+        &[
+            "control",
+            "clear_logs",
+            "--file",
+            path,
+            "--confirm",
+            "--json",
+        ],
+        0,
+    )
+    .await;
+    assert!(confirmed["data"].is_u64());
+
+    endpoint.set_full_agent_control(false).unwrap();
+    let revoked = machine(
+        &connection,
+        &["control", "get_snapshot", "--file", path, "--json"],
+        3,
+    )
+    .await;
+    assert_eq!(revoked["error"]["code"], "FULL_AGENT_CONTROL_DISABLED");
 }
 
 #[tokio::test]

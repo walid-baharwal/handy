@@ -87,6 +87,8 @@ export const api = {
   setMcpAccess: (enabled: boolean) => invoke<ConnectionStatus>("set_mcp_access", { enabled }),
   setDefinitionEdits: (enabled: boolean) =>
     invoke<ConnectionStatus>("set_definition_edits", { enabled }),
+  setFullAgentControl: (enabled: boolean) =>
+    invoke<ConnectionStatus>("set_full_agent_control", { enabled }),
   clearLogs: (labId: string) => invoke<number>("clear_logs", { labId }),
   quit: () => invoke<void>("quit_handy"),
   onChange: (handler: () => void): Promise<UnlistenFn> => listen("application-changed", handler),

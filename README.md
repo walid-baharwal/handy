@@ -99,7 +99,7 @@ Handy stores its definitions in `config.v2.json` under Tauri's application data 
 
 ## Local MCP access
 
-Select **Enable local automation** in the desktop application, then connect an agent using `handy mcp`. The command forwards to the running desktop. The **Runtime activity** panel shows active launches, operation progress, and errors for desktop and agent actions in the selected lab. See the [agent guide](docs/agent-guide.md) for setup, access, and retry behavior.
+Select **Enable local automation** in the desktop application, then connect an agent using `handy mcp`. The command forwards to the running desktop. The **Runtime activity** panel shows active launches, operation progress, and errors for desktop and agent actions in the selected lab. See the [agent guide](docs/agent-guide.md) for setup and retries, and the [agent control reference](docs/agent-control.md) for permissions and command coverage.
 
 ## Transfer a recipe
 

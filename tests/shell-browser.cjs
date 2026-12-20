@@ -14,6 +14,15 @@ function installFixture() {
   const sessionId = "fixture-shell";
   const actor = { kind: "ui", sessionId };
   const target = { kind: "command", id: serviceId };
+  let automation = false;
+  let edits = false;
+  let fullControl = false;
+  const automationStatus = () => ({
+    enabled: automation,
+    connectionFile: "/tmp/fixture/connection.json",
+    definitionEditsEnabled: edits || fullControl,
+    fullAgentControlEnabled: fullControl,
+  });
   window.shellFixtureRequests = [];
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   window.__TAURI_INTERNALS__ = {
@@ -37,7 +46,7 @@ function installFixture() {
             runtime: [{ commandId: serviceId, instanceId, labId, generationId: "fixture-generation", status: "running", managed: true, health: "healthy" }],
             activations: [1, 2, 3].map((id) => ({ id: `fixture-${id}`, target, actor, state: "active", serviceIds: [serviceId], labId })),
             operations: [],
-            mcp: { enabled: false, connectionFile: "" },
+              mcp: automationStatus(),
             labs: [
               { labId: "default", name: "Default lab", namespace: "fixture-default", createdAt: 0 },
               { labId: "fixture", name: "Synthetic lab with a longer descriptive label", namespace: "fixture-other", createdAt: 1 },
@@ -54,6 +63,17 @@ function installFixture() {
           return {
             entries: [], cursor: args.request.cursor, earliestSequence: 1, hasMore: false, reset: false, gap: false,
           };
+        case "set_mcp_access":
+          automation = args.enabled;
+          fullControl = false;
+          if (!automation) edits = false;
+          return automationStatus();
+        case "set_definition_edits":
+          edits = args.enabled;
+          return automationStatus();
+        case "set_full_agent_control":
+          fullControl = args.enabled;
+          return automationStatus();
         default:
           throw Error(`Unhandled fixture command: ${command}`);
       }
@@ -167,6 +187,59 @@ async function checkShell() {
       await tab(/Resources/).waitFor();
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
     }
+    await page.getByText("Automation settings", { exact: true }).click();
+    const full = page.getByRole("switch", { name: "Full agent control", exact: true });
+    const edits = page.getByRole("switch", { name: "Allow definition edits", exact: true });
+    assert.equal(await full.count(), 0);
+    await button("Enable local automation").click();
+    await full.waitFor();
+    assert.equal(await full.getAttribute("aria-checked"), "false");
+    assert.match(await full.textContent(), /\bOFF\b/);
+    const warning = await full.evaluate((element) =>
+      document.getElementById(element.getAttribute("aria-describedby"))?.textContent,
+    );
+    assert.match(warning, /run commands/i);
+    assert.match(warning, /edit or delete/i);
+    assert.match(warning, /local paths/i);
+    assert.match(warning, /all connected agents/i);
+    assert.match(warning, /approve/i);
+    assert.match(warning, /cleanup/i);
+    await full.click();
+    await page.waitForFunction(() =>
+      document.querySelector('[role="switch"][aria-describedby]')?.getAttribute("aria-checked") === "true",
+    );
+    assert.equal(await edits.getAttribute("aria-checked"), "true");
+    assert.equal(await edits.isDisabled(), true);
+    assert.match(await full.textContent(), /\bON\b/);
+    await page.getByText("Automation settings", { exact: true }).click();
+    await full.waitFor({ state: "hidden" });
+    const active = page.getByText("Full agent control active", { exact: true });
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await active.waitFor({ state: "visible" });
+      const contrast = await active.evaluate((element) => {
+        const style = getComputedStyle(element);
+        const luminance = (color) => color.match(/\d+/g).slice(0, 3)
+          .map((channel) => Number(channel) / 255)
+          .map((channel) => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4)
+          .reduce((total, channel, index) => total + channel * [0.2126, 0.7152, 0.0722][index], 0);
+        const colors = [luminance(style.color), luminance(style.backgroundColor)].sort((a, b) => b - a);
+        return (colors[0] + 0.05) / (colors[1] + 0.05);
+      });
+      assert.ok(contrast >= 4.5, `full-control indicator contrast in ${colorScheme} mode: ${contrast}`);
+    }
+    await page.getByText("Automation settings", { exact: true }).click();
+    await full.click();
+    assert.equal(await full.getAttribute("aria-checked"), "false");
+    assert.equal(await edits.getAttribute("aria-checked"), "false");
+    await active.waitFor({ state: "hidden" });
+    await edits.click();
+    await full.click();
+    await button("Rotate access").click();
+    assert.equal(await full.getAttribute("aria-checked"), "false");
+    assert.equal(await edits.getAttribute("aria-checked"), "true");
+    await button("Disable access").click();
+    await full.waitFor({ state: "hidden" });
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

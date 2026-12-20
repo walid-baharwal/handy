@@ -123,6 +123,14 @@ impl HandyApplication {
         &self,
         request: PortableBindingRequest,
     ) -> Result<DefinitionPreview, AppError> {
+        self.preview_portable_binding_as(request, &Actor::desktop())
+    }
+
+    pub(crate) fn preview_portable_binding_as(
+        &self,
+        request: PortableBindingRequest,
+        actor: &Actor,
+    ) -> Result<DefinitionPreview, AppError> {
         let mut data = self.data.lock().unwrap();
         self.reconcile_definition_commit(&mut data)?;
         self.check_definition_revision(&data, request.expected_config_revision)?;
@@ -196,8 +204,7 @@ impl HandyApplication {
                 id: id.clone(),
             })
             .collect();
-        let mut preview =
-            self.create_definition_preview(&mut data, next, targets, &Actor::desktop())?;
+        let mut preview = self.create_definition_preview(&mut data, next, targets, actor)?;
         preview.validation.diff.push(DefinitionDiff {
             field: format!("{}.portableBinding", request.slot_id),
             before: json!(previous),
