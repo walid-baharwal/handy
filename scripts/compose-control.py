@@ -3,10 +3,12 @@
 import hashlib
 import os
 import pathlib
+import socket
 import subprocess
 import tempfile
 import time
 import uuid
+import urllib.request
 
 
 def run(args, *, env, cwd, timeout=90):
@@ -22,6 +24,11 @@ def main():
     env["COMPOSE_PROJECT_NAME"] = project
     env["API_REVISION"] = "baseline"
     env["API_IMAGE"] = "busybox:1.36"
+    # Allocate a loopback-only control port; the engine must retain it across replacements.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        gateway_port = reservation.getsockname()[1]
+    env["GATEWAY_PORT"] = str(gateway_port)
     with tempfile.TemporaryDirectory(prefix="handy-compose-control-") as temp:
         root = pathlib.Path(temp)
         compose = root / "compose.yaml"
@@ -31,6 +38,8 @@ def main():
     command: ["sh", "-c", "mkdir -p /www; echo $$API_REVISION > /www/index.html; httpd -f -p 8080 -h /www"]
     environment:
       API_REVISION: ${API_REVISION}
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT}:8080"
   worker:
     image: busybox:1.36
     command: ["sh", "-c", "sleep 600"]
@@ -56,10 +65,22 @@ volumes:
                     pass
                 time.sleep(0.5)
             raise RuntimeError(f"worker did not observe {expected}")
+        def host_request(expected):
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{gateway_port}/", timeout=2) as response:
+                        if response.read(256).decode().strip() == expected:
+                            return
+                except (OSError, TimeoutError):
+                    pass
+                time.sleep(0.5)
+            raise RuntimeError(f"loopback gateway did not observe {expected}")
         try:
             dc("pull")
             dc("up", "-d")
             request("baseline")
+            host_request("baseline")
             before = {service: dc("ps", "-q", service) for service in ("api", "worker", "db")}
             marker = uuid.uuid4().hex
             deadline = time.monotonic() + 30
@@ -80,6 +101,7 @@ volumes:
             dc("pull", "api")
             dc("up", "-d", "--no-deps", "--force-recreate", "api")
             request("candidate")
+            host_request("candidate")
             after = {service: dc("ps", "-q", service) for service in before}
             assert after["api"] != before["api"]
             candidate_image = run(["docker", "inspect", "--format", "{{.Image}}", after["api"]], env=env, cwd=root)
@@ -90,6 +112,7 @@ volumes:
             env["API_IMAGE"] = "busybox:1.36"
             dc("up", "-d", "--no-deps", "--force-recreate", "api")
             request("baseline")
+            host_request("baseline")
             restored_api = dc("ps", "-q", "api")
             assert run(["docker", "inspect", "--format", "{{.Image}}", restored_api], env=env, cwd=root) == baseline_image
             assert dc("ps", "-q", "worker") == before["worker"]
