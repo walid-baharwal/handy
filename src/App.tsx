@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { version as appVersion } from "../package.json";
 import { api } from "./api";
 import { Modal, NavButton } from "./components/ui";
 import { BindingPicker } from "./features/bindings";
@@ -360,7 +361,7 @@ export default function App() {
           />
         </nav>
         <div className="sidebar-foot">
-          <span className="status-dot" /> ON DEVICE <b>v0.1</b>
+          <span className="status-dot" /> ON DEVICE <b>v{appVersion}</b>
         </div>
       </aside>
 
