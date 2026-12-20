@@ -54,6 +54,17 @@ def descendants(node, depth=0):
         return
 
 
+def packaged_application(desktop, pid):
+    for node in descendants(desktop):
+        try:
+            if (node.get_role() == Atspi.Role.APPLICATION and node.get_name() == "handy"
+                    and node.get_process_id() == pid):
+                return node
+        except GLib.Error:
+            continue
+    return None
+
+
 def text(node):
     parts = []
     for child in descendants(node):
@@ -122,17 +133,23 @@ class NativeUI:
         subprocess.run([str(self.xdotool), "type", "--clearmodifiers", "--delay", "0", "--", value], env=env, check=True)
         wait_for("entered " + label, lambda: Atspi.Text.get_text(entry, 0, -1) == value)
 
-    def containing(self, label, button):
+    def recipe_controls(self, recipe_name, button):
         for node in descendants(self.app):
-            if node.get_name() == label or ("Text" in node.get_interfaces()
-                                           and Atspi.Text.get_text(node, 0, -1) == label):
-                current = node
-                for _ in range(12):
-                    if self.find(BUTTON_ROLE, button, current):
-                        return current
-                    current = current.get_parent()
-                    if current is None:
-                        break
+            try:
+                if node.get_role() != Atspi.Role.TABLE:
+                    continue
+                table = node.get_table_iface()
+                if table is None or table.get_n_columns() != 4:
+                    continue
+                for row in range(table.get_n_rows()):
+                    header = table.get_accessible_at(row, 0)
+                    if recipe_name not in text(header).splitlines():
+                        continue
+                    controls = table.get_accessible_at(row, 3)
+                    if controls is not None and self.find(BUTTON_ROLE, button, controls):
+                        return controls
+            except GLib.Error:
+                continue
         return None
 
 
@@ -296,8 +313,7 @@ def run(args):
         tray = TrayHost()
         desktop = Atspi.get_desktop(0)
         app = subprocess.Popen([str(args.binary)], stdout=native_log, stderr=native_log)
-        application = wait_for("packaged desktop", lambda: next((node for node in descendants(desktop)
-                                if node.get_role() == Atspi.Role.APPLICATION and node.get_name() == "handy"), None))
+        application = wait_for("packaged desktop", lambda: packaged_application(desktop, app.pid))
         ui = NativeUI(application, args.xdotool)
         ui.click("Enable local automation")
         wait_for("MCP enabled through UI", connection_file.exists)
@@ -353,14 +369,13 @@ def run(args):
         first_service = next(iter(initial["config"]["commands"].values()))["id"]
         cli, change = definition_scenario.exercise(args.binary, connection_file, first_service,
                                                     lab / "0.starts", ui, application, text, wait_for)
-        node = wait_for("Allow definition edits", lambda: next((n for n in descendants(application)
-                        if n.get_name() == "Allow definition edits"), None))
-        assert node.get_action_iface().do_action(0)
+        ui.click("Allow definition edits", role=Atspi.Role.TOGGLE_BUTTON)
+        wait_for("definition edits enabled", lambda: "Allowed until restart" in text(application))
         ui.click("02 Recipes")
         ui.click("New recipe")
         ui.fill("Group name", "Unsaved desktop draft")
         definition_scenario.apply_and_check(cli, change, lab / "0.starts", ui, application, text,
-                                            wait_for, "Unsaved desktop draft")
+                                            wait_for, "Unsaved desktop draft", button_role=BUTTON_ROLE)
         report["checks"].append("CLI authorization, competing previews and exact retry preserved stale desktop draft without execution")
         ui.click("Cancel")
         for name, selections in [("UI recipe", services[:2]), ("Agent recipe", services[1:])]:
@@ -372,6 +387,7 @@ def run(args):
             ui.click("Preview group")
             ui.click("Apply changes")
             wait_for("saved " + name, lambda: any(g["name"] == name for g in client.tool("handy_snapshot")["config"]["groups"].values()))
+            wait_for("desktop saved " + name, lambda: ui.recipe_controls(name, "Run"))
         snapshot = client.tool("handy_snapshot")
         groups = {group["name"]: group["id"] for group in snapshot["config"]["groups"].values()}
         ids = {command["name"]: command["id"] for command in snapshot["config"]["commands"].values()}
@@ -388,9 +404,14 @@ def run(args):
                 return snapshot if all(statuses[ids[name]] == state for name, state in expected.items()) else None
             return wait_for("runtime " + repr(expected), match)
 
-        scope = wait_for("UI recipe row", lambda: ui.containing("UI recipe", "Run"))
+        scope = wait_for("UI recipe controls", lambda: ui.recipe_controls("UI recipe", "Run"))
         ui.click("Run", scope)
         assert_states({services[0]: "running", services[1]: "running", services[2]: "stopped"})
+        target = {"kind": "group", "id": groups["UI recipe"]}
+        wait_for("active desktop UI recipe", lambda: [
+            owner["target"] for owner in client.tool("handy_snapshot")["activations"]
+            if owner["state"] == "active"
+        ] == [target])
         arguments = {"requestId": str(uuid.uuid4()), "expectedSessionId": snapshot["sessionId"],
                      "target": {"kind": "group", "id": groups["Agent recipe"]}}
         agent = client.tool("handy_start", arguments)
@@ -454,7 +475,7 @@ def run(args):
         assert_states(dict.fromkeys(services, "running"))
         report["checks"].append("MCP retry and reconnect preserved both acquisitions without duplicate processes")
         ui.click("02 Recipes")
-        ui.click("Stop", wait_for("UI recipe stop", lambda: ui.containing("UI recipe", "Stop")))
+        ui.click("Stop", wait_for("UI recipe stop", lambda: ui.recipe_controls("UI recipe", "Stop")))
         checkpoint("02-ui-released", {services[0]: "stopped", services[1]: "running", services[2]: "running"})
         report["checks"].append("UI released its recipe; shared and worker processes remained running for the agent recipe")
         client.operation(client.tool("handy_stop", {"requestId": str(uuid.uuid4()), "expectedSessionId": both["sessionId"],
@@ -493,10 +514,10 @@ def run(args):
         assert app.wait(timeout=15) == 0
         report["checks"].append("Quit Handy through the native tray menu exited cleanly")
         app = subprocess.Popen([str(args.binary)], stdout=native_log, stderr=native_log)
-        wait_for("reopened packaged UI", lambda: any(node.get_role() == BUTTON_ROLE and node.get_name() == "Enable local automation" for node in descendants(desktop)))
-        application = next(node for node in descendants(desktop) if node.get_role() == Atspi.Role.APPLICATION and node.get_name() == "handy")
+        application = wait_for("reopened packaged UI", lambda: packaged_application(desktop, app.pid))
         ui = NativeUI(application, args.xdotool)
         ui.click("Enable local automation")
+        wait_for("reopened automation enabled", connection_file.exists)
         client = McpClient(args.binary, connection_file, native_log)
         reopened = client.tool("handy_snapshot")
         assert reopened["config"] == both["config"]
@@ -517,13 +538,7 @@ def run(args):
         recipient_env.pop("HANDY_SMOKE_SECRET")
         connection_file = recipient / "data/app.handy.desktop/ipc/connection.json"
         app = subprocess.Popen([str(args.binary)], env=recipient_env, stdout=native_log, stderr=native_log)
-
-        def recipient_application():
-            return next((node for node in descendants(desktop)
-                         if node.get_role() == Atspi.Role.APPLICATION and node.get_name() == "handy"
-                         and any(child.get_name() == "Enable local automation" for child in descendants(node))), None)
-
-        application = wait_for("fresh recipient packaged UI", recipient_application)
+        application = wait_for("fresh recipient packaged UI", lambda: packaged_application(desktop, app.pid))
         ui = NativeUI(application, args.xdotool)
         ui.click("Enable local automation")
         wait_for("recipient automation enabled", connection_file.exists)
@@ -535,9 +550,7 @@ def run(args):
         input_args = ("recipes", "import", "preview", "--input", str(bundle_path))
         denied = cli(*input_args, expected=3)
         assert denied["error"]["code"] == "DEFINITION_EDITS_DISABLED", denied
-        allow_edits = wait_for("recipient edit access", lambda: next(
-            (node for node in descendants(application) if node.get_name() == "Allow definition edits"), None))
-        assert allow_edits.get_action_iface().do_action(0)
+        ui.click("Allow definition edits", role=Atspi.Role.TOGGLE_BUTTON)
         wait_for("recipient edit access enabled", lambda: "Allowed until restart" in text(application))
         preview = cli(*input_args)
         review = preview["data"]
@@ -555,9 +568,9 @@ def run(args):
         assert not imported["activations"]
         assert all(entry["status"] == "stopped" for entry in imported["runtime"])
         ui.click("02 Recipes")
-        imported_row = wait_for("imported recipe on the recipient desktop",
-                                lambda: ui.containing("Agent recipe", "Run"))
-        run_button = ui.find(BUTTON_ROLE, "Run", imported_row)
+        imported_controls = wait_for("imported recipe on the recipient desktop",
+                                     lambda: ui.recipe_controls("Agent recipe", "Run"))
+        run_button = ui.find(BUTTON_ROLE, "Run", imported_controls)
         assert not run_button.get_state_set().contains(Atspi.StateType.SENSITIVE)
         blocked = cli("start", "--recipe", local_recipe, "--session", preview["sessionId"],
                       "--request-id", str(uuid.uuid4()), expected=4)
