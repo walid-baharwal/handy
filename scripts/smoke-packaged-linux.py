@@ -317,6 +317,17 @@ def run(args):
                            "print(name + ' ready', flush=True)\n"
                            "print(os.environ['HANDY_SMOKE_SECRET'], flush=True)\n"
                            "while True: time.sleep(1)\n")
+        # Exercise the editor at the application's minimum supported window size.
+        window_id = wait_for("Handy X11 window", lambda: next(iter(subprocess.run(
+            [str(args.xdotool), "search", "--onlyvisible", "--name", "^Handy$"],
+            capture_output=True, text=True, timeout=10).stdout.split()), None))
+        subprocess.run([str(args.xdotool), "windowsize", window_id, "880", "600"],
+                       check=True, timeout=10)
+        def minimum_geometry():
+            geometry = subprocess.run([str(args.xdotool), "getwindowgeometry", "--shell", window_id],
+                                      capture_output=True, text=True, check=True, timeout=10).stdout
+            return {"WIDTH=880", "HEIGHT=600"} <= set(geometry.splitlines())
+        wait_for("880×600 window", minimum_geometry)
         try:
             ui.click("Add a stack", pointer=True)
             wait_for("project editor", lambda: ui.find(BUTTON_ROLE, "Preview project"))
@@ -335,6 +346,9 @@ def run(args):
         ui.click("Preview project")
         ui.click("Apply changes")
         wait_for("saved project", lambda: len(client.tool("handy_snapshot")["config"]["commands"]) == 3)
+        report["checks"].append("Project editor preview and apply worked at 880×600")
+        subprocess.run([str(args.xdotool), "windowsize", window_id, "1180", "760"],
+                       check=True, timeout=10)
         initial = client.tool("handy_snapshot")
         first_service = next(iter(initial["config"]["commands"].values()))["id"]
         cli, change = definition_scenario.exercise(args.binary, connection_file, first_service,
