@@ -35,7 +35,7 @@ def main():
         compose.write_text('''services:
   api:
     image: ${API_IMAGE}
-    command: ["sh", "-c", "mkdir -p /www; echo $$API_REVISION > /www/index.html; httpd -f -p 8080 -h /www"]
+    command: ['sh', '-c', 'mkdir -p /www; until wget -qO /tmp/marker http://db:8081/marker; do sleep 1; done; until wget -qO /tmp/secret http://secrets:8082/value; do sleep 1; done; test -s /tmp/secret || exit 1; printf "%s:%s:secret-ok" "$$API_REVISION" "$$(cat /tmp/marker)" > /www/index.html; httpd -f -p 8080 -h /www']
     environment:
       API_REVISION: ${API_REVISION}
     ports:
@@ -45,9 +45,12 @@ def main():
     command: ["sh", "-c", "sleep 600"]
   db:
     image: busybox:1.36
-    command: ["sh", "-c", "sleep 600"]
+    command: ["sh", "-c", "httpd -f -p 8081 -h /data"]
     volumes:
       - db-data:/data
+  secrets:
+    image: busybox:1.36
+    command: ["sh", "-c", "mkdir -p /secret; head -c 16 /dev/urandom | base64 > /secret/value; httpd -f -p 8082 -h /secret"]
 volumes:
   db-data: {}
 ''', encoding="utf-8")
@@ -79,9 +82,6 @@ volumes:
         try:
             dc("pull")
             dc("up", "-d")
-            request("baseline")
-            host_request("baseline")
-            before = {service: dc("ps", "-q", service) for service in ("api", "worker", "db")}
             marker = uuid.uuid4().hex
             deadline = time.monotonic() + 30
             while True:
@@ -93,6 +93,9 @@ volumes:
                         raise RuntimeError("database fixture did not start")
                     time.sleep(0.5)
             dc("exec", "-T", "db", "sh", "-c", f"printf %s {marker} > /data/marker")
+            request(f"baseline:{marker}:secret-ok")
+            host_request(f"baseline:{marker}:secret-ok")
+            before = {service: dc("ps", "-q", service) for service in ("api", "worker", "db", "secrets")}
             baseline_image = run(["docker", "inspect", "--format", "{{.Image}}", before["api"]], env=env, cwd=root)
             if not all(before.values()):
                 raise RuntimeError("missing initial container identity")
@@ -100,23 +103,24 @@ volumes:
             env["API_IMAGE"] = "busybox:1.37"
             dc("pull", "api")
             dc("up", "-d", "--no-deps", "--force-recreate", "api")
-            request("candidate")
-            host_request("candidate")
+            request(f"candidate:{marker}:secret-ok")
+            host_request(f"candidate:{marker}:secret-ok")
             after = {service: dc("ps", "-q", service) for service in before}
             assert after["api"] != before["api"]
             candidate_image = run(["docker", "inspect", "--format", "{{.Image}}", after["api"]], env=env, cwd=root)
             assert candidate_image != baseline_image
-            assert after["worker"] == before["worker"] and after["db"] == before["db"]
+            assert after["worker"] == before["worker"] and after["db"] == before["db"] and after["secrets"] == before["secrets"]
             assert dc("exec", "-T", "db", "cat", "/data/marker") == marker
             env["API_REVISION"] = "baseline"
             env["API_IMAGE"] = "busybox:1.36"
             dc("up", "-d", "--no-deps", "--force-recreate", "api")
-            request("baseline")
-            host_request("baseline")
+            request(f"baseline:{marker}:secret-ok")
+            host_request(f"baseline:{marker}:secret-ok")
             restored_api = dc("ps", "-q", "api")
             assert run(["docker", "inspect", "--format", "{{.Image}}", restored_api], env=env, cwd=root) == baseline_image
             assert dc("ps", "-q", "worker") == before["worker"]
             assert dc("ps", "-q", "db") == before["db"]
+            assert dc("ps", "-q", "secrets") == before["secrets"]
             assert dc("exec", "-T", "db", "cat", "/data/marker") == marker
             assert hashlib.sha256(compose.read_bytes()).hexdigest() == baseline
             print("Compose control passed: switch, reconnect, retained peers and data, restore and unchanged baseline")
