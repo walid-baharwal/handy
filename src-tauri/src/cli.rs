@@ -25,7 +25,7 @@ const HELP: &str = "Handy local automation\n\
   status                Report session, health and service counts\n\
   projects list         List project IDs and names\n\
   recipes               List, export or import portable recipes\n\
-  services list         Filter services by project, recipe, ID, status or health\n\
+  services list         Find saved services by name, exact ID, project, recipe or status\n\
   activations list      Inspect current claims and their initiators\n\
   start                 Acquire a project, recipe or service\n\
   stop                  Release one activation\n\
@@ -294,7 +294,8 @@ impl Command {
                     | "--policy-revision"
                     | "--request-id"
             ),
-            Self::LabInspect | Self::LabSnapshot => option == "--lab",
+            Self::LabInspect => matches!(option, "--lab" | "--resources"),
+            Self::LabSnapshot => option == "--lab",
             Self::LabRestorePreview | Self::IntegrationPreview => {
                 matches!(option, "--file" | "--stdin")
             }
@@ -332,6 +333,7 @@ impl Command {
                     | "--status"
                     | "--health"
                     | "--managed"
+                    | "--name"
                     | "--fields"
             ),
             Self::Start => matches!(
@@ -642,12 +644,12 @@ fn parse(
         let value = match (flag, inline) {
             (
                 "--wait" | "--verbose" | "--stdin" | "--restore" | "--allow-pull" | "--all-labs"
-                | "--dry-run",
+                | "--dry-run" | "--resources",
                 None,
             ) => "true".into(),
             (
                 "--wait" | "--verbose" | "--stdin" | "--restore" | "--allow-pull" | "--all-labs"
-                | "--dry-run",
+                | "--dry-run" | "--resources",
                 Some(_),
             ) => {
                 return Err(Failure::arguments(format!("{flag} does not take a value")));
@@ -962,6 +964,11 @@ fn parse(
                 request.insert(key.into(), json!(value));
             }
         }
+        if let Some(value) = flags.get("--name") {
+            crate::application::service_name_filter(value)
+                .map_err(|error| Failure::arguments(error.message))?;
+            request.insert("name".into(), json!(value.trim()));
+        }
         if let Some(value) = flags.get("--managed") {
             let managed = value
                 .parse::<bool>()
@@ -975,6 +982,8 @@ fn parse(
                     *field,
                     "id" | "instanceId"
                         | "commandId"
+                        | "labId"
+                        | "reuseAction"
                         | "name"
                         | "projectId"
                         | "status"
@@ -1001,6 +1010,9 @@ fn parse(
     if let Some(lab) = flags.get("--lab") {
         request.insert("labId".into(), json!(lab));
     }
+    if flags.contains_key("--resources") {
+        request.insert("resources".into(), Value::Bool(true));
+    }
     if flags.contains_key("--all-labs") {
         if flags.contains_key("--lab") || flags.contains_key("--cursor") {
             return Err(Failure::arguments(
@@ -1025,7 +1037,7 @@ fn command_help(name: &str) -> Option<&'static str> {
         "status" => "Usage: handy status [--json]\nReport session, revisions, service counts and active acquisitions.",
         "projects" => "Usage: handy projects list [--limit N] [--cursor CURSOR] [--json]",
         "recipes" => "Usage: handy recipes list [--limit N] [--cursor CURSOR] [--json]\n       handy recipes export (--recipe ID | --project ID) [--json]\n       handy recipes import preview (--input PATH | --stdin) [--reuse JSON] [--json]\n       handy recipes import apply --preview ID --session ID --config-revision N --request-id UUID [--json]\nExport returns the portable bundle and omissions. Preview shows required local bindings; apply leaves execution pending local review.",
-        "services" => "Usage: handy services list [--project ID] [--recipe ID] [--service ID] [--status STATUS] [--health HEALTH] [--managed [true|false]] [--fields FIELD,...] [--limit N] [--cursor CURSOR] [--json]",
+        "services" => "Usage: handy services list [--lab ID | --all-labs] [--name TEXT] [--project ID] [--recipe ID] [--service ID] [--status STATUS] [--health HEALTH] [--managed [true|false]] [--fields FIELD,...] [--limit N] [--cursor CURSOR] [--json]",
         "activations" => "Usage: handy activations list [--limit N] [--cursor CURSOR] [--json]",
         "start" => "Usage: handy start (--project ID | --recipe ID | --service ID) [--lab ID] [--dry-run] [--session ID] [--request-id UUID] [--wait | --wait-for ready] [--timeout DURATION] [--verbose] [--json]\nDry runs preview the graph without acquiring it. JSON starts require --session and --request-id.",
         "wait" => "Usage: handy wait --activation ID --for ready [--lab ID] [--timeout DURATION] [--json]\nObserve readiness without changing activation claims.",
@@ -1037,7 +1049,7 @@ fn command_help(name: &str) -> Option<&'static str> {
         "bindings" => "Usage: handy bindings list [--lab ID] [--service ID] [--json]\n       handy bindings inspect --binding ID [--lab ID] [--json]\n       handy bindings preview --instance ID [--binding ID] [--json]",
         "restart" => "Usage: handy restart --instance ID [--preview ID] [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]",
         "switch" => "Usage: handy switch --instance ID --binding ID --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]",
-        "labs" => "Usage: handy labs list | inspect [--lab ID] | snapshot [--lab ID] [--json]\n       handy labs create --name NAME --session ID --request-id UUID\n       handy labs restore preview (--file PATH | --stdin)\n       handy labs restore apply --lab ID --preview UUID --session ID",
+        "labs" => "Usage: handy labs list [--json]\n       handy labs inspect [--lab ID] [--resources] [--json]\n       handy labs snapshot [--lab ID] [--json]\n       handy labs create --name NAME --session ID --request-id UUID\n       handy labs restore preview (--file PATH | --stdin)\n       handy labs restore apply --lab ID --preview UUID --session ID\nInspect returns the lab identity. Add --resources for a summary of recorded local resources. Use the desktop to review cleanup.",
         "images" => "Usage: handy images list|refresh --service ID [--lab ID] [--source ID] [--pr N] [--commit SHA] [--limit N] [--cursor CURSOR] [--json]\n       handy images preview --service ID [--lab ID] (--candidate ID | --restore) [--session ID] [--allow-pull] [--json]\n       handy images switch|restore --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]\nUse images discover --service ID --source ID [--lab ID] [--commit SHA] [--pr N] [--tag TAG] [--after-tag TAG] to query an approved publication source. Use images build preview (--file JSON | --stdin) to review an exact, credential-free local build. Supply the current session and a full lowercase commit ID from an approved clean worktree. Each Dockerfile stage must use FROM scratch. Approve and run from the desktop. Run images refresh explicitly to update the local catalog. List and preview include scoped connectivity and local-settings summaries when available. Approve local inputs for the exact image in the desktop. Image pulls require a preview with --allow-pull.",
         "resources" => "Usage: handy resources status|usage|policy [--lab ID] [--fields FIELD,...] [--json]\n       handy resources storage [--lab ID] [--engine-service ID] [--fields FIELD,...] [--json]\n       handy resources plan (--project ID | --recipe ID | --service ID) [--lab ID] [--fields FIELD,...] [--json]\n       handy resources preview (--file PATH | --stdin) [--json]\n       handy resources apply --preview ID --session ID --config-revision N --policy-revision N --request-id UUID [--json]\nPolicy preview and apply require Allow definition edits. Forecasts are advisory.",
         "integration" => "Usage: handy integration preview (--file PATH | --stdin) [--json]\nReview scoped deployment evidence, fixture data and host capacity.",
@@ -1725,4 +1737,83 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Option<i32> {
         runtime.block_on(execute(options))
     });
     Some(output(result, machine))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_discovery_name_filter_is_scoped_and_bounded() {
+        let scoped = parse(
+            [
+                "services",
+                "list",
+                "--lab",
+                "fixture",
+                "--name",
+                "  Shared API  ",
+            ]
+            .into_iter()
+            .map(OsString::from),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(scoped.command.tool(), "handy_list_services");
+        assert_eq!(scoped.arguments["labId"], "fixture");
+        assert_eq!(scoped.arguments["name"], "Shared API");
+        for name in [
+            " ".into(),
+            "bad
+query"
+                .into(),
+            "é".repeat(129),
+        ] {
+            assert!(parse(
+                ["services", "list", "--name", name.as_str()]
+                    .into_iter()
+                    .map(OsString::from),
+                None,
+                true,
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn lab_inspect_resource_flag_is_opt_in() {
+        let legacy = parse(
+            ["labs", "inspect", "--lab", "fixture"]
+                .into_iter()
+                .map(OsString::from),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(legacy.command.tool(), "handy_lab_inspect");
+        assert_eq!(Value::Object(legacy.arguments), json!({"labId": "fixture"}));
+
+        let scoped = parse(
+            ["labs", "inspect", "--lab", "fixture", "--resources"]
+                .into_iter()
+                .map(OsString::from),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(scoped.command.tool(), "handy_lab_inspect");
+        assert_eq!(
+            Value::Object(scoped.arguments),
+            json!({"labId": "fixture", "resources": true})
+        );
+
+        for args in [
+            ["labs", "snapshot", "--resources"],
+            ["labs", "inspect", "--resources=false"],
+        ] {
+            assert!(parse(args.into_iter().map(OsString::from), None, true).is_err());
+        }
+        assert!(command_help("labs").unwrap().contains("--resources"));
+    }
 }

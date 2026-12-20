@@ -17,6 +17,33 @@ Use IDs returned by list commands and the current session ID returned by `handy 
 
 JSON mode returns structured results. Exit codes are 0 for success, 1 for other failures, 2 for invalid arguments, 3 for unavailable or denied access, 4 for missing or conflicting requests, 5 for a failed operation and 6 for a wait deadline. Logs are redacted and paged; follow the returned cursor for more. See the [CLI contract](plan/cli.md) for filters, limits and future commands, and the [backup instructions](../README.md#backups-and-upgrading) before upgrading or restoring a profile.
 
+## Inspect before creating or starting
+
+Search the existing shared configuration before proposing another project, recipe or service. When an exact service ID is already known, begin with `handy definitions inspect --service SERVICE_ID --json` and `handy services list --lab LAB_ID --service SERVICE_ID --json`. When you know part of a name, narrow the selected lab first:
+
+```sh
+handy services list --lab LAB_ID --name TEXT --fields name,ownership,reuseAction --json
+```
+
+The name filter is a case-insensitive substring search over redacted labels. MCP callers can pass `compact: true`, `labId` and `name` to `handy_list_services`. `reuseAction` suggests what to inspect next; it does not establish compatibility or authorize a mutation. Names are hints, not proof that definitions are equivalent. Follow continuation cursors with the same filters as needed. If targeted search does not identify a candidate, inspect the broader catalog and the intended lab's runtime separately:
+
+```sh
+handy projects list --json
+handy recipes list --json
+handy labs list --json
+handy labs inspect --lab LAB_ID --resources --json
+handy definitions inspect --recipe RECIPE_ID --json
+handy services list --lab LAB_ID --recipe RECIPE_ID --json
+handy activations list --lab LAB_ID --json
+handy start --lab LAB_ID --recipe RECIPE_ID --dry-run --json
+```
+
+Use `handy definitions inspect --service SERVICE_ID --json` for each relevant service. Compare its purpose and dependencies with the request, then use scoped binding and image views where applicable to review the selected worktree or immutable image, local requirements and compatibility. `services list --recipe` filters recipe membership; inspect the dry-run acquisitions as well for transitive prerequisites. The dry run shows the dependency and release order and proposed acquisitions; it does not create an activation or prove an application will be ready. Check the exact `instanceId`, health, managed state and acquisition count in the selected lab. Match `currentInstanceIds` in activation results to that instance to understand current claims. A stopped definition is not a running instance, and an observed external service is not necessarily managed by Handy.
+
+Prefer a compatible existing definition rather than making a duplicate. Reusing an existing running generation through a start creates a separate activation claim; it is not a read-only inspection. It can also launch missing dependencies or run configured commands. Review the plan and obtain any approval required for the requested action before submitting it. Keep the returned activation ID and release only the claim you created or were explicitly asked to release. Never stop or replace another owner's acquisition merely to make a shared instance available; ask its owner when coordination is needed.
+
+The optional lab resource summary reports recorded local state, not live-verified inventory. A resource with no current claims is not necessarily empty or safe to reuse. These views are sanitized and bounded. They may not reveal private paths, credentials, data contents, application-level compatibility or every external process, and observations can change after a read. Unknown, missing, redacted or stale data is not evidence of compatibility or availability. Ask the owner or use an approved inspection path for the missing facts; create a new definition or resource only when it is actually needed and authorized. MCP callers use `handy_list_projects`, `handy_list_recipes`, `handy_lab_list`, `handy_lab_inspect`, `handy_definition_inspect`, `handy_list_services`, `handy_list_activations` and `handy_launch_plan` with the corresponding exact IDs and lab scope. Set `resources: true` on `handy_lab_inspect` for the summary, and `compact: true` for filtered or paged project, recipe and service MCP lists. Follow cursors only on paged reads; the lab list itself is bounded and unpaged.
+
 ## Switch one worktree
 
 Approve worktree bindings in the desktop. Use the service ID to list its approved bindings, then take the exact instance ID from `services list`.

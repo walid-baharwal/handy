@@ -1,14 +1,17 @@
 #[path = "lab_application.rs"]
 mod lab_application;
+#[path = "reuse_catalog.rs"]
+mod reuse_catalog;
 use crate::dependency_graph::{ExecutionGraph, ReadinessPolicy};
 use crate::lab_isolation::{
     lab_records::LabRecords, lab_resources::CleanupPreview, lab_snapshots::VersionReference,
 };
 use lab_application::{IsolatedAllocation, PendingLabRestore};
 pub use lab_application::{
-    LabCleanupApply, LabCleanupRequest, LabCleanupResult, LabProcessBindingRequest,
+    LabCleanupApply, LabCleanupRequest, LabCleanupResult, LabInspection, LabProcessBindingRequest,
     LabRestoreApply, LabRestoreRequest,
 };
+pub(crate) use reuse_catalog::{service_name_filter, ReuseFacts};
 #[path = "integration_application.rs"]
 mod integration_application;
 pub use integration_application::{IntegrationApply, IntegrationPreview, IntegrationReceipt};

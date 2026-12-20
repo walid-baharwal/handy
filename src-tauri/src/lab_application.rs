@@ -2,7 +2,8 @@ use super::*;
 use crate::lab_isolation::docker_cleanup::LabCleanupBackend;
 use crate::lab_isolation::lab_records::{LabCreateRequest, LabError, LabRecord};
 use crate::lab_isolation::lab_resources::{
-    apply_cleanup, preview_cleanup, CleanupOutcome, CleanupReview, LabManifest,
+    apply_cleanup, preview_cleanup, CleanupOutcome, CleanupReview, LabManifest, ResourceKind,
+    ResourceLifetime, ResourceState, RetentionReason,
 };
 use crate::lab_isolation::private_directories::PrivateDirectoryBackend;
 
@@ -30,6 +31,84 @@ pub struct LabCleanupApply {
 pub struct LabCleanupResult {
     pub lab_id: String,
     pub outcomes: Vec<(String, CleanupOutcome)>,
+}
+
+const MAX_SUMMARY_SERVICES: usize = 256;
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabInspection {
+    #[serde(flatten)]
+    lab: LabRecord,
+    resources: LabResourceSummary,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LabResourceSummary {
+    source: &'static str,
+    live_verified: bool,
+    manifest_revision: u64,
+    status: RecordedLabStatus,
+    service_ids: Vec<String>,
+    service_ids_truncated: bool,
+    counts: Vec<RecordedResourceCount>,
+    retained_review_count: usize,
+    retained_by_reason: Vec<RecordedRetentionCount>,
+    images: RecordedImageCounts,
+    port_leases: LabPortLeaseCounts,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum RecordedLabStatus {
+    InUse,
+    NeedsReview,
+    NoCurrentClaims,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum RecordedResourceState {
+    CreationPending,
+    Owned,
+    Retained,
+    Removed,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordedResourceCount {
+    kind: ResourceKind,
+    lifetime: ResourceLifetime,
+    state: RecordedResourceState,
+    count: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordedRetentionCount {
+    reason: RetentionReason,
+    count: usize,
+}
+
+#[derive(Default, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordedImageCounts {
+    configured_service_count: usize,
+    managed_known_count: usize,
+    running_known_count: usize,
+    managed_unknown_count: usize,
+    distinct_managed_image_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LabPortLeaseCounts {
+    configured_count: usize,
+    active_count: usize,
+    tcp_count: usize,
+    udp_count: usize,
 }
 
 impl Data {
@@ -74,6 +153,152 @@ impl HandyApplication {
             .lab_records
             .inspect(id)
             .map_err(lab_error)
+    }
+
+    pub fn inspect_lab_resources(&self, id: &str) -> Result<LabInspection, AppError> {
+        let data = self.data.lock().unwrap();
+        let recorded = data.lab_records.recorded_resources(id).map_err(lab_error)?;
+        let runtime = self.runtime.recorded_lab_entries(id);
+        let leases = self.port_allocator.recorded_for_lab(id);
+        let local = &data.definitions.local;
+        let mut service_ids = recorded.service_ids;
+        let mut counts = BTreeMap::new();
+        let mut reasons = BTreeMap::new();
+        let mut creation_pending = false;
+        for resource in recorded.manifest.resources.values() {
+            let state = match &resource.state {
+                ResourceState::CreationPending => {
+                    creation_pending = true;
+                    RecordedResourceState::CreationPending
+                }
+                ResourceState::Owned { identity } => {
+                    add_resource_service(&mut service_ids, id, identity);
+                    RecordedResourceState::Owned
+                }
+                ResourceState::Retained { identity, reason } => {
+                    if let Some(identity) = identity {
+                        add_resource_service(&mut service_ids, id, identity);
+                    }
+                    *reasons.entry(*reason).or_insert(0) += 1;
+                    RecordedResourceState::Retained
+                }
+                ResourceState::Removed => RecordedResourceState::Removed,
+            };
+            *counts
+                .entry((resource.kind, resource.lifetime, state))
+                .or_insert(0) += 1;
+        }
+        for activation in data
+            .activations
+            .values()
+            .filter(|entry| entry.lab_id == id && entry.owns())
+        {
+            service_ids.extend(activation.service_ids.iter().cloned());
+        }
+        for operation in data
+            .operations
+            .values()
+            .filter(|entry| entry.lab_id == id && Data::active_operation(entry))
+        {
+            service_ids.extend(operation.service_ids.iter().cloned());
+        }
+        service_ids.extend(runtime.iter().map(|entry| entry.command_id.clone()));
+        for encoded in leases.instance_ids {
+            add_instance_service(&mut service_ids, id, &encoded);
+        }
+        for (service_id, binding) in &local.containers {
+            if id == DEFAULT_LAB_ID || binding.connectivity_for(id).is_some() {
+                service_ids.insert(service_id.clone());
+            }
+        }
+        let mut configured_ports = recorded.configured_ports;
+        for (instance_id, settings) in &local.container_settings {
+            if let Ok(key) = parse_instance_id(instance_id) {
+                if key.lab_id() == id {
+                    service_ids.insert(key.command_id().into());
+                    configured_ports += usize::from(settings.settings.gateway.is_some());
+                }
+            }
+        }
+
+        let mut images = RecordedImageCounts {
+            configured_service_count: service_ids
+                .iter()
+                .filter(|service| local.containers.contains_key(*service))
+                .count(),
+            ..RecordedImageCounts::default()
+        };
+        let mut distinct_images = BTreeSet::new();
+        for entry in runtime.iter().filter(|entry| entry.managed) {
+            let Some(container) = &entry.container else {
+                continue;
+            };
+            if container.verified
+                && crate::execution_bindings::image_source::valid_sha256(&container.image_id)
+            {
+                images.managed_known_count += 1;
+                distinct_images.insert(&container.image_id);
+                images.running_known_count += usize::from(entry.status == ProcessStatus::Running);
+            } else {
+                images.managed_unknown_count += 1;
+            }
+        }
+        images.distinct_managed_image_count = distinct_images.len();
+        service_ids.retain(|service| {
+            crate::security::safe_routing_id(service)
+                && self.runtime.environment.redact(service) == *service
+        });
+        let retained_review_count = reasons.values().sum();
+        let active_leases = leases.tcp + leases.udp;
+        let status = if active_leases > 0
+            || data.lab_in_use(id)
+            || runtime.iter().any(|entry| {
+                entry.managed
+                    || entry.cleanup_pending
+                    || matches!(
+                        entry.status,
+                        ProcessStatus::Starting | ProcessStatus::Running | ProcessStatus::Stopping
+                    )
+            }) {
+            RecordedLabStatus::InUse
+        } else if retained_review_count > 0 || creation_pending {
+            RecordedLabStatus::NeedsReview
+        } else {
+            RecordedLabStatus::NoCurrentClaims
+        };
+
+        Ok(LabInspection {
+            lab: recorded.lab,
+            resources: LabResourceSummary {
+                source: "recordedLocalState",
+                live_verified: false,
+                manifest_revision: recorded.manifest.revision,
+                status,
+                service_ids_truncated: service_ids.len() > MAX_SUMMARY_SERVICES,
+                service_ids: service_ids.into_iter().take(MAX_SUMMARY_SERVICES).collect(),
+                counts: counts
+                    .into_iter()
+                    .map(|((kind, lifetime, state), count)| RecordedResourceCount {
+                        kind,
+                        lifetime,
+                        state,
+                        count,
+                    })
+                    .collect(),
+                retained_review_count,
+                retained_by_reason: reasons
+                    .into_iter()
+                    .map(|(reason, count)| RecordedRetentionCount { reason, count })
+                    .collect(),
+                images,
+                port_leases: LabPortLeaseCounts {
+                    configured_count: configured_ports,
+                    active_count: active_leases,
+                    tcp_count: leases.tcp,
+                    udp_count: leases.udp,
+                },
+            },
+        })
     }
 
     pub fn create_lab(&self, request: LabCreateRequest) -> Result<LabRecord, AppError> {
@@ -245,6 +470,29 @@ impl HandyApplication {
             lab_id: request.lab_id,
             outcomes,
         })
+    }
+}
+
+fn add_resource_service(
+    service_ids: &mut BTreeSet<String>,
+    lab_id: &str,
+    identity: &crate::lab_isolation::lab_resources::ExactResource,
+) {
+    if let Some(docker) = &identity.docker {
+        add_instance_service(service_ids, lab_id, &docker.instance_id);
+    }
+    if let Some(volume) = &identity.volume {
+        if volume.lab_id == lab_id {
+            service_ids.insert(volume.service_id.clone());
+        }
+    }
+}
+
+fn add_instance_service(service_ids: &mut BTreeSet<String>, lab_id: &str, instance_id: &str) {
+    if let Ok(key) = parse_instance_id(instance_id) {
+        if key.lab_id() == lab_id {
+            service_ids.insert(key.command_id().into());
+        }
     }
 }
 
@@ -1812,6 +2060,194 @@ mod configuration_tests {
                 assert_eq!(error.code, "LAB_RESOURCE_CONFLICT");
             }
         }
+        crate::core_tests::close_profile(app, &directory).await;
+    }
+}
+
+#[cfg(test)]
+mod resource_summary_tests {
+    use super::*;
+    use crate::ipc::{connect, LocalEndpoint};
+    use crate::lab_isolation::lab_resources::{
+        begin_creation, ResourceKind, ResourceLifetime, ResourceState, RetentionReason,
+    };
+    use crate::lab_isolation::port_leases::{PortRequest, Transport};
+    use rmcp::{model::CallToolRequestParams, ServiceExt};
+
+    #[tokio::test]
+    async fn lab_resource_inspection_is_opt_in_scoped_and_recorded_only() {
+        let directory = std::env::temp_dir().join(format!("hs-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&directory).unwrap();
+        let app = HandyApplication::open(directory.clone()).unwrap();
+        let lab = |name: &str| {
+            app.create_lab(LabCreateRequest {
+                name: name.into(),
+                expected_session_id: app.changes.session_id.clone(),
+                request_id: Uuid::new_v4().to_string(),
+            })
+            .unwrap()
+        };
+        let selected = lab("Selected fixture");
+        let neighbor = lab("Neighbor fixture");
+        let records = app.data.lock().unwrap().lab_records.clone();
+        let record = |lab: &LabRecord, kind, lifetime, private: &str| {
+            let revision = records.manifest(&lab.lab_id).unwrap().revision;
+            begin_creation(
+                &records,
+                &lab.lab_id,
+                revision,
+                kind,
+                lifetime,
+                private,
+                None,
+            )
+            .unwrap()
+        };
+        let retained = record(
+            &selected,
+            ResourceKind::DockerVolume,
+            ResourceLifetime::Durable,
+            "fixture-private-owner",
+        );
+        let revision = records.manifest(&selected.lab_id).unwrap().revision;
+        records
+            .mutate_manifest(&selected.lab_id, revision, |resources| {
+                resources.get_mut(&retained.id).unwrap().state = ResourceState::Retained {
+                    identity: None,
+                    reason: RetentionReason::MountsUnverified,
+                };
+                Ok(())
+            })
+            .unwrap();
+        record(
+            &neighbor,
+            ResourceKind::DockerNetwork,
+            ResourceLifetime::Disposable,
+            "fixture-neighbor-owner",
+        );
+        let lease = |lab: &LabRecord, service: &str| {
+            app.port_allocator
+                .reserve(
+                    &lab.lab_id,
+                    &InstanceKey::new(&lab.lab_id, service).encoded(),
+                    &PortRequest {
+                        name: "fixture-port".into(),
+                        address: "127.0.0.1".parse().unwrap(),
+                        port: 0,
+                        transport: Transport::Tcp,
+                    },
+                )
+                .unwrap()
+        };
+        let selected_lease = lease(&selected, "fixture-api");
+        let neighbor_lease = lease(&neighbor, "fixture-neighbor");
+        let lease_only = app.inspect_lab(DEFAULT_LAB_ID).unwrap();
+        let default_lease = lease(&lease_only, "fixture-lease-only");
+
+        let endpoint = LocalEndpoint::start(app.clone(), &directory).unwrap();
+        let status = endpoint.set_enabled(true).unwrap();
+        let client = ()
+            .serve(
+                connect(&PathBuf::from(status.connection_file))
+                    .await
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let inspect = |arguments: Value| {
+            CallToolRequestParams::new("handy_lab_inspect")
+                .with_arguments(arguments.as_object().unwrap().clone())
+        };
+        let identity = client
+            .call_tool(inspect(json!({"labId":selected.lab_id})))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(identity, serde_json::to_value(&selected).unwrap());
+
+        let before = std::fs::read(directory.join("labs-v1.json")).unwrap();
+        let response = client
+            .call_tool(inspect(json!({"labId":selected.lab_id,"resources":true})))
+            .await
+            .unwrap();
+        assert_eq!(response.is_error, Some(false), "{response:?}");
+        let mut data = response.structured_content.unwrap();
+        let resources = data.as_object_mut().unwrap().remove("resources").unwrap();
+        assert_eq!(data, identity);
+        assert_eq!(resources["source"], "recordedLocalState");
+        assert_eq!(resources["liveVerified"], false);
+        assert_eq!(resources["status"], "inUse");
+        assert_eq!(resources["manifestRevision"], revision + 1);
+        assert_eq!(
+            resources["counts"],
+            json!([{
+                "kind":"dockerVolume","lifetime":"durable","state":"retained","count":1
+            }])
+        );
+        assert_eq!(resources["retainedReviewCount"], 1);
+        assert_eq!(
+            resources["retainedByReason"],
+            json!([{"reason":"mountsUnverified","count":1}])
+        );
+        assert_eq!(resources["portLeases"]["activeCount"], 1);
+        assert_eq!(resources["portLeases"]["tcpCount"], 1);
+        assert_eq!(resources["serviceIds"], json!(["fixture-api"]));
+        assert_eq!(resources["images"]["runningKnownCount"], 0);
+        let payload = resources.to_string();
+        assert!(!payload.contains("fixture-private-owner"));
+        assert!(!payload.contains(&retained.id));
+        assert!(!payload.contains("fixture-neighbor"));
+        assert_eq!(
+            std::fs::read(directory.join("labs-v1.json")).unwrap(),
+            before
+        );
+
+        let lease_summary = client
+            .call_tool(inspect(json!({"labId":lease_only.lab_id,"resources":true})))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(lease_summary["resources"]["status"], "inUse");
+        assert_eq!(lease_summary["resources"]["portLeases"]["activeCount"], 1);
+        assert_eq!(
+            lease_summary["resources"]["serviceIds"],
+            json!(["fixture-lease-only"])
+        );
+        assert_eq!(lease_summary["resources"]["counts"], json!([]));
+        drop(selected_lease);
+        let retained_only = client
+            .call_tool(inspect(json!({"labId":selected.lab_id,"resources":true})))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(retained_only["resources"]["status"], "needsReview");
+        assert_eq!(retained_only["resources"]["portLeases"]["activeCount"], 0);
+        assert_eq!(retained_only["resources"]["retainedReviewCount"], 1);
+
+        let invalid = client
+            .call_tool(inspect(json!({"labId":selected.lab_id,"resources":"yes"})))
+            .await
+            .unwrap();
+        assert_eq!(invalid.is_error, Some(true));
+        let snapshot = client
+            .call_tool(
+                CallToolRequestParams::new("handy_lab_snapshot").with_arguments(
+                    json!({"labId":selected.lab_id,"resources":true})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.is_error, Some(true));
+
+        client.cancel().await.unwrap();
+        drop(endpoint);
+        drop((default_lease, neighbor_lease));
         crate::core_tests::close_profile(app, &directory).await;
     }
 }

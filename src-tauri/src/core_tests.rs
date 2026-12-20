@@ -469,6 +469,65 @@ async fn two_runs_of_the_same_recipe_have_independent_acquisitions_and_one_proce
     fixture.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn simultaneous_agents_acquire_one_service_generation_and_release_independently() {
+    let fixture = Fixture::new();
+    let ready = Arc::new(tokio::sync::Barrier::new(3));
+    let [first, second] = [Actor::agent(), Actor::agent()].map(|actor| {
+        let app = fixture.app.clone();
+        let ready = ready.clone();
+        let request = start_request(&app, command_target("db"));
+        tokio::spawn(async move {
+            ready.wait().await;
+            app.submit(request, actor).unwrap()
+        })
+    });
+    ready.wait().await;
+    let (first, second) = tokio::join!(first, second);
+    let first = finished(&fixture.app, &first.unwrap()).await;
+    let second = finished(&fixture.app, &second.unwrap()).await;
+
+    assert_eq!(first.state, "succeeded");
+    assert_eq!(second.state, "succeeded");
+    assert_ne!(first.request_id, second.request_id);
+    assert_ne!(first.actor.session_id, second.actor.session_id);
+    assert_ne!(first.activation_id, second.activation_id);
+    let generation = first.results[0].generation_id.as_deref().unwrap();
+    assert_eq!(second.results[0].generation_id.as_deref(), Some(generation));
+    wait_started(&fixture.directory, "db").await;
+    assert_eq!(
+        std::fs::read_to_string(fixture.directory.join("db.starts"))
+            .unwrap()
+            .matches("started")
+            .count(),
+        1
+    );
+
+    let first_release = release(
+        &fixture.app,
+        first.activation_id.as_deref().unwrap(),
+        first.actor.clone(),
+    )
+    .await;
+    assert_eq!(first_release.results[0].outcome, "retained");
+    let retained = fixture.app.runtime.entry("db");
+    assert_eq!(retained.generation_id.as_deref(), Some(generation));
+    assert_eq!(retained.status, ProcessStatus::Running);
+
+    let second_release = release(
+        &fixture.app,
+        second.activation_id.as_deref().unwrap(),
+        second.actor.clone(),
+    )
+    .await;
+    assert_eq!(second_release.results[0].outcome, "stopped");
+    assert_eq!(
+        fixture.app.runtime.entry("db").status,
+        ProcessStatus::Stopped
+    );
+    fixture.close().await;
+}
+
 fn legacy_snapshot(app: &HandyApplication) -> serde_json::Value {
     let snapshot = app.snapshot();
     let operations: BTreeMap<_, _> = snapshot
@@ -2862,6 +2921,14 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     };
     let original_api = observed(&key);
     let original_db = observed(&db);
+    let summary = serde_json::to_value(app.inspect_lab_resources(&lab.lab_id).unwrap()).unwrap();
+    assert_eq!(
+        summary["resources"]["images"],
+        json!({
+            "configuredServiceCount": 2, "managedKnownCount": 2, "runningKnownCount": 2,
+            "managedUnknownCount": 0, "distinctManagedImageCount": 1
+        })
+    );
     let docker_container = |id: &str| {
         let state: serde_json::Value =
             serde_json::from_slice(&std::fs::read(fake_config.join("state")).unwrap()).unwrap();
@@ -3018,6 +3085,10 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     // A failed background read invalidates the cache, not the exact held claim.
     app.runtime.fixture_pause_container_observation(&db, true);
     assert!(!app.runtime.entry_instance(&db).container.unwrap().verified);
+    let summary = serde_json::to_value(app.inspect_lab_resources(&lab.lab_id).unwrap()).unwrap();
+    assert_eq!(summary["resources"]["images"]["managedKnownCount"], 1);
+    assert_eq!(summary["resources"]["images"]["runningKnownCount"], 1);
+    assert_eq!(summary["resources"]["images"]["managedUnknownCount"], 1);
     let preview = app.preview_image_switch(pick(), Actor::desktop()).await;
     app.runtime.fixture_pause_container_observation(&db, false);
     let preview = preview.expect("the exact known database attachment can be freshly verified");

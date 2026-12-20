@@ -32,6 +32,14 @@ struct LabArgs {
     lab_id: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LabInspectionArgs {
+    lab_id: Option<String>,
+    #[serde(default)]
+    resources: bool,
+}
+
 const FRAME_BUDGET: usize = 16 * 1024 * 1024 - 4096;
 
 #[derive(Default)]
@@ -305,14 +313,21 @@ impl HandyMcp {
                     self.app.runtime.environment.project_agent(&mut result);
                     result
                 }
-                "handy_lab_inspect" | "handy_lab_snapshot" => {
+                "handy_lab_inspect" => {
+                    let options: LabInspectionArgs = typed_input(arguments)?;
+                    let id = options.lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID);
+                    let mut result = if options.resources {
+                        typed_result(self.app.inspect_lab_resources(id)?)?
+                    } else {
+                        typed_result(self.app.inspect_lab(id)?)?
+                    };
+                    self.app.runtime.environment.project_agent(&mut result);
+                    result
+                }
+                "handy_lab_snapshot" => {
                     let options: LabArgs = typed_input(arguments)?;
                     let id = options.lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID);
-                    let mut result = if name == "handy_lab_inspect" {
-                        typed_result(self.app.inspect_lab(id)?)?
-                    } else {
-                        typed_result(self.app.snapshot_lab(id)?)?
-                    };
+                    let mut result = typed_result(self.app.snapshot_lab(id)?)?;
                     self.app.runtime.environment.project_agent(&mut result);
                     result
                 }
@@ -746,6 +761,7 @@ pub fn tools() -> Vec<Tool> {
     services["properties"].as_object_mut().unwrap().extend(json!({
         "projectId":{"type":"string"}, "recipeId":{"type":"string"}, "serviceId":{"type":"string"},
         "status":{"type":"string"}, "health":{"type":"string"}, "managed":{"type":"boolean"},
+        "name":{"type":"string","minLength":1,"maxLength":256,"description":"Search redacted display names. Case-insensitive, up to 256 UTF-8 bytes."},
         "fields":{"type":"array","items":{"type":"string"}}
     }).as_object().unwrap().clone());
     let mut history = json!({"type":"object","properties":{
@@ -819,6 +835,7 @@ pub fn tools() -> Vec<Tool> {
         "requestId":{"type":"string","format":"uuid"}
     },"required":["previewId","expectedSessionId","requestId"],"additionalProperties":false});
     let lab = json!({"type":"object","properties":{"labId":{"type":"string"}},"additionalProperties":false});
+    let lab_inspection = json!({"type":"object","properties":{"labId":{"type":"string"},"resources":{"type":"boolean","default":false}},"additionalProperties":false});
     let lab_create = json!({"type":"object","properties":{
         "name":{"type":"string"},"requestId":{"type":"string","format":"uuid"},
         "expectedSessionId":{"type":"string","format":"uuid"}
@@ -906,7 +923,7 @@ pub fn tools() -> Vec<Tool> {
     [
         ("handy_lab_list", "List locally configured labs and their stable IDs.", empty.clone(), true),
         ("handy_lab_create", "Create isolated lab metadata without executing anything.", lab_create, false),
-        ("handy_lab_inspect", "Inspect one lab's stable identity and namespace.", lab.clone(), true),
+        ("handy_lab_inspect", "Inspect one lab’s stable identity and optionally summarize local records and current Handy claims without live engine inspection.", lab_inspection, true),
         ("handy_lab_snapshot", "Export a lab's desired references and observed version evidence without raw paths or authority.", lab, true),
         ("handy_lab_restore_preview", "Preview exact metadata changes against available local inputs. Never launches services.", lab_restore_preview, true),
         ("handy_lab_restore_apply", "Apply exact lab selections without starting anything. Requires Allow definition edits.", lab_restore_apply, false),
@@ -944,7 +961,7 @@ pub fn tools() -> Vec<Tool> {
         ("handy_snapshot", "Fresh authoritative state, activations and operations. Read after reconnect or an event gap. Shell text and secrets are withheld. Use compact for recent activity.", json!({"type":"object","properties":{"compact":{"type":"boolean"},"labId":{"type":"string"}},"additionalProperties":false}), true),
         ("handy_effective_config", "Inspect the current configuration and runtime. Inherited environment values and legacy shell text are withheld.", empty.clone(), true),
         ("handy_list_projects", "List saved projects from Handy's shared configuration. Use compact for paginated IDs and names.", list.clone(), true),
-        ("handy_list_services", "List the same service definitions and states shown in Handy. Opt into filters and pagination with compact.", services, true),
+        ("handy_list_services", "Find saved service IDs by display name and inspect their status in the selected lab. Compact results include a lifecycle discovery hint. Review a launch plan to assess compatibility before reuse.", services, true),
         ("handy_list_recipes", "List saved groups as recipes. This does not execute them. Use compact for paginated IDs and names.", list, true),
         ("handy_health", "Inspect lifecycle, ownership and health. Legacy status checks establish liveness; health is unknown without a readiness probe. Use compact to return counts.", json!({"type":"object","properties":{"compact":{"type":"boolean"},"labId":{"type":"string"}},"additionalProperties":false}), true),
         ("handy_integration_preview", "Review existing scoped versions, fixture resources, compatibility declarations and capacity for an explicit integration scenario.", json!({"type":"object","properties":{"purpose":{"enum":["baseline","migrated","rollback"]},"labId":{"type":"string"},"target":target.clone(),"components":{"type":"array"},"auxiliary":{"type":"array"},"observedHeadroom":{"type":"object"},"datasets":{"type":"array"},"networks":{"type":"array"},"sample":{"type":"object"}},"required":["purpose","labId","target","components","observedHeadroom","datasets","sample"],"additionalProperties":false}), true),

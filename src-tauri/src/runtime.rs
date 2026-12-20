@@ -459,6 +459,17 @@ impl RuntimeManager {
         (entries, self.changes.current())
     }
 
+    pub(crate) fn recorded_lab_entries(&self, lab_id: &str) -> Vec<RuntimeEntry> {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|(key, _)| key.lab_id() == lab_id)
+            .map(|(_, entry)| entry.clone())
+            .collect()
+    }
+
     pub fn log_snapshot(&self) -> Vec<LogEntry> {
         self.logs.lock().unwrap().entries.iter().cloned().collect()
     }

@@ -1,6 +1,6 @@
 //! Compact automation projections and filter-bound pagination.
 
-use crate::application::{validate_lab, AppError, HandyApplication, Snapshot};
+use crate::application::{service_name_filter, AppError, HandyApplication, ReuseFacts, Snapshot};
 use crate::instance::DEFAULT_LAB_ID;
 use crate::model::{TargetKind, TargetRef};
 use crate::receipt_store::{HistoryCursor, HistoryFilter};
@@ -59,6 +59,7 @@ struct ListRequest {
     project_id: Option<String>,
     recipe_id: Option<String>,
     service_id: Option<String>,
+    name: Option<String>,
     status: Option<String>,
     health: Option<String>,
     managed: Option<bool>,
@@ -77,6 +78,7 @@ const SERVICES: &[&str] = &[
     "projectId",
     "recipeId",
     "serviceId",
+    "name",
     "status",
     "health",
     "managed",
@@ -93,6 +95,8 @@ const FIELDS: &[&str] = &[
     "health",
     "managed",
     "ownership",
+    "labId",
+    "reuseAction",
 ];
 
 fn scope(arguments: &Value, tool: &str) -> u64 {
@@ -189,7 +193,17 @@ fn status(snapshot: &Snapshot) -> Value {
     )
 }
 
-fn services(snapshot: &Snapshot, request: &ListRequest) -> Result<Vec<Value>, AppError> {
+fn services(
+    snapshot: &Snapshot,
+    request: &ListRequest,
+    catalog: &BTreeMap<String, ReuseFacts>,
+    runtime: &RuntimeManager,
+) -> Result<Vec<Value>, AppError> {
+    let name_filter = request
+        .name
+        .as_deref()
+        .map(service_name_filter)
+        .transpose()?;
     if request.fields.as_ref().is_some_and(|fields| {
         fields.is_empty() || fields.iter().any(|field| !FIELDS.contains(&field.as_str()))
     }) {
@@ -245,6 +259,16 @@ fn services(snapshot: &Snapshot, request: &ListRequest) -> Result<Vec<Value>, Ap
         let Some(definition) = snapshot.config.commands.get(id) else {
             continue;
         };
+        let Some(facts) = catalog.get(id) else {
+            continue;
+        };
+        let public_name = runtime.environment.redact(&definition.name);
+        if name_filter
+            .as_ref()
+            .is_some_and(|query| !public_name.to_lowercase().contains(query))
+        {
+            continue;
+        }
         if project.is_some_and(|project| project != definition.project_id)
             || service.is_some_and(|service| service != id)
             || members
@@ -268,26 +292,20 @@ fn services(snapshot: &Snapshot, request: &ListRequest) -> Result<Vec<Value>, Ap
         {
             continue;
         }
-        let acquisitions = snapshot
-            .activations
-            .iter()
-            .filter(|activation| {
-                !matches!(activation.state.as_str(), "stopped" | "interrupted")
-                    && activation
-                        .current_instance_ids
-                        .as_ref()
-                        .is_some_and(|instances| instances.contains(&entry.instance_id))
-            })
-            .count();
         let mut item = json!({
-            "id": id, "commandId": id, "instanceId": entry.instance_id, "name": definition.name,
-            "projectId": definition.project_id, "status": state, "health": entry.health,
-            "managed": entry.managed, "ownership": {"managed":entry.managed,"acquisitions":acquisitions},
+            "id": id, "commandId": id, "instanceId": entry.instance_id, "name": public_name,
+            "labId": entry.lab_id, "projectId": definition.project_id,
+            "status": state, "health": entry.health, "managed": entry.managed,
+            "ownership": {"managed":entry.managed,"acquisitions":facts.ownership_count},
+            "reuseAction": facts.action,
         });
         item.as_object_mut().unwrap().retain(|field, _| {
             matches!(field.as_str(), "id" | "instanceId" | "commandId" | "status")
                 || request.fields.as_ref().map_or(
-                    matches!(field.as_str(), "name" | "health" | "ownership"),
+                    matches!(
+                        field.as_str(),
+                        "labId" | "name" | "health" | "ownership" | "reuseAction"
+                    ),
                     |fields| fields.contains(field),
                 )
         });
@@ -362,7 +380,11 @@ pub(super) fn read(
             "data":{"operations":page.operations,"nextCursor":next,"reset":session_reset || config_reset}
         }));
     }
-    let snapshot = app.compact_snapshot_for_lab(&lab)?;
+    let (snapshot, catalog) = if tool == "handy_list_services" {
+        app.service_discovery_for_lab(&lab)?
+    } else {
+        (app.compact_snapshot_for_lab(&lab)?, BTreeMap::new())
+    };
     if tool == "handy_health" {
         return Ok(status(&snapshot));
     }
@@ -393,7 +415,10 @@ pub(super) fn read(
                 .map(|entry| json!({"id":entry.id,"name":entry.name}))
                 .collect(),
         ),
-        "handy_list_services" => ("services", services(&snapshot, &request)?),
+        "handy_list_services" => (
+            "services",
+            services(&snapshot, &request, &catalog, &app.runtime)?,
+        ),
         "handy_list_activations" => (
             "activations",
             snapshot
@@ -674,4 +699,89 @@ pub(super) fn resource_reply(
     let mut result = json!({"sessionId": session, "data": payload});
     app.runtime.environment.project_agent(&mut result);
     Ok(result)
+}
+
+#[cfg(test)]
+mod reuse_discovery_tests {
+    use super::*;
+    use crate::lab_isolation::lab_records::LabCreateRequest;
+    use crate::model::{HandyCommand, Project};
+    use crate::security::Environment;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn empty_lab_discovers_saved_services_by_redacted_name_with_bounded_queries() {
+        let directory = std::env::temp_dir().join(format!("h-{}", Uuid::new_v4().simple()));
+        let env = Arc::new(Environment::from_values(BTreeMap::from([(
+            "HANDY_DISCOVERY_SECRET".into(),
+            "fixture-discovery-private-value".into(),
+        )])));
+        let app = HandyApplication::with_environment(directory.clone(), env).unwrap();
+        app.save_project(
+            Project {
+                id: "fixture-project".into(),
+                name: "Fixture project".into(),
+                base_dir: directory.to_string_lossy().into_owned(),
+                command_ids: Vec::new(),
+            },
+            vec![HandyCommand {
+                id: "saved-api".into(),
+                project_id: "fixture-project".into(),
+                name: "Saved API fixture-discovery-private-value".into(),
+                command: "must not execute".into(),
+                cwd: ".".into(),
+                stop_command: None,
+                status_command: None,
+            }],
+            app.snapshot().config_revision,
+        )
+        .unwrap();
+        let empty_lab = app
+            .create_lab(LabCreateRequest {
+                name: "Unused fixture lab".into(),
+                expected_session_id: app.changes.session_id.clone(),
+                request_id: Uuid::new_v4().to_string(),
+            })
+            .unwrap();
+
+        let list = |name: &str| {
+            read(
+                &app,
+                "handy_list_services",
+                json!({
+                    "labId": empty_lab.lab_id,
+                    "name": name,
+                }),
+            )
+        };
+        let response = list("  savED api  ").unwrap();
+        let rows = response["data"]["services"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "saved-api");
+        assert_eq!(
+            rows[0]["instanceId"],
+            crate::instance::InstanceKey::new(&empty_lab.lab_id, "saved-api").encoded()
+        );
+        assert_eq!(rows[0]["name"], "Saved API [redacted]");
+        assert_eq!(rows[0]["labId"], empty_lab.lab_id);
+        assert_eq!(rows[0]["status"], "stopped");
+        assert_eq!(rows[0]["reuseAction"], "previewStart");
+        assert_eq!(rows[0]["ownership"]["acquisitions"], 0);
+        assert!(
+            list("fixture-discovery-private-value").unwrap()["data"]["services"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            list(&"x".repeat(257)).unwrap_err().code,
+            "INVALID_ARGUMENTS"
+        );
+        assert_eq!(
+            list("newline\nquery").unwrap_err().code,
+            "INVALID_ARGUMENTS"
+        );
+        crate::core_tests::close_profile(app, &directory).await;
+    }
 }

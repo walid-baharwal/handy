@@ -461,6 +461,12 @@ def run(args):
                         "--request-id", str(uuid.uuid4()), "--wait")
         cli_activation = cli_start["data"]["activationId"]
         both = checkpoint("01-both-recipes", dict.fromkeys(services, "running"))
+        lab_resources = cli("labs", "inspect", "--lab", "default", "--resources")["data"]["resources"]
+        assert lab_resources["source"] == "recordedLocalState" and lab_resources["liveVerified"] is False
+        assert lab_resources["status"] == "inUse", lab_resources
+        assert set(ids.values()) <= set(lab_resources["serviceIds"]), lab_resources
+        assert lab_resources["serviceIdsTruncated"] is False
+        report["checks"].append("CLI lab inspection reported all owned services as recorded local state")
         owners = [activation for activation in both["activations"] if activation["state"] == "active"]
         assert len(owners) == 3 and {owner["actor"]["kind"] for owner in owners} >= {"ui", "mcp"}
         mcp_owners = [owner for owner in owners if owner["actor"]["kind"] == "mcp"]

@@ -81,7 +81,27 @@ impl BoundSocket {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct RecordedPortLeases {
+    pub instance_ids: std::collections::BTreeSet<String>,
+    pub tcp: usize,
+    pub udp: usize,
+}
+
 impl PortAllocator {
+    pub(crate) fn recorded_for_lab(&self, lab_id: &str) -> RecordedPortLeases {
+        let claims = self.claims.lock().unwrap();
+        let mut recorded = RecordedPortLeases::default();
+        for claim in claims.values().filter(|claim| claim.lab_id == lab_id) {
+            recorded.instance_ids.insert(claim.instance_id.clone());
+            match claim.transport {
+                Transport::Tcp => recorded.tcp += 1,
+                Transport::Udp => recorded.udp += 1,
+            }
+        }
+        recorded
+    }
+
     pub fn reserve(
         &self,
         lab_id: &str,

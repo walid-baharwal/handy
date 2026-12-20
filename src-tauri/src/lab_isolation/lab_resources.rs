@@ -9,7 +9,7 @@ use uuid::Uuid;
 const MAX_RESOURCES: usize = 1024;
 const CLEANUP_TTL: Duration = Duration::from_secs(120);
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ResourceKind {
     FixtureDirectory,
@@ -22,7 +22,7 @@ pub enum ResourceKind {
     TestPrefix,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ResourceLifetime {
     Disposable,
@@ -45,7 +45,7 @@ pub struct ExactResource {
     pub kind: ResourceKind,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RetentionReason {
     UnconfirmedCreation,
