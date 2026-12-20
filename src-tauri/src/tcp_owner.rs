@@ -1,6 +1,10 @@
 //! Exact Linux socket ownership verification for handed-off lab port leases.
 use std::net::SocketAddr;
 
+pub(crate) const LISTENER_PROOF_SUPPORTED: bool = cfg!(target_os = "linux");
+pub(crate) const LISTENER_PROOF_UNSUPPORTED_MESSAGE: &str =
+    "This platform cannot verify isolated lab listener ownership. Scoped TCP and HTTP readiness and dependency port forwarding require Linux.";
+
 #[derive(Clone, Debug)]
 pub(super) struct ProcessIdentity {
     pid: u32,

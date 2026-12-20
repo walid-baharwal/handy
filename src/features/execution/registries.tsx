@@ -70,6 +70,7 @@ export function RegistrySettings({
       tagPrefix: draft.source.tagPrefix?.trim() || undefined,
       pullRequestAnnotation: draft.source.pullRequestAnnotation?.trim() || undefined,
       tokenOrigin: draft.source.tokenOrigin?.trim() || undefined,
+      blobRedirectOrigin: draft.source.blobRedirectOrigin?.trim() || undefined,
     };
     setBusy(true);
     setError("");
@@ -132,8 +133,12 @@ export function RegistrySettings({
   function runDiscovery(event: React.FormEvent) {
     event.preventDefault();
     const pr = pullRequest.trim();
-    if (pr && (!Number.isSafeInteger(Number(pr)) || Number(pr) <= 0)) {
+    if (pr && (!/^[0-9]+$/.test(pr) || !Number.isSafeInteger(Number(pr)) || Number(pr) <= 0)) {
       setError("Use a positive pull request number.");
+      return;
+    }
+    if (pr && !sources.find((source) => source.id === sourceId)?.pullRequestAnnotation) {
+      setError("Configure the registry’s pull request annotation or search by commit or tag.");
       return;
     }
     if (!commit.trim() && !pr && !tag.trim()) {
@@ -168,6 +173,7 @@ export function RegistrySettings({
           {stale && (
             <p role="status">Configuration changed. Return to the source list before saving.</p>
           )}
+          <small>Discovery uses HTTPS and supports public registries with anonymous access.</small>
           <label>
             Source ID
             <input
@@ -207,6 +213,17 @@ export function RegistrySettings({
               value={draft.source.tokenOrigin ?? ""}
               onChange={(event) => update({ tokenOrigin: event.target.value })}
             />
+          </label>
+          <label>
+            Approved blob redirect HTTPS origin
+            <input
+              type="url"
+              value={draft.source.blobRedirectOrigin ?? ""}
+              onChange={(event) => update({ blobRedirectOrigin: event.target.value })}
+            />
+            <small>
+              Set this only if the registry serves image metadata from a separate HTTPS origin.
+            </small>
           </label>
           <div className="split-fields">
             <label>
@@ -307,6 +324,8 @@ export function RegistrySettings({
                     className="mono-input"
                     value={commit}
                     onChange={(event) => setCommit(event.target.value)}
+                    pattern="([0-9a-f]{40}|[0-9a-f]{64})"
+                    title="Full lowercase Git commit ID"
                   />
                 </label>
                 <label>
@@ -322,6 +341,7 @@ export function RegistrySettings({
                 Tag
                 <input value={tag} onChange={(event) => setTag(event.target.value)} />
               </label>
+              <small>Add a tag to an exact commit lookup when you know which tag to inspect.</small>
               <button type="submit" className="primary" disabled={busy || !sourceId}>
                 {busy ? "Looking up images…" : "Discover images"}
               </button>

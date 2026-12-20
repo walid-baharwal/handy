@@ -13,6 +13,11 @@ interface StoredReadiness {
 }
 
 const conditions: DependencyCondition[] = ["started", "ready", "completed"];
+const conditionLabels: Record<DependencyCondition, string> = {
+  started: "Started · launch acknowledged",
+  ready: "Ready · probe passed",
+  completed: "Completed · one-shot succeeded",
+};
 
 export function ReadinessSettings(props: {
   command: HandyCommand;
@@ -155,7 +160,7 @@ function ReadinessForm({
                     <option value="">No dependency</option>
                     {conditions.map((condition) => (
                       <option key={condition} value={condition}>
-                        {condition}
+                        {conditionLabels[condition]}
                       </option>
                     ))}
                   </select>
@@ -171,6 +176,11 @@ function ReadinessForm({
           >
             One-shot task · {policy.oneShot ? "On" : "Off"}
           </button>
+          {policy.oneShot && (
+            <small>
+              A one-shot task must exit successfully before a Completed dependency can proceed.
+            </small>
+          )}
           <label>
             Readiness probe
             <select
@@ -184,6 +194,19 @@ function ReadinessForm({
               <option value="remote">Remote endpoint observation</option>
             </select>
           </label>
+          {policy.probe?.kind === "tcp" && (
+            <small>
+              In an isolated lab, declare the service’s TCP port in Bindings under Lab process
+              resources. If exactly one TCP port is allocated, Handy can use it even when the
+              assigned port differs from the configured probe port.
+            </small>
+          )}
+          {(policy.probe?.kind === "http" || policy.probe?.kind === "remote") &&
+            endpoints.length === 0 && (
+              <small>
+                Approve an endpoint under Remote dependencies before selecting this probe.
+              </small>
+            )}
           {policy.probe?.kind === "tcp" && (
             <div className="split-fields">
               <label>
@@ -249,7 +272,7 @@ function ReadinessForm({
                     required
                     type="number"
                     min="1"
-                    max="300000"
+                    max={key === "deadlineMs" ? 300000 : policy.timing.deadlineMs || 300000}
                     value={policy.timing[key] || ""}
                     onChange={(event) =>
                       setPolicy({

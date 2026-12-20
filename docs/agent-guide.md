@@ -121,7 +121,32 @@ handy endpoints observe --endpoint ENDPOINT_ID --json
 
 Endpoint observation sends a bounded HEAD request to the approved scheme, host, port and path. The result contains the status code and timing. Redirects, credentials and response bodies stay outside the observation.
 
-Use `handy images build preview --file BUILD_INPUT.json --json` to review an exact local build. The input identifies the lab, service, approved worktree binding and current session, plus the exact commit and bounded offline recipe. The output includes the recipe and archive digests, platform and resource limits. Review the exact inputs and approve the build separately in the desktop.
+### Review a committed offline image build
+
+Use `handy images build preview --file BUILD_INPUT.json --json` or pass the JSON through `--stdin`. Use the exact lab, service, approved worktree binding and current session. The worktree must be clean at the full lowercase commit ID. Use paths relative to the commit for `context` and relative to that context for `dockerfile`. The configured Git must support `git archive --mtime`.
+
+For a disposable fixture, commit a `Dockerfile` containing `FROM scratch` and `COPY fixture.txt /fixture.txt`, together with the fixture file. The request fields are:
+
+```json
+{
+  "labId": "LAB_ID",
+  "serviceId": "SERVICE_ID",
+  "bindingId": "BINDING_ID",
+  "expectedSessionId": "CURRENT_SESSION_UUID",
+  "recipe": {
+    "commit": "FULL_LOWERCASE_COMMIT_ID",
+    "context": ".",
+    "dockerfile": "Dockerfile",
+    "platform": "linux/amd64",
+    "network": "none",
+    "memoryBytes": 134217728,
+    "cpuCount": 1,
+    "useCache": false
+  }
+}
+```
+
+Every stage starts from `scratch`. Stage references in `COPY --from` point to earlier stages. Leave credential references out, keep arguments public, and use the approved local Docker engine with classic builder support. The agent preview reports the recipe and archive digests, Linux platform, limits and argument names. Open the build editor in the desktop, create a preview from those same inputs, and compare its recipe and archive digests before approving and running it. Check the returned operation before repeating an unconfirmed build.
 
 ## Transfer a portable recipe
 

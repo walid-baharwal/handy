@@ -461,7 +461,7 @@ export function VersionPicker({
                     candidate.pullRequest && `PR #${candidate.pullRequest}`,
                     candidate.commit,
                     candidate.tag,
-                    new Date(candidate.recordedAt).toLocaleDateString(),
+                    candidate.recordedAt > 0 && new Date(candidate.recordedAt).toLocaleDateString(),
                   ]
                     .filter(Boolean)
                     .join(" · ")}

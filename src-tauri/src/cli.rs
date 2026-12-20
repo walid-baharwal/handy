@@ -960,7 +960,7 @@ fn command_help(name: &str) -> Option<&'static str> {
         "restart" => "Usage: handy restart --instance ID [--preview ID] [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]",
         "switch" => "Usage: handy switch --instance ID --binding ID --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]",
         "labs" => "Usage: handy labs list | inspect [--lab ID] | snapshot [--lab ID] [--json]\n       handy labs create --name NAME --session ID --request-id UUID\n       handy labs restore preview (--file PATH | --stdin)\n       handy labs restore apply --lab ID --preview UUID --session ID",
-        "images" => "Usage: handy images list|refresh --service ID [--lab ID] [--source ID] [--pr N] [--commit SHA] [--limit N] [--cursor CURSOR] [--json]\n       handy images preview --service ID [--lab ID] (--candidate ID | --restore) [--session ID] [--allow-pull] [--json]\n       handy images switch|restore --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]\nUse images discover --service ID --source ID [--lab ID] [--commit SHA] [--pr N] [--tag TAG] [--after-tag TAG] to query an approved publication source. Use images build preview (--file JSON | --stdin) to preview an exact local build for approval in the desktop. Run images refresh explicitly to update the local catalog. Image pulls require a preview with --allow-pull.",
+        "images" => "Usage: handy images list|refresh --service ID [--lab ID] [--source ID] [--pr N] [--commit SHA] [--limit N] [--cursor CURSOR] [--json]\n       handy images preview --service ID [--lab ID] (--candidate ID | --restore) [--session ID] [--allow-pull] [--json]\n       handy images switch|restore --preview ID [--session ID --request-id UUID] [--wait [--timeout DURATION]] [--json]\nUse images discover --service ID --source ID [--lab ID] [--commit SHA] [--pr N] [--tag TAG] [--after-tag TAG] to query an approved publication source. Use images build preview (--file JSON | --stdin) to review an exact, credential-free local build. Supply the current session and a full lowercase commit ID from an approved clean worktree. Each Dockerfile stage must use FROM scratch. Approve and run from the desktop. Run images refresh explicitly to update the local catalog. Image pulls require a preview with --allow-pull.",
         "integration" => "Usage: handy integration preview (--file PATH | --stdin) [--json]\nReview scoped deployment evidence, fixture data and host capacity.",
         "endpoints" => "Usage: handy endpoints list [--json]\n       handy endpoints inspect|observe --endpoint ID [--json]\nObservation sends a bounded HEAD request to a desktop-approved endpoint.",
         "mcp" => "Usage: handy mcp [--connection PATH]\nConnect an MCP client over standard input and output.",
@@ -1150,6 +1150,7 @@ impl Failure {
             | "EXECUTION_UNAPPROVED"
             | "DOCKER_UNAVAILABLE"
             | "ENDPOINT_UNAVAILABLE"
+            | "LAB_PORT_PROOF_UNSUPPORTED"
             | "ENDPOINT_REDIRECT"
             | "REGISTRY_UNAVAILABLE"
             | "REGISTRY_ACCESS_DENIED"
@@ -1171,6 +1172,7 @@ impl Failure {
             | "NOT_FOUND"
             | "AMBIGUOUS_BINDING"
             | "BINDING_UNRESOLVED"
+            | "LAB_TCP_PROBE_UNBOUND"
             | "BINDING_CHANGED"
             | "BINDING_NOT_FOUND"
             | "INSTANCE_NOT_OWNED"
@@ -1178,6 +1180,8 @@ impl Failure {
             | "INSTANCE_SHARED"
             | "IMAGE_UNAVAILABLE"
             | "IMAGE_PREVIEW_CHANGED"
+            | "IMAGE_ALREADY_SELECTED"
+            | "COMPOSE_PLATFORM_CONFLICT"
             | "PORTABLE_REUSE_CONFLICT"
             | "PORTABLE_IMPORT_CONFLICT"
             | "CONTAINER_BINDING_REQUIRED"

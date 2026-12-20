@@ -2633,6 +2633,7 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
         fixture.directory.join("compose.json"),
         serde_json::to_vec(&json!({
             "services": {
+                "api": {"image": OLD, "network_mode": "none"},
                 "db": {"image": OLD, "network_mode": "none"},
                 "neighbor": {"image": NEW, "network_mode": "none"}
             }
@@ -2650,21 +2651,30 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
         evidence: ImageEvidence::InspectedLocalImage,
         artifact: Some(image(NEW)),
     };
+    let wrong_platform = ImageCandidateRecord {
+        candidate_id: "arm-api".into(),
+        artifact: Some(ImageArtifactRef::Local {
+            image_id: NEW.into(),
+            platform: "linux/arm64".into(),
+            exact_build: None,
+        }),
+        ..candidate.clone()
+    };
     for service in ["api", "db"] {
         app.save_container_binding(
             service,
             Some(ContainerBinding {
-                compose: (service == "db").then(|| crate::application::ComposeSourceBinding {
+                compose: Some(crate::application::ComposeSourceBinding {
                     worktree_binding_id: "compose-fixture".into(),
                     compose_path: PathBuf::from("compose.json"),
-                    service_id: "db".into(),
+                    service_id: service.into(),
                 }),
                 docker_executable: fake_docker.clone(),
                 docker_config: fake_config.clone(),
                 docker_context: "fixture".into(),
                 artifact: image(OLD),
                 candidates: if service == "api" {
-                    vec![candidate.clone()]
+                    vec![candidate.clone(), wrong_platform.clone()]
                 } else {
                     Vec::new()
                 },
@@ -2728,7 +2738,30 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
                 && identity.docker.as_ref().and_then(|docker| docker.compose_service.as_deref()) == Some("db"))
     }));
 
+    let compose_project = |lab_id: &str, runtime_id: &str| {
+        use crate::lab_isolation::lab_resources::ResourceState;
+        app.lab_resource_manifest(lab_id)
+            .unwrap()
+            .resources
+            .into_values()
+            .find_map(|resource| match resource.state {
+                ResourceState::Owned { identity } if identity.backend_id == runtime_id => {
+                    identity.docker.and_then(|docker| {
+                        (docker.compose_service.as_deref() == Some("api"))
+                            .then_some(docker.compose_project)
+                            .flatten()
+                    })
+                }
+                _ => None,
+            })
+            .expect("the selected service has a verified Compose project")
+    };
     let original_neighbor = observed(&neighbor);
+    let original_project = compose_project(&lab.lab_id, &original_api.1);
+    assert_ne!(
+        original_project,
+        compose_project(&neighbor_lab.lab_id, &original_neighbor.1)
+    );
     let saved = app.snapshot_lab(&lab.lab_id).unwrap();
     let scope = ImageCatalogScope {
         lab_id: lab.lab_id.clone(),
@@ -2766,6 +2799,18 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
         "succeeded"
     );
     assert_eq!(observed(&key), original_api);
+    let incompatible = app
+        .preview_image_switch(
+            ImagePreviewRequest {
+                candidate_id: Some("arm-api".into()),
+                ..pick()
+            },
+            Actor::desktop(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(incompatible.code, "COMPOSE_PLATFORM_CONFLICT");
+    assert_eq!(observed(&key), original_api);
 
     let preview = app
         .preview_image_switch(pick(), Actor::desktop())
@@ -2786,6 +2831,16 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
     let replacement = observed(&key);
     assert_ne!(replacement.0, original_api.0);
     assert_eq!(replacement.2, NEW);
+    assert_eq!(
+        compose_project(&lab.lab_id, &replacement.1),
+        original_project
+    );
+    let redundant = app
+        .preview_image_switch(pick(), Actor::desktop())
+        .await
+        .unwrap_err();
+    assert_eq!(redundant.code, "IMAGE_ALREADY_SELECTED");
+    assert_eq!(observed(&key), replacement);
     let switched_snapshot = app.snapshot_lab(&lab.lab_id).unwrap();
     assert!(
         matches!(&switched_snapshot.services["api"].desired, VersionReference::LocalImage { image_id, .. } if image_id == NEW)
@@ -2816,7 +2871,12 @@ async fn non_default_lab_switch_keeps_its_neighbor_and_metadata_restore_reselect
         )
         .unwrap();
     assert_eq!(finished(app, &restored).await.state, "succeeded");
-    assert_eq!(observed(&key).2, OLD);
+    let restored_api = observed(&key);
+    assert_eq!(restored_api.2, OLD);
+    assert_eq!(
+        compose_project(&lab.lab_id, &restored_api.1),
+        original_project
+    );
     assert_eq!(observed(&db), original_db);
 
     let preview = app

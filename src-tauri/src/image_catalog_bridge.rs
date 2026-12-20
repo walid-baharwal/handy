@@ -285,7 +285,7 @@ fn compose_plan(
         .root
         .canonicalize()
         .map_err(|_| compose_error(ComposeError::PathNotApproved))?;
-    if !canonical.starts_with(approved) {
+    if canonical != worktree.root || !canonical.starts_with(approved) {
         return Err(compose_error(ComposeError::PathNotApproved));
     }
     let platform = binding.artifact.project().platform;
@@ -336,6 +336,19 @@ fn compose_plan(
         ));
     }
     Ok(Some(plan))
+}
+
+fn validate_compose_candidate(
+    compose: Option<&ComposePlan>,
+    artifact: &ImageArtifactRef,
+) -> Result<(), AppError> {
+    if compose.is_some_and(|plan| plan.platform() != artifact.project().platform) {
+        return Err(AppError::new(
+            "COMPOSE_PLATFORM_CONFLICT",
+            "The candidate must match the approved Compose service platform",
+        ));
+    }
+    Ok(())
 }
 
 fn configured_candidate(artifact: &ImageArtifactRef) -> ImageCandidateRecord {
@@ -535,20 +548,19 @@ impl HandyApplication {
             self.sole_binding_owner(&data, &key)?;
             self.require_verified_image_instance(&key)?;
             cache_catalog_configuration(&data, &request.scope, &binding)?;
+            let current = versions(&data, &request.scope);
             let artifact = data
                 .image_operations
                 .catalog
-                .candidate_artifact(&request, &versions(&data, &request.scope))
+                .candidate_artifact(&request, &current)
                 .map_err(image_error)?;
-            if compose
-                .as_ref()
-                .is_some_and(|plan| plan.platform() != artifact.project().platform)
-            {
+            if current.current.as_ref() == Some(&artifact) {
                 return Err(AppError::new(
-                    "COMPOSE_PLATFORM_CONFLICT",
-                    "The candidate must match the approved Compose service platform",
+                    "IMAGE_ALREADY_SELECTED",
+                    "This exact image is already selected for the instance",
                 ));
             }
+            validate_compose_candidate(compose.as_ref(), &artifact)?;
             (binding, artifact)
         };
         let engine = self.local_container_engine(&binding).await?;
@@ -564,12 +576,13 @@ impl HandyApplication {
         let scope = request.scope.clone();
         let owners = [owner];
         let versions = versions(&data, &scope);
-        if data
-            .image_operations
-            .catalog
-            .candidate_artifact(&request, &versions)
-            .map_err(image_error)?
-            != artifact
+        if versions.current.as_ref() == Some(&artifact)
+            || data
+                .image_operations
+                .catalog
+                .candidate_artifact(&request, &versions)
+                .map_err(image_error)?
+                != artifact
         {
             return Err(image_error(ImageCatalogError::StalePreview));
         }
@@ -755,6 +768,7 @@ impl HandyApplication {
         pull: bool,
     ) -> Result<(Arc<LocalDockerImages>, PreparedImage), AppError> {
         let compose = compose_plan(&self.data.lock().unwrap(), scope, binding)?;
+        validate_compose_candidate(compose.as_ref(), artifact)?;
         let engine = self.local_container_engine(binding).await?;
         let observed = observe_image(&engine, artifact).await?;
         let cache = SelectorCache::new(&observed);
@@ -1407,27 +1421,80 @@ struct BuildOperationInputs {
 }
 
 fn build_error(error: LocalBuildError) -> AppError {
+    use crate::execution_bindings::{docker_images::DockerReadError, worktree::WorktreeError};
     use LocalBuildError::*;
     let (code, message) = match error {
-        InvalidRecipe | UnsupportedDockerfile | UnsupportedCredentials => (
+        InvalidRecipe => (
             "BUILD_RECIPE_UNSUPPORTED",
-            "Use a bounded, credential-free offline build with an approved scratch-only Dockerfile",
+            "Use a full lowercase commit ID, relative context and Dockerfile paths, a Linux platform, 1–16 CPUs, and 16 MiB–4 GiB of memory. Supply only bounded public arguments.",
         ),
-        UnapprovedSource | Worktree(_) | ArchiveUnavailable | SourceChanged => (
+        UnsupportedDockerfile => (
+            "BUILD_RECIPE_UNSUPPORTED",
+            "Use FROM scratch for every stage. COPY may use archived files or an earlier build stage. Remove external images, parser directives and flags other than COPY --from.",
+        ),
+        UnsupportedCredentials => (
+            "BUILD_RECIPE_UNSUPPORTED",
+            "This offline build accepts public arguments only. Remove credentialRefs and keep credentials out of build arguments.",
+        ),
+        UnapprovedSource => (
             "BUILD_SOURCE_UNVERIFIED",
-            "Select an approved clean worktree at the exact commit",
+            "Choose an approved worktree and Git executable for this service.",
+        ),
+        Worktree(WorktreeError::DirtyWorktree) => (
+            "BUILD_SOURCE_UNVERIFIED",
+            "Choose a clean worktree. Commit or remove local changes in the approved source before previewing.",
+        ),
+        Worktree(WorktreeError::GitTimeout) | ArchiveTimedOut => (
+            "BUILD_SOURCE_UNVERIFIED",
+            "Reading the approved Git worktree or its commit archive timed out. Retry when the repository is responsive.",
+        ),
+        Worktree(WorktreeError::UnsupportedGitFilter | WorktreeError::UnsupportedSubmodule) => (
+            "BUILD_SOURCE_UNVERIFIED",
+            "Choose an approved source without Git filters or submodules.",
+        ),
+        Worktree(_) => (
+            "BUILD_SOURCE_UNVERIFIED",
+            "Verify that the approved Git executable can read the worktree and that its HEAD is the exact requested commit.",
+        ),
+        ArchiveUnavailable => (
+            "BUILD_SOURCE_UNVERIFIED",
+            "Git could not archive the selected commit context. Verify that the context exists at the exact commit and that the configured Git supports git archive --mtime.",
+        ),
+        SourceChanged => (
+            "BUILD_SOURCE_UNVERIFIED",
+            "The local source or archived bytes changed after review. Create and approve a fresh preview.",
         ),
         ApprovalExpired | ApprovalChanged => (
             "BUILD_APPROVAL_REQUIRED",
-            "Approve a fresh preview in the desktop settings",
+            "Approve a fresh preview in the desktop settings.",
         ),
-        ArchiveTooLarge | InvalidArchive => (
+        ArchiveTooLarge => (
             "BUILD_ARCHIVE_INVALID",
-            "The approved commit cannot be packaged within the build limits",
+            "The commit archive exceeds 64 MiB. Choose a smaller context.",
         ),
-        PrivateStorageUnavailable | BuildOutcomeUnconfirmed(_) | ImageUnverified => (
+        InvalidArchive => (
+            "BUILD_ARCHIVE_INVALID",
+            "Choose an archive with regular files and directories and a UTF-8 Dockerfile up to 64 KiB at the specified context-relative path.",
+        ),
+        PrivateStorageUnavailable => (
             "BUILD_FAILED",
-            "The local engine did not return a verified immutable build image",
+            "Handy could not create private build storage. Check free space and write access in the local profile before approving a new build.",
+        ),
+        BuildOutcomeUnconfirmed(DockerReadError::Timeout) => (
+            "BUILD_FAILED",
+            "Docker did not confirm the build within five minutes. Check the original operation and local engine before submitting another build.",
+        ),
+        BuildOutcomeUnconfirmed(DockerReadError::OutputLimit) => (
+            "BUILD_FAILED",
+            "Docker exceeded the output limit before Handy could confirm the build. Check the original operation and local engine before submitting another build.",
+        ),
+        BuildOutcomeUnconfirmed(_) => (
+            "BUILD_FAILED",
+            "Docker did not confirm a successful offline build. Verify that the approved local engine supports the isolated classic builder and inspect local engine diagnostics.",
+        ),
+        ImageUnverified => (
+            "BUILD_FAILED",
+            "Docker did not return a verifiable immutable image ID for the requested platform. Check the local engine before approving a new build.",
         ),
     };
     AppError::new(code, message)
@@ -1517,8 +1584,7 @@ impl HandyApplication {
         Ok(result)
     }
 
-    /// Desktop-only authorization. The automation endpoint can preview and
-    /// apply an authorized input, but it never grants build approval.
+    /// The desktop approves and submits builds. Automation can create reviews.
     pub fn approve_image_build(&self, request: ImageBuildApprovalRequest) -> Result<(), AppError> {
         if request.expected_session_id != self.changes.session_id {
             return Err(image_error(ImageCatalogError::SessionChanged));

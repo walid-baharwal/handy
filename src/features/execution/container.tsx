@@ -212,6 +212,11 @@ function ContainerForm({
         </label>
         {compose && (
           <>
+            <small>
+              Use a self-contained Compose JSON file. The selected service needs
+              <code> network_mode: none</code> and an immutable image. Set dependencies in
+              Readiness. Compose port and volume mappings are unsupported.
+            </small>
             <label>
               Approved worktree
               <select
@@ -233,6 +238,7 @@ function ContainerForm({
                 required
                 value={composePath}
                 onChange={(event) => setComposePath(event.target.value)}
+                placeholder="deploy/compose.json"
               />
             </label>
             <label>
