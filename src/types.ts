@@ -65,6 +65,7 @@ interface InstanceIdentity {
 }
 
 export interface RuntimeEntry extends InstanceIdentity {
+  statusUnknown?: boolean;
   commandId: string;
   status: ProcessStatus;
   managed: boolean;
@@ -92,6 +93,7 @@ export interface LogEntry extends InstanceIdentity {
 }
 
 export interface CompactSnapshot {
+  reuseFacts?: Record<string, { action: string; ownershipCount: number }>;
   sessionId: string;
   revision: number;
   configRevision: number;

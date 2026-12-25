@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Modal } from "../../components/ui";
+import { Modal, CancelButton } from "../../components/ui";
 import { formatError } from "../../lib/runtime";
 import type { Config, ExecutionBinding } from "../../types";
 import type { ReadinessPolicy } from "../readiness/types";
@@ -155,6 +155,8 @@ function LabProcessForm({
 
   return (
     <Modal
+      dirty={JSON.stringify(binding) !== JSON.stringify(settings.binding ?? emptyBinding)}
+      busy={busy}
       title="Lab process resources"
       subtitle={`${serviceName} · Lab ${labId}`}
       onClose={() => {
@@ -399,9 +401,7 @@ function LabProcessForm({
           </div>
         ))}
         <div className="modal-actions">
-          <button type="button" onClick={onClose} disabled={busy}>
-            Back to bindings
-          </button>
+          <CancelButton label="Back to bindings" disabled={busy} />
           <button
             className="primary"
             type="submit"

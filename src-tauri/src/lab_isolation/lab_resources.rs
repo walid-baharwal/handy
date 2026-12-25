@@ -126,6 +126,13 @@ impl LabManifest {
     }
 }
 
+/// Stable across generations. Keep the service scope private even before
+/// Docker returns a container ID and labels can be verified.
+pub(crate) fn container_slot(key: &crate::instance::InstanceKey) -> String {
+    use sha2::{Digest, Sha256};
+    format!("container-{:x}", Sha256::digest(key.encoded()))
+}
+
 pub fn begin_creation(
     records: &LabRecords,
     lab_id: &str,
@@ -149,6 +156,21 @@ pub fn begin_creation(
         state: ResourceState::CreationPending,
     };
     records.mutate_manifest(lab_id, revision, |resources| {
+        if logical_slot.is_some()
+            && matches!(
+                kind,
+                ResourceKind::DockerContainer | ResourceKind::ComposeService
+            )
+        {
+            resources.retain(|_, old| {
+                !(old.logical_slot.as_deref() == logical_slot
+                    && matches!(
+                        old.kind,
+                        ResourceKind::DockerContainer | ResourceKind::ComposeService
+                    )
+                    && old.state == ResourceState::Removed)
+            });
+        }
         if resources.len() >= MAX_RESOURCES || resources.contains_key(&record.id) {
             return Err(LabError::Capacity);
         }
@@ -177,8 +199,15 @@ pub fn finish_creation(
         let resource = resources
             .get_mut(resource_id)
             .ok_or(LabError::ManifestConflict)?;
-        if resource.state != ResourceState::CreationPending {
-            return Err(LabError::ManifestConflict);
+        // A Docker ID is checkpointed before any asynchronous inspection.
+        // Promote only the very same claim once all checks succeed.
+        match &resource.state {
+            ResourceState::CreationPending => {}
+            ResourceState::Retained {
+                identity: Some(prior),
+                reason: RetentionReason::UnconfirmedCreation,
+            } if observed.as_ref() == Some(prior) && prior.docker.is_some() => {}
+            _ => return Err(LabError::ManifestConflict),
         }
         resource.state = match observed {
             Some(identity) if exact_matches(lab_id, resource, &identity) => {
@@ -234,16 +263,25 @@ pub fn retain_mounts_unverified(
     lab_id: &str,
     revision: u64,
     resource_id: &str,
-    observed: ExactResource,
 ) -> Result<(), LabError> {
-    retain_creation(
-        records,
-        lab_id,
-        revision,
-        resource_id,
-        Some(observed),
-        RetentionReason::MountsUnverified,
-    )
+    records.mutate_manifest(lab_id, revision, |resources| {
+        let row = resources
+            .get_mut(resource_id)
+            .ok_or(LabError::ManifestConflict)?;
+        let identity = match &row.state {
+            ResourceState::Owned { identity }
+            | ResourceState::Retained {
+                identity: Some(identity),
+                ..
+            } if identity.docker.is_some() => identity.clone(),
+            _ => return Err(LabError::ManifestConflict),
+        };
+        row.state = ResourceState::Retained {
+            identity: Some(identity),
+            reason: RetentionReason::MountsUnverified,
+        };
+        Ok(())
+    })
 }
 
 fn retain_creation(

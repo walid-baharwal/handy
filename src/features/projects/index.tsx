@@ -1,18 +1,11 @@
-import { Fragment, useLayoutEffect, useRef, useState } from "react";
+import { formatError } from "../../lib/runtime";
+import { useLayoutEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api } from "../../api";
-import { Empty, Glyph, Modal, PageHeader, Status } from "../../components/ui";
-import {
-  aggregateStatus,
-  canStop,
-  DEFAULT_LAB_ID,
-  scopedRuntimeEntry,
-  hasDesktopActivation,
-  isLive,
-  type CommonViewProps,
-} from "../../lib/runtime";
+import { Empty, Glyph, CancelButton, Modal, PageHeader } from "../../components/ui";
+import { Workspace, type WorkspaceProps, type ServiceActions } from "../workspace";
 import type { CommandSuggestion, Config, HandyCommand, Project } from "../../types";
-import { commandSummary, StructuredCommandFields } from "../definitions/process";
+import { StructuredCommandFields } from "../definitions/process";
 import {
   DefinitionReview,
   EditConflict,
@@ -20,27 +13,18 @@ import {
   type DefinitionEditorProps,
 } from "../definitions/review";
 
-import "./service-table.css";
-
 export function ProjectsView(
-  props: CommonViewProps & {
-    onAdd: () => void;
-    onEdit: (project: Project) => void;
-    onDelete: (project: Project) => void;
-    onExport: (project: Project) => void;
-    onLogs: (id: string) => void;
-    pendingTrust: ReadonlySet<string>;
-    unresolvedServices: ReadonlySet<string>;
-    onPortableBindings: (id: string) => void;
-    onReviewTrust: (id: string) => void;
-    onBindings: (id: string) => void;
-    onVersions: (id: string) => void;
-    onReadiness: (id: string) => void;
-  },
+  props: WorkspaceProps &
+    ServiceActions & {
+      onAdd: () => void;
+      onEdit: (project: Project) => void;
+      onDelete: (project: Project) => void;
+      onExport: (project: Project) => void;
+    },
 ) {
   const projects = Object.values(props.config.projects);
   return (
-    <section className="page">
+    <section className="page workspace-page">
       <PageHeader
         eyebrow="Control room / local stacks"
         title="What are we running?"
@@ -54,225 +38,30 @@ export function ProjectsView(
       {projects.length === 0 ? (
         <Empty
           title="Make your first stack"
-          text="Pick a project folder. Handy will surface scripts for you to review—then you decide what to run."
+          text="Select a folder and review its services. Run one, open Logs to check output, then use Stop to release your run."
           action={props.onAdd}
         />
       ) : (
-        <div className="table-shell service-table-shell">
-          <table className="control-table service-table">
-            <colgroup>
-              <col className="service-label-column" />
-              <col className="service-state-column" />
-              <col />
-            </colgroup>
-            <thead>
-              <tr>
-                <th scope="col">Stack / service</th>
-                <th scope="col">State</th>
-                <th scope="col">Controls</th>
-              </tr>
-            </thead>
-            <tbody>
-              {projects.map((project, index) => {
-                const commands = project.commandIds
-                  .map((id) => props.config.commands[id])
-                  .filter(Boolean);
-                const state = aggregateStatus(
-                  commands.map(
-                    (command) => scopedRuntimeEntry(props.runtime, props.labId, command.id)?.status,
-                  ),
-                );
-                const canStopStack = commands.some((command) => {
-                  const entry = scopedRuntimeEntry(props.runtime, props.labId, command.id);
-                  return canStop(
-                    entry?.status,
-                    command.stopCommand,
-                    entry?.managed,
-                    entry?.cleanupPending,
-                  );
-                });
-                const owned = hasDesktopActivation(
-                  { kind: "project", id: project.id },
-                  props.activations,
-                  props.labId,
-                );
-                return (
-                  <Fragment key={project.id}>
-                    <tr className={`table-parent-row tone-${index % 4}`}>
-                      <th scope="row">
-                        <div className="table-stack">
-                          <span className="folder-icon">
-                            <Glyph name="folder" />
-                          </span>
-                          <span>
-                            <small>
-                              {commands.length} service{commands.length === 1 ? "" : "s"}
-                            </small>
-                            <strong title={project.name}>{project.name}</strong>
-                            <code title={project.baseDir}>
-                              {project.baseDir || "Local folder required"}
-                            </code>
-                          </span>
-                        </div>
-                      </th>
-                      <td>
-                        <Status label={state} />
-                      </td>
-                      <td>
-                        <div className="service-table-controls">
-                          <div className="stack-management">
-                            <button onClick={() => props.onEdit(project)}>Configure</button>
-                            <button onClick={() => props.onExport(project)}>Export project</button>
-                            <button
-                              type="button"
-                              onClick={() => props.onEstimate({ kind: "project", id: project.id })}
-                            >
-                              Estimate
-                            </button>
-                            <button
-                              className="danger-text"
-                              disabled={canStopStack}
-                              title={
-                                canStopStack ? "Stop this stack before removing it" : undefined
-                              }
-                              onClick={() => props.onDelete(project)}
-                            >
-                              Remove
-                            </button>
-                          </div>
-                          {owned ? (
-                            <button
-                              className="stop"
-                              onClick={() => props.onStop({ kind: "project", id: project.id })}
-                            >
-                              Stop stack
-                            </button>
-                          ) : (
-                            <button
-                              className="primary compact"
-                              disabled={
-                                !commands.length ||
-                                (props.labId === DEFAULT_LAB_ID &&
-                                  commands.some((command) =>
-                                    props.unresolvedServices.has(command.id),
-                                  ))
-                              }
-                              onClick={() => props.onRun({ kind: "project", id: project.id })}
-                            >
-                              Run stack
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                    {commands.length === 0 ? (
-                      <tr className="table-child-row">
-                        <td className="muted service-table-empty" colSpan={3}>
-                          No commands configured.
-                        </td>
-                      </tr>
-                    ) : (
-                      commands.map((command) => {
-                        const entry = scopedRuntimeEntry(props.runtime, props.labId, command.id);
-                        const status = entry?.status ?? "stopped";
-                        const commandDescription = props.unresolvedServices.has(command.id)
-                          ? "Local execution required"
-                          : commandSummary(command);
-                        const stoppable = canStop(
-                          status,
-                          command.stopCommand,
-                          entry?.managed,
-                          entry?.cleanupPending,
-                        );
-                        return (
-                          <tr className="table-child-row" key={command.id}>
-                            <th scope="row">
-                              <div className="service-name">
-                                <span className={`service-light ${status}`} />
-                                <span>
-                                  <strong title={command.name}>{command.name}</strong>
-                                  <code title={commandDescription}>{commandDescription}</code>
-                                </span>
-                              </div>
-                            </th>
-                            <td>
-                              <Status label={status} />
-                            </td>
-                            <td>
-                              <div className="service-table-controls">
-                                <button title="View logs" onClick={() => props.onLogs(command.id)}>
-                                  Logs
-                                </button>
-                                <button onClick={() => props.onBindings(command.id)}>
-                                  Bindings
-                                </button>
-                                <button onClick={() => props.onVersions(command.id)}>
-                                  Versions
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    props.onEstimate({ kind: "command", id: command.id })
-                                  }
-                                >
-                                  Estimate
-                                </button>
-                                <button onClick={() => props.onReadiness(command.id)}>
-                                  Readiness
-                                </button>
-                                {props.labId !== DEFAULT_LAB_ID &&
-                                  props.unresolvedServices.has(command.id) && (
-                                    <button onClick={() => props.onPortableBindings(command.id)}>
-                                      Local requirements
-                                    </button>
-                                  )}
-                                {props.labId === DEFAULT_LAB_ID &&
-                                props.unresolvedServices.has(command.id) ? (
-                                  <button onClick={() => props.onPortableBindings(command.id)}>
-                                    Local requirements
-                                  </button>
-                                ) : props.pendingTrust.has(command.id) ? (
-                                  <button onClick={() => props.onReviewTrust(command.id)}>
-                                    Review execution
-                                  </button>
-                                ) : stoppable ? (
-                                  <button
-                                    className="stop"
-                                    onClick={() =>
-                                      props.onStop({
-                                        kind: "command",
-                                        id: command.id,
-                                      })
-                                    }
-                                  >
-                                    Stop
-                                  </button>
-                                ) : isLive(status) ? (
-                                  <button disabled>Running outside Handy</button>
-                                ) : (
-                                  <button
-                                    onClick={() =>
-                                      props.onRun({
-                                        kind: "command",
-                                        id: command.id,
-                                      })
-                                    }
-                                  >
-                                    Run
-                                  </button>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </Fragment>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+        <Workspace
+          data={props}
+          service={props}
+          actions={(id, busy) => {
+            const project = props.config.projects[id];
+            return (
+              <>
+                <button onClick={() => props.onEdit(project)}>Configure</button>
+                <button onClick={() => props.onExport(project)}>Export stack</button>
+                <button
+                  className="danger-text"
+                  disabled={busy}
+                  onClick={() => props.onDelete(project)}
+                >
+                  Remove
+                </button>
+              </>
+            );
+          }}
+        />
       )}
     </section>
   );
@@ -282,14 +71,12 @@ export function ProjectEditor({
   value,
   config,
   onClose,
-  onError,
   unresolvedServices,
   ...editor
 }: {
   value?: Project;
   config: Config;
   onClose: () => void;
-  onError: (error: unknown) => void;
   unresolvedServices: ReadonlySet<string>;
 } & DefinitionEditorProps) {
   const [name, setName] = useState(value?.name ?? "");
@@ -317,23 +104,47 @@ export function ProjectEditor({
     (field ?? addCommand.current)?.focus();
   }, [commands]);
 
+  const draft = JSON.stringify([name, baseDir, commands]);
+  const [initialDraft] = useState(draft);
+  const folderKey = (path: string) => path.trim().replace(/[\\/]+$/, "");
+  const match = Object.values(config.projects).find(
+    (stack) =>
+      stack.id !== projectId &&
+      ((baseDir.trim() && folderKey(stack.baseDir) === folderKey(baseDir)) ||
+        (name.trim() && stack.name.toLowerCase() === name.trim().toLowerCase())),
+  );
+  const detection = useRef(0);
+  const [detectError, setDetectError] = useState("");
+  const [detecting, setDetecting] = useState(false);
+  function changeFolder(path: string) {
+    detection.current++;
+    setBaseDir(path);
+    setSuggestions([]);
+    setDetectError("");
+    setDetecting(false);
+  }
   async function chooseFolder() {
-    const selected = await open({
-      directory: true,
-      multiple: false,
-      title: "Choose a project folder",
-    });
-    if (!selected) return;
-    setBaseDir(selected);
-    if (!name) setName(selected.split(/[\\/]/).filter(Boolean).at(-1) ?? "Project");
-    if (value && (!value.baseDir || value.commandIds.some((id) => unresolvedServices.has(id)))) {
-      setSuggestions([]);
-      return;
-    }
+    let request = ++detection.current;
+    setDetecting(false);
     try {
-      setSuggestions(await api.detect(selected));
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "Choose a stack folder",
+      });
+      if (!selected || request !== detection.current) return;
+      changeFolder(selected);
+      request = detection.current;
+      setName((current) => current || selected.split(/[\\/]/).filter(Boolean).at(-1) || "Stack");
+      if (value && (!value.baseDir || value.commandIds.some((id) => unresolvedServices.has(id))))
+        return;
+      setDetecting(true);
+      const results = await api.detect(selected);
+      if (request === detection.current) setSuggestions(results);
     } catch (error) {
-      onError(error);
+      if (request === detection.current) setDetectError(formatError(error));
+    } finally {
+      if (request === detection.current) setDetecting(false);
     }
   }
 
@@ -385,10 +196,12 @@ export function ProjectEditor({
   }
 
   const modal = {
-    title: value ? "Edit project" : "Add project",
-    subtitle: "Commands run locally inside this folder.",
+    title: value ? "Edit stack" : "Add stack",
+    subtitle: "Stack definitions are shared across labs. Commands run locally in this folder.",
     wide: true,
     onClose,
+    dirty: draft !== initialDraft,
+    busy: editing.applying,
   };
   if (editing.review) {
     return (
@@ -425,13 +238,13 @@ export function ProjectEditor({
           </div>
         )}
         <label>
-          Project folder
+          Stack folder
           <div className="folder-field">
             <input
-              aria-label="Project folder"
+              aria-label="Stack folder"
               required
               value={baseDir}
-              onChange={(event) => setBaseDir(event.target.value)}
+              onChange={(event) => changeFolder(event.target.value)}
               placeholder="/path/to/project"
             />
             <button type="button" onClick={() => void chooseFolder()}>
@@ -439,10 +252,25 @@ export function ProjectEditor({
             </button>
           </div>
         </label>
+        {detecting && <p role="status">Detecting commands…</p>}
+        {detectError && (
+          <p role="alert">
+            {detectError}{" "}
+            <button type="button" onClick={chooseFolder}>
+              Retry folder selection
+            </button>
+          </p>
+        )}
+        {match && (
+          <p role="status">
+            Existing stack “{match.name}” matches this name or folder. Reuse it or continue with a
+            separate stack.
+          </p>
+        )}
         <label>
-          Project name
+          Stack name
           <input
-            aria-label="Project name"
+            aria-label="Stack name"
             required
             value={name}
             onChange={(event) => setName(event.target.value)}
@@ -595,11 +423,9 @@ export function ProjectEditor({
           ))}
         </div>
         <div className="modal-actions">
-          <button type="button" onClick={onClose}>
-            Cancel
-          </button>
+          <CancelButton />
           <button className="primary" disabled={editing.previewing || editing.stale} type="submit">
-            {editing.previewing ? "Loading preview…" : "Preview project"}
+            {editing.previewing ? "Loading preview…" : "Preview stack"}
           </button>
         </div>
       </form>

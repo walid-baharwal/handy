@@ -781,8 +781,23 @@ mod desktop {
         request_id: String,
         expected_session_id: String,
         lab_id: Option<String>,
+        external_revision: Option<u64>,
         state: State<'_, AppState>,
     ) -> Result<Vec<Operation>, AppError> {
+        if let Some(revision) = external_revision {
+            return Ok(vec![state.core.submit_external_stop(
+                OperationRequest {
+                    request_id,
+                    expected_session_id,
+                    action: Action::Stop,
+                    target: Some(target),
+                    activation_id: None,
+                },
+                Actor::desktop(),
+                lab_id.as_deref().unwrap_or(DEFAULT_LAB_ID),
+                revision,
+            )?]);
+        }
         state.core.stop_desktop_target_in_lab(
             &target,
             &request_id,
@@ -834,7 +849,24 @@ mod desktop {
     ) -> Result<serde_json::Value, AppError> {
         let lab = state.core.inspect_lab(&lab_id)?;
         let manifest = state.core.lab_resource_manifest(&lab_id)?;
-        Ok(serde_json::json!({ "lab": lab, "manifest": manifest }))
+        let recovery = state.core.recovery_reviews(&manifest);
+        Ok(serde_json::json!({ "lab": lab, "manifest": manifest, "recovery": recovery }))
+    }
+
+    #[tauri::command]
+    fn confirm_process_stopped(
+        lab_id: String,
+        resource_id: String,
+        expected_session_id: String,
+        expected_manifest_revision: u64,
+        state: State<'_, AppState>,
+    ) -> Result<(), AppError> {
+        state.core.confirm_process_stopped(
+            &lab_id,
+            &resource_id,
+            &expected_session_id,
+            expected_manifest_revision,
+        )
     }
 
     #[tauri::command]
@@ -1392,6 +1424,7 @@ mod desktop {
                 preview_portable_binding,
                 create_lab,
                 inspect_lab,
+                confirm_process_stopped,
                 preview_lab_cleanup,
                 apply_lab_cleanup,
                 save_lab_snapshot,

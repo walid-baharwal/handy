@@ -47,9 +47,26 @@ jobs:
       - run: pnpm format:check
       - run: pnpm build
       - run: pnpm test:frontend
+      - name: Run browser fixtures
+        if: runner.os == 'Linux'
+        env:
+          HANDY_BROWSER_EVIDENCE: ${{ runner.temp }}/handy-browser-evidence
+        run: |
+          pnpm exec playwright install --with-deps --only-shell chromium
+          pnpm test:browser
+      - name: Upload redacted browser failures
+        if: failure() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: handy-browser-failures
+          path: ${{ runner.temp }}/handy-browser-evidence/*.json
+          if-no-files-found: ignore
       - run: cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --locked
       - run: cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --features core --locked
       - run: pnpm test
+      - name: Compose service ownership tests
+        if: runner.os == 'Linux'
+        run: python3 tests/compose-service.py
       - name: Compose replacement control
         if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 scripts/compose-control.py
@@ -88,6 +105,8 @@ jobs:
           echo "Starting the native packaged smoke scenario"
           dbus-run-session -- env HOME="$scratch/home" TMPDIR="$scratch" \
             /usr/bin/python3 -u scripts/smoke-packaged-linux.py "$binary" --evidence "$evidence"
+          dbus-run-session -- env HOME="$scratch/home" TMPDIR="$scratch" \
+            /usr/bin/python3 -u scripts/smoke-desktop-close-linux.py --binary "$binary"
       - name: Upload packaged smoke selector diagnostics
         if: failure() && runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4

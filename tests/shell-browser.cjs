@@ -50,6 +50,7 @@ function installFixture() {
             },
             runtime: [{ commandId: serviceId, instanceId, labId, generationId: "fixture-generation", status: "running", managed: true, health: "healthy" }],
             activations: [1, 2, 3].map((id) => ({ id: `fixture-${id}`, target, actor, state: "active", serviceIds: [serviceId], labId })),
+            reuseFacts: {api:{action:"inspectExisting",ownershipCount:3}},
             operations: [],
               mcp: automationStatus(),
             labs: [
@@ -138,7 +139,7 @@ async function checkShell() {
       const addStack = page.getByRole("button", { name: /Add a stack/ });
       await addStack.hover();
       assert.equal(await addStack.evaluate((element) => getComputedStyle(element).backgroundColor), "rgb(199, 242, 91)", "primary button contrasts immediately on hover");
-      const stop = button("Stop");
+      const stop = button("Release");
       await stop.hover();
       assert.deepEqual(
         await stop.evaluate((element) => {
@@ -189,6 +190,7 @@ async function checkShell() {
       assert.equal(await page.locator(".console").evaluate((element) => getComputedStyle(element).scrollbarColor), "rgb(136, 168, 151) rgb(22, 32, 29)");
       await capture("console", width);
       await page.getByText(/Runtime activity.*3 activations/).click();
+      await button("Release activation").first().waitFor();
       assert.equal(await button("Release activation").count(), 3);
 
       await tab(/Resources/).waitFor();
@@ -279,7 +281,8 @@ async function checkShell() {
   }
 }
 
-checkShell().then(() => console.log("Shell browser regressions passed at 880×600 and 1180×760")).catch((error) => {
+module.exports = installFixture;
+if (require.main === module) checkShell().then(() => console.log("Shell browser regressions passed at 880×600 and 1180×760")).catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });

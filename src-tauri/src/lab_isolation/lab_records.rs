@@ -73,6 +73,9 @@ struct Document {
     selections: BTreeMap<String, BTreeMap<String, VersionReference>>,
     #[serde(default)]
     process_bindings: BTreeMap<String, BTreeMap<String, LabProcessBinding>>,
+    // No PID or command. Only the service and unique generation can be trusted after a crash.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    process_intents: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Document {
@@ -90,6 +93,7 @@ impl Document {
             requests: BTreeMap::new(),
             selections: BTreeMap::new(),
             process_bindings: BTreeMap::new(),
+            process_intents: BTreeMap::new(),
         }
     }
 
@@ -99,6 +103,12 @@ impl Document {
             || self.labs.len() != self.manifests.len()
             || !self.labs.contains_key(DEFAULT_LAB)
             || self.requests.len() + 1 != self.labs.len()
+            || self.process_intents.iter().any(|(lab, rows)| {
+                !self.labs.contains_key(lab)
+                    || rows
+                        .values()
+                        .any(|generation| Uuid::parse_str(generation).is_err())
+            })
             || self.process_bindings.iter().any(|(id, bindings)| {
                 !self.labs.contains_key(id)
                     || bindings.len() > 512
@@ -324,6 +334,90 @@ impl LabRecords {
         next.validate()?;
         self.commit(&mut state, next)?;
         Ok(result)
+    }
+
+    pub(crate) fn process_intents(&self, lab: &str) -> Result<BTreeMap<String, String>, LabError> {
+        let mut state = self.state.lock().unwrap();
+        self.reconcile(&mut state)?;
+        Ok(state
+            .document
+            .process_intents
+            .get(lab)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn begin_process(
+        &self,
+        key: &crate::instance::InstanceKey,
+        generation: Uuid,
+    ) -> Result<(), LabError> {
+        let mut state = self.state.lock().unwrap();
+        self.reconcile(&mut state)?;
+        #[cfg(test)]
+        if !state.document.labs.contains_key(key.lab_id()) {
+            return Ok(());
+        }
+        let mut next = state.document.clone();
+        if next
+            .process_intents
+            .entry(key.lab_id().into())
+            .or_default()
+            .insert(key.command_id().into(), generation.to_string())
+            .is_some()
+        {
+            return Err(LabError::ManifestConflict);
+        }
+        next.validate()?;
+        self.commit(&mut state, next)
+    }
+
+    pub(crate) fn end_process(
+        &self,
+        key: &crate::instance::InstanceKey,
+        generation: &str,
+    ) -> Result<(), LabError> {
+        self.end_process_reviewed(key, generation, None)
+    }
+
+    pub(crate) fn end_process_reviewed(
+        &self,
+        key: &crate::instance::InstanceKey,
+        generation: &str,
+        revision: Option<u64>,
+    ) -> Result<(), LabError> {
+        let mut state = self.state.lock().unwrap();
+        self.reconcile(&mut state)?;
+        let mut next = state.document.clone();
+        if let Some(expected) = revision {
+            if next
+                .manifests
+                .get(key.lab_id())
+                .map(|manifest| manifest.revision)
+                != Some(expected)
+                || next
+                    .process_intents
+                    .get(key.lab_id())
+                    .and_then(|rows| rows.get(key.command_id()))
+                    .map(String::as_str)
+                    != Some(generation)
+            {
+                return Err(LabError::ManifestConflict);
+            }
+        }
+        let Some(rows) = next.process_intents.get_mut(key.lab_id()) else {
+            return Ok(());
+        };
+        if rows.get(key.command_id()).is_none() {
+            return Ok(());
+        }
+        if rows.remove(key.command_id()).as_deref() != Some(generation) {
+            return Err(LabError::ManifestConflict);
+        }
+        if rows.is_empty() {
+            next.process_intents.remove(key.lab_id());
+        }
+        self.commit(&mut state, next)
     }
 
     pub fn process_bindings(

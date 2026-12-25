@@ -78,6 +78,7 @@ async function run(mode) {
           environment: 0,
           localEndpoint: false,
         };
+        window.fixturePolicyRevision = 1;
         const metric = { value: 0, source: "synthetic", reason: null };
         const dimensions = [
           {
@@ -150,23 +151,23 @@ async function run(mode) {
               resource_status: () => ({
                 sessionId,
                 labId,
-                policyRevision: 1,
+                policyRevision: window.fixturePolicyRevision,
                 reserve: { cpuPercent: 0, memoryPercent: 0, diskBytes: 0 },
                 host: {
                   sampledAt: 1,
-                  processCount: metric,
+                  processCount: failureMode==="resources-paper" ? {value:null,source:"unavailable"} : metric,
                   gpuStatus: metric,
                   gpus: [],
                   memoryAvailable: metric,
                 },
-                dimensions,
+                dimensions: failureMode==="resources-paper" ? [{...dimensions[0],available:null,usable:null}] : dimensions,
               }),
-              resource_usage: () => ({ entries: [] }),
+              resource_usage: () => ({ entries: [{serviceId,instanceId,labId,generationId:"previous",coverage:"stale-generation",cpuMillicores:999}] }),
               resource_policy: () => ({
                 labId,
                 sessionId,
                 configRevision,
-                policyRevision: 1,
+                policyRevision: window.fixturePolicyRevision,
                 reserve,
                 services:
                   failureMode === "resources-paper"
@@ -177,7 +178,7 @@ async function run(mode) {
                 previewId: "resource-preview",
                 sessionId,
                 configRevision,
-                policyRevision: 1,
+                policyRevision: window.fixturePolicyRevision,
                 reserveBefore: reserve,
                 reserveAfter: reserve,
                 changes: args.request.changes.map((change) => ({
@@ -197,7 +198,7 @@ async function run(mode) {
                   sessionId,
                   configRevision,
                   runtimeRevision: 1,
-                  policyRevision: 1,
+                  policyRevision: window.fixturePolicyRevision,
                   sampledAt: 1,
                   status: "insufficient",
                   dimensions,
@@ -357,6 +358,19 @@ async function run(mode) {
       }
       await visible(page.getByRole("heading", { name: "Service resources" }));
       await visible(named("No service resources to configure in this lab."));
+      await visible(page.getByText(/Available capacity unknown.*Usable capacity unknown/));
+      await visible(page.getByText(/Processes: Unavailable/));
+      await visible(page.getByText(/Sampled.*Stale/));
+      await button("Edit reserve").click();
+      const reserve = page.getByRole("dialog",{name:"System reserve"});
+      await reserve.getByLabel("CPU reserve percent").fill("101");
+      await button("Stage reserve").click();
+      await visible(reserve.getByRole("alert"));
+      await page.keyboard.press("Escape");
+      await button("Keep editing").click();
+      assert.equal(await reserve.getByLabel("CPU reserve percent").inputValue(),"101");
+      await button("Cancel").click();
+      await button("Discard changes").click();
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
       if (process.env.HANDY_UI_CAPTURE) {
         await page.locator("main").evaluate((element) => {
@@ -372,11 +386,16 @@ async function run(mode) {
     if (mode === "resource-draft") {
       await page.getByRole("button", { name: /Resources/ }).click();
       const editor = page.getByRole("dialog", { name: "Service resources" });
+      await visible(named("No verified usage sample for this generation."));
+      assert.equal(await page.getByText(/stale-generation/).count(),0);
       const edit = button("Edit resources");
       await edit.click();
       await editor.getByLabel("Apply to").selectOption("service");
       await editor.getByLabel("CPU request in millicores").fill("750");
       await editor.getByLabel("Memory request in MiB").fill("768");
+      await button("Close dialog").click();
+      await button("Keep editing").click();
+      assert.equal(await editor.getByLabel("Memory request in MiB").inputValue(),"768");
       await scrollModal(editor, editor.getByRole("button", { name: "Stage settings" }));
       await editor.getByRole("button", { name: "Stage settings" }).click();
       await edit.click();
@@ -396,10 +415,20 @@ async function run(mode) {
       assert.equal(request.changes[0].request.cpuMillis, 800);
       assert.equal(request.changes[0].request.memoryBytes, 805306368);
       await fit(page.getByRole("dialog", { name: "Review resource policy" }));
+      await button("Back to batch").click();
+      await page.evaluate(()=>{window.fixturePolicyRevision=2});
+      await button("Refresh").click();
+      await button("Review against latest policy").click();
+      await button("Preview batch (1)").click();
+      const next = calls.findLast((x)=>x.cmd==="preview_resource_policy").args.request;
+      assert.equal(next.expectedPolicyRevision,2);
+      assert.deepEqual(next.changes,request.changes);
+      assert.equal(calls.some(x=>x.cmd==="apply_resource_policy"),false);
       console.log("Resource edits kept staged scope, values and a single reviewed change");
       return;
     }
     if (mode === "versions-focus") {
+      await button("More for Fixture API").click();
       await button("Versions").click();
       const dialog = page.getByRole("dialog", { name: "Service versions" });
       const preview = button("Preview switch");
@@ -409,6 +438,7 @@ async function run(mode) {
       await preview.click();
       const heading = dialog.getByText("Preview version switch", { exact: true });
       await visible(heading);
+      await visible(dialog.getByText(/Success confirms launch only/));
       assert(
         await heading.evaluate((e) => document.activeElement === e),
         "move keyboard focus to the replacement review",
@@ -514,6 +544,7 @@ async function run(mode) {
     console.log(
       "Shortage warning required consent, preserved theme and passed keyboard focus checks",
     );
+    await button("More for Fixture API").click();
     await button("Versions").click();
     await visible(page.getByText("Verified host listener · 127.0.0.1:18080"));
     await button("Preview switch").click();

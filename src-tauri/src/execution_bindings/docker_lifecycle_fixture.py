@@ -8,6 +8,11 @@ from pathlib import Path
 prefix, directory, *args = sys.argv[1:]
 assert prefix == "--config"
 root = Path(directory)
+if args[2:4] == ["image", "build"]:
+    # Offline builds must use a fresh, isolated Docker config directory.
+    assert root.name.startswith("build-") and not any(root.iterdir())
+    assert Path(args[args.index("--iidfile") + 1]).parent == root
+    root = Path(__file__).parent
 lock = (root / "fixture-lock").open("a")
 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
 with (root / "calls").open("a") as calls:
@@ -119,6 +124,13 @@ elif args[:3] == ["compose", "--project-name", "handy-fixture"]:
     assert args[7:] == ["config", "--no-interpolate", "--no-env-resolution", "--format", "json"]
     print(json.dumps({"services": {"api": {"image": old, "network_mode": "none"},
                                     "neighbor": {"image": new, "network_mode": "none"}}}))
+elif args[:2] == ["image", "build"] and mode == "portable_build":
+    import io
+    import tarfile
+    assert "--network=none" in args and "--pull=false" in args and args[-1] == "-"
+    with tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read()), mode="r:") as archive:
+        assert archive.extractfile("README").read() == b"FROM scratch"
+    Path(args[args.index("--iidfile") + 1]).write_text(old)
 elif args[:3] == ["image", "inspect", "--format"]:
     assert args[3:5] == ["{{json .Config.Volumes}}", "--"] and args[5] in (old, new)
     print(json.dumps({"/image-cache": {}} if args[5] == declared_image_volume else None))

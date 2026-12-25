@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Modal } from "../../components/ui";
+import { Modal, CancelButton } from "../../components/ui";
 import { bytesFromMiB, MIB, wholeNumber } from "../../lib/resources";
 import { formatError } from "../../lib/runtime";
 import type { PolicyChange, Reserve, ServicePolicy } from "./types";
@@ -41,6 +41,8 @@ export function ServiceBudgetEditor({
   const [maxMemory, setMaxMemory] = useState(
     limits?.memoryBytes == null ? "" : String(limits.memoryBytes / MIB),
   );
+  const draft = JSON.stringify([scope, preset, cpu, memory, disk, device, vram, maxCpu, maxMemory]);
+  const [initial] = useState(draft);
   const [error, setError] = useState("");
 
   function stage(event: React.FormEvent) {
@@ -72,7 +74,7 @@ export function ServiceBudgetEditor({
     }
   }
   return (
-    <Modal title="Service resources" subtitle={name} onClose={onClose}>
+    <Modal dirty={initial !== draft} title="Service resources" subtitle={name} onClose={onClose}>
       <form onSubmit={stage}>
         {error && (
           <div role="alert" className="error-banner">
@@ -203,9 +205,7 @@ export function ServiceBudgetEditor({
           </label>
         </div>
         <div className="modal-actions">
-          <button type="button" onClick={onClose}>
-            Cancel
-          </button>
+          <CancelButton />
           <button type="button" onClick={() => onStage({ serviceId: service.serviceId, scope })}>
             Reset selected scope
           </button>
@@ -230,9 +230,16 @@ export function ReserveEditor({
   const [cpu, setCpu] = useState(String(reserve.cpuPercent));
   const [memory, setMemory] = useState(String(reserve.memoryPercent));
   const [disk, setDisk] = useState(String(reserve.diskBytes / MIB));
+  const draft = JSON.stringify([cpu, memory, disk]);
+  const [initial] = useState(draft);
   const [error, setError] = useState("");
   return (
-    <Modal title="System reserve" subtitle="Headroom to leave for other work." onClose={onClose}>
+    <Modal
+      dirty={initial !== draft}
+      title="System reserve"
+      subtitle="Headroom to leave for other work."
+      onClose={onClose}
+    >
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -280,9 +287,7 @@ export function ReserveEditor({
           />
         </label>
         <div className="modal-actions">
-          <button type="button" onClick={onClose}>
-            Cancel
-          </button>
+          <CancelButton />
           <button type="submit" className="primary">
             Stage reserve
           </button>

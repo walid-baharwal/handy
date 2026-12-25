@@ -1,4 +1,6 @@
 //! End-to-end phase-one tests: the same application object backs desktop calls and a real MCP socket.
+#[path = "external_workflow_tests.rs"]
+mod external_workflow_tests;
 
 #[path = "portable_transfer_tests.rs"]
 mod portable_transfer_tests;

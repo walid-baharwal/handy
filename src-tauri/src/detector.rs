@@ -51,26 +51,16 @@ pub fn detect(base_dir: &str) -> Result<Vec<CommandSuggestion>, String> {
     ] {
         if root.join(filename).is_file() {
             suggestions.push(CommandSuggestion {
-                name: format!("Docker ({filename})"),
-                command: format!("docker compose -f {filename} up"),
+                name: format!("List Compose services ({filename})"),
+                command: format!("docker compose -f {filename} config --services"),
                 cwd: ".".into(),
                 source: "Docker Compose".into(),
-                stop_command: Some(format!("docker compose -f {filename} down")),
-                status_command: Some(compose_status_command(filename)),
+                stop_command: None,
+                status_command: None,
             });
         }
     }
     Ok(suggestions)
-}
-
-fn compose_status_command(filename: &str) -> String {
-    #[cfg(windows)]
-    return format!(
-        "if (docker compose -f {filename} ps --status running --quiet) {{ exit 0 }} else {{ exit 1 }}"
-    );
-
-    #[cfg(not(windows))]
-    format!("test -n \"$(docker compose -f {filename} ps --status running --quiet)\"")
 }
 
 fn package_manager(root: &Path) -> &'static str {
@@ -91,7 +81,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn compose_suggestion_includes_status_and_stop_commands() {
+    fn compose_suggestion_lists_services_in_discovered_file() {
         let directory = std::env::temp_dir().join(format!(
             "handy-detect-{}-{}",
             std::process::id(),
@@ -106,14 +96,22 @@ mod tests {
         let suggestion = detect(directory.to_str().unwrap()).unwrap().remove(0);
 
         assert_eq!(
-            suggestion.stop_command.as_deref(),
-            Some("docker compose -f compose.yaml down")
+            suggestion.command,
+            "docker compose -f compose.yaml config --services"
         );
-        assert!(suggestion
-            .status_command
-            .as_deref()
-            .unwrap()
-            .contains("docker compose -f compose.yaml ps --status running --quiet"));
+        assert!(suggestion.status_command.is_none());
         fs::remove_dir_all(directory).unwrap();
     }
+}
+
+#[test]
+fn compose_detection_never_proposes_project_wide_lifecycle() {
+    let directory = std::env::temp_dir().join(format!("handy-compose-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("compose.yaml"), "services: {}\n").unwrap();
+    let suggestions = detect(directory.to_str().unwrap()).unwrap();
+    fs::remove_dir_all(directory).unwrap();
+    assert!(suggestions
+        .iter()
+        .all(|s| s.stop_command.is_none() && !s.command.ends_with(" up")));
 }

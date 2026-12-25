@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Modal } from "../../components/ui";
+import { Modal, CancelButton } from "../../components/ui";
 import { formatError } from "../../lib/runtime";
 import type { EndpointApproval, EndpointObservation, EndpointView } from "./types";
 
@@ -21,6 +21,7 @@ export function EndpointSettings({
 }) {
   const [endpoints, setEndpoints] = useState<EndpointView[]>();
   const [observed, setObserved] = useState<Record<string, EndpointObservation>>({});
+  const [initial, setInitial] = useState("");
   const [editing, setEditing] = useState<{ endpoint: EndpointApproval; revision: number }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -43,6 +44,7 @@ export function EndpointSettings({
 
   function edit(endpoint: EndpointApproval) {
     setError("");
+    setInitial(JSON.stringify(endpoint));
     setEditing({ endpoint, revision: configRevision });
   }
 
@@ -109,10 +111,16 @@ export function EndpointSettings({
 
   return (
     <Modal
+      dirty={!!editing && initial !== JSON.stringify(editing.endpoint)}
+      busy={busy}
       title="Remote dependencies"
       subtitle="Approved endpoints for read-only observation."
       onClose={() => {
-        if (!busy) onClose();
+        if (busy) return;
+        if (editing) {
+          setEditing(undefined);
+          setError("");
+        } else onClose();
       }}
       wide
     >
@@ -181,16 +189,7 @@ export function EndpointSettings({
             </label>
           </div>
           <div className="modal-actions">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                setEditing(undefined);
-                setError("");
-              }}
-            >
-              Back to endpoints
-            </button>
+            <CancelButton label="Back to endpoints" disabled={busy} />
             <button type="submit" className="primary" disabled={busy || stale}>
               {busy ? "Saving…" : "Save endpoint approval"}
             </button>

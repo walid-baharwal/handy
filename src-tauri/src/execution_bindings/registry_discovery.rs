@@ -698,7 +698,8 @@ impl Transport for Curl<'_> {
             let mut child = command.spawn().map_err(|_| RegistryError::Transport)?;
             let mut input = child.stdin.take().ok_or(RegistryError::Transport)?;
             let output = child.stdout.take().ok_or(RegistryError::Transport)?;
-            let write = async {
+            // Curl waits for EOF on --config - before issuing its request.
+            let write = async move {
                 // Quote Curl configuration values without adding any URL or token to argv.
                 let quoted_url = url.as_str().replace('\\', "\\\\").replace('"', "\\\"");
                 input
@@ -792,6 +793,29 @@ mod tests {
     use std::collections::VecDeque;
 
     const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn curl_receives_config_eof_before_handy_reads_the_response() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = std::env::temp_dir().join(format!("handy-curl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("fixture");
+        // Like curl --config -, consume all input before returning a response.
+        std::fs::write(
+            &path,
+            r#"#!/bin/sh
+while read -r line; do :; done
+printf 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let url = Url::parse("https://registry.example.test/v2/").unwrap();
+        let response = Curl(&path).get(&url, "application/json", None).await;
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(response.unwrap().body, b"{}");
+    }
 
     struct Fixture {
         responses: RefCell<VecDeque<(String, Response)>>,

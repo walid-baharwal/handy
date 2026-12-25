@@ -43,6 +43,7 @@ pub struct PlannedAcquisition {
 pub enum AcquisitionAction {
     Launch,
     CheckExisting,
+    CheckStatus,
     WaitForAdmission,
     ObserveRemote,
     CleanupRequired,
@@ -162,6 +163,8 @@ impl HandyApplication {
                 let node = &graph.nodes[&entry.command_id];
                 let action = if node.kind == NodeKind::Remote {
                     AcquisitionAction::ObserveRemote
+                } else if entry.status_unknown {
+                    AcquisitionAction::CheckStatus
                 } else if entry.cleanup_pending
                     && entry.status == ProcessStatus::Failed
                     && !node.policy.one_shot
@@ -783,24 +786,82 @@ impl HandyApplication {
         let Some(generation) = entry.generation_id.as_deref() else {
             return;
         };
-        let policy = self
-            .data
-            .lock()
-            .unwrap()
+        let policy = Self::replacement_policy(&self.data.lock().unwrap(), key);
+        if let Some((probe, timing)) = policy {
+            drop(self.generation_probe(key, generation, &probe, timing));
+        }
+    }
+
+    pub(super) fn replacement_policy(
+        data: &Data,
+        key: &InstanceKey,
+    ) -> Option<(ReadinessProbe, dependency_graph::ReadinessTiming)> {
+        let policy = data
             .definitions
             .definitions
             .readiness
-            .get(key.command_id())
-            .cloned();
-        if let Some(policy) = policy {
-            if let Some(probe) = policy
-                .probe
-                .as_ref()
-                .filter(|probe| !matches!(probe, ReadinessProbe::Remote { .. }))
+            .get(key.command_id())?;
+        policy
+            .probe
+            .clone()
+            .filter(|probe| !matches!(probe, ReadinessProbe::Remote { .. }))
+            .map(|probe| (probe, policy.timing))
+    }
+
+    // Let other lifecycle work proceed, including an explicit release or restore.
+    // A monitor for a subsequent generation must never complete this receipt.
+    pub(super) fn wait_for_image_readiness(
+        self: &Arc<Self>,
+        key: InstanceKey,
+        generation: String,
+        mut operation: Operation,
+        started: std::time::Instant,
+        (probe, timing): (ReadinessProbe, dependency_graph::ReadinessTiming),
+    ) {
+        let mut samples = self.generation_probe(&key, &generation, &probe, timing);
+        let owner = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let deadline = std::time::Duration::from_millis(timing.deadline_ms);
+            let epoch = tokio::time::timeout(
+                deadline,
+                samples.wait_for(|sample| sample.is_some_and(|(_, healthy)| healthy)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|sample| sample.map(|(epoch, _)| epoch));
+            let Some(app) = owner.upgrade() else { return };
+            let mut data = app.data.lock().unwrap();
+            if !data
+                .operations
+                .get(&operation.request_id)
+                .is_some_and(Data::active_operation)
             {
-                drop(self.generation_probe(key, generation, probe, policy.timing));
+                return;
             }
-        }
+            let node = &mut operation.readiness[0];
+            node.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let state = app.probe_state(&data, &key, &generation);
+            if epoch.is_some_and(|epoch| state == ProbeState::Active(epoch)) {
+                operation.state = "succeeded".into();
+                node.phase = NodePhase::Ready;
+            } else {
+                let (code, message) = if state == ProbeState::Paused {
+                    ("REPLACEMENT_INTERRUPTED", "Handy shut down before readiness could be confirmed. Inspect the service before retrying.")
+                } else if state == ProbeState::Ended {
+                    ("REPLACEMENT_ENDED", "The replacement ended or changed before readiness was confirmed. Review the current service before retrying.")
+                } else {
+                    app.runtime.mark_first_probe_failure(&key, &generation);
+                    ("REPLACEMENT_NOT_READY", "The image launched but did not become ready in time. Check logs or preview a restore in Versions. Restoring an image does not restore database contents.")
+                };
+                node.phase = NodePhase::Failed;
+                node.cause = Some(failure(code));
+                operation.state = "failed".into();
+                operation.results[0].message = Some(message.into());
+                operation.error = Some(AppError::new(code, message));
+            }
+            app.checkpoint(&mut data, &operation);
+        });
     }
 
     fn generation_probe(

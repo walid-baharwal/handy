@@ -29,6 +29,14 @@ struct Lab {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ProcessReview {
+    lab_id: String,
+    resource_id: String,
+    expected_session_id: String,
+    expected_manifest_revision: u64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Service {
     lab_id: String,
     service_id: String,
@@ -91,6 +99,7 @@ pub fn actions() -> Vec<Value> {
     [
         ("create_lab", "Create a lab", json!({"request":{"name":"Example lab","expectedSessionId":"SESSION_UUID","requestId":"REQUEST_UUID"}})),
         ("inspect_lab", "Inspect lab and recorded manifest", json!({"labId":"default"})),
+        ("confirm_process_stopped", "Clear only the reviewed process after independently verifying it stopped", json!({"labId":"LAB_ID","resourceId":"GENERATION_UUID","expectedSessionId":"SESSION_UUID","expectedManifestRevision":1})),
         ("preview_lab_cleanup", "Preview cleanup", json!({"request":{"labId":"LAB_ID","expectedSessionId":"SESSION_UUID","includeDurableData":false}})),
         ("apply_lab_cleanup", "Apply reviewed cleanup", json!({"request":{"labId":"LAB_ID","expectedSessionId":"SESSION_UUID","previewId":"PREVIEW_ID","durableDataConfirmed":false}})),
         ("snapshot_lab", "Return scoped snapshot for client-side save", json!({"labId":"default"})),
@@ -112,7 +121,7 @@ pub fn actions() -> Vec<Value> {
         let required = input.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
         json!({"action":action,"description":description,"inputExample":input,
             "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},
-            "destructive":matches!(action,"configure_lab_process" | "apply_lab_cleanup" | "apply_lab_restore" | "apply_integration_check")})
+            "destructive":matches!(action,"confirm_process_stopped" | "configure_lab_process" | "apply_lab_cleanup" | "apply_lab_restore" | "apply_integration_check")})
     }).collect()
 }
 
@@ -192,6 +201,7 @@ mod tests {
             let valid = match descriptor["action"].as_str().unwrap() {
                 "create_lab" => parse::<Request<LabCreateRequest>>(input).is_ok(),
                 "inspect_lab" | "snapshot_lab" => parse::<Lab>(input).is_ok(),
+                "confirm_process_stopped" => parse::<ProcessReview>(input).is_ok(),
                 "preview_lab_cleanup" => parse::<Request<LabCleanupRequest>>(input).is_ok(),
                 "apply_lab_cleanup" => parse::<Request<LabCleanupApply>>(input).is_ok(),
                 "preview_lab_restore" => parse::<Request<LabRestoreRequest>>(input).is_ok(),
@@ -239,6 +249,7 @@ pub async fn dispatch(
             if matches!(
                 action,
                 "configure_lab_process"
+                    | "confirm_process_stopped"
                     | "apply_lab_cleanup"
                     | "apply_lab_restore"
                     | "apply_integration_check"
@@ -257,6 +268,18 @@ pub async fn dispatch(
                 "inspect_lab" => {
                     let a: Lab = parse(input)?;
                     value(app.inspect_lab_resources(&a.lab_id)?)
+                }
+                "confirm_process_stopped" => {
+                    let a: ProcessReview = parse(input)?;
+                    access.with_full_agent_control(generation, || {
+                        app.confirm_process_stopped(
+                            &a.lab_id,
+                            &a.resource_id,
+                            &a.expected_session_id,
+                            a.expected_manifest_revision,
+                        )?;
+                        Ok(json!({"cleared":true}))
+                    })
                 }
                 "preview_lab_cleanup" => {
                     let a: Request<LabCleanupRequest> = parse(input)?;

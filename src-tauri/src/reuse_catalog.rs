@@ -4,6 +4,8 @@ use crate::dependency_graph::ReadinessProbe;
 
 const MAX_NAME_QUERY_BYTES: usize = 256;
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ReuseFacts {
     pub(crate) ownership_count: usize,
     pub(crate) action: ReuseAction,
@@ -12,6 +14,7 @@ pub(crate) struct ReuseFacts {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ReuseAction {
+    CheckStatus,
     ResolveCleanup,
     WaitForAdmission,
     InspectExisting,
@@ -47,7 +50,7 @@ pub(crate) fn service_name_filter(value: &str) -> Result<String, AppError> {
     Ok(value.trim().to_lowercase())
 }
 
-fn service_catalog(
+pub(super) fn service_catalog(
     data: &Data,
     lab_id: &str,
     runtime: &[RuntimeEntry],
@@ -107,7 +110,9 @@ fn service_catalog(
 }
 
 fn action(entry: &RuntimeEntry, remote: bool, pending: bool) -> ReuseAction {
-    if remote {
+    if entry.status_unknown {
+        ReuseAction::CheckStatus
+    } else if remote {
         ReuseAction::ObserveRemote
     } else if entry
         .container
@@ -149,6 +154,7 @@ mod tests {
     #[test]
     fn reuse_discovery_distinguishes_external_pending_and_retained_instances() {
         let mut entry = RuntimeEntry {
+            status_unknown: false,
             command_id: "service".into(),
             lab_id: "default".into(),
             instance_id: InstanceKey::default_for("service").encoded(),

@@ -7,6 +7,7 @@ import type { GraphPlan, PlannedAcquisition, ReadinessNodeResult } from "./types
 
 const acquisitionLabels: Record<PlannedAcquisition["action"], string> = {
   launch: "Launch a new generation",
+  checkStatus: "Status unknown · check the service before running",
   checkExisting: "Check the existing instance for reuse",
   waitForAdmission: "Wait for an earlier admission",
   observeRemote: "Observe the approved remote endpoint",
@@ -109,9 +110,11 @@ export function LaunchPlan({
 
 export function ReadinessResults({
   results,
+  onLogs,
   config,
 }: {
   results: ReadinessNodeResult[];
+  onLogs?: (id: string) => void;
   config: Config;
 }) {
   const firstFailed = results.find((result) => result.phase === "failed");
@@ -138,6 +141,14 @@ export function ReadinessResults({
                 ? ` · prerequisite ${name(result.cause.prerequisite)}`
                 : ""}
             </small>
+          )}
+          {onLogs && (result.phase === "failed" || result.phase === "blocked") && (
+            <div>
+              <button onClick={() => onLogs(result.cause?.prerequisite || result.serviceId)}>
+                View logs for {name(result.cause?.prerequisite || result.serviceId)}
+              </button>
+              <small>Check the dependency before retrying this launch.</small>
+            </div>
           )}
           {result.evidence && (
             <>

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Modal } from "../../components/ui";
+import { Modal, CancelButton } from "../../components/ui";
 import { formatError } from "../../lib/runtime";
 import type { DefinitionPreview, HandyCommand } from "../../types";
 import { DefinitionReview, EditConflict, useDefinitionReview } from "../definitions/review";
@@ -109,7 +109,22 @@ export function PortableBindingSettings(props: Props) {
   return (
     <Modal title="Local binding requirements" subtitle={command.name} onClose={props.onClose}>
       <form>
-        {error ? <p role="alert">{error}</p> : <p role="status">Loading local requirements…</p>}
+        {error ? (
+          <p role="alert">
+            {error}{" "}
+            <button
+              type="button"
+              onClick={() => {
+                setError("");
+                setLoaded((value) => value + 1);
+              }}
+            >
+              Retry
+            </button>
+          </p>
+        ) : (
+          <p role="status">Loading local requirements…</p>
+        )}
       </form>
     </Modal>
   );
@@ -137,6 +152,8 @@ function RequirementsForm({
     <Modal
       title="Local binding requirements"
       subtitle={command.name}
+      dirty={Object.values(selection).some(Boolean)}
+      busy={flow.applying}
       onClose={() => {
         if (!flow.applying) onClose();
       }}
@@ -216,9 +233,7 @@ function RequirementsForm({
             );
           })}
           <div className="modal-actions">
-            <button type="button" onClick={onClose}>
-              Close
-            </button>
+            <CancelButton label="Close" />
           </div>
         </form>
       )}

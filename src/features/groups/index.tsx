@@ -1,17 +1,8 @@
-import { Fragment, useId, useState } from "react";
+import { useId, useState } from "react";
 import { api } from "../../api";
-import { Empty, Glyph, Modal, PageHeader, Status } from "../../components/ui";
-import {
-  aggregateStatus,
-  canStop,
-  DEFAULT_LAB_ID,
-  scopedRuntimeEntry,
-  hasDesktopActivation,
-  describeTargets,
-  isLive,
-  resolveGroup,
-  type CommonViewProps,
-} from "../../lib/runtime";
+import { Empty, Glyph, CancelButton, Modal, PageHeader } from "../../components/ui";
+import { resolveGroup } from "../../lib/runtime";
+import { Workspace, type WorkspaceProps, type ServiceActions } from "../workspace";
 import type { Config, Group, TargetRef } from "../../types";
 import { commandSummary } from "../definitions/process";
 import {
@@ -22,19 +13,20 @@ import {
 } from "../definitions/review";
 
 export function GroupsView(
-  props: CommonViewProps & {
-    onAdd: () => void;
-    onEdit: (group: Group) => void;
-    onDelete: (group: Group) => void;
-    onExport: (group: Group) => void;
-    onImport: () => void;
-    unresolvedServices: ReadonlySet<string>;
-    onPlan: (group: Group) => void;
-  },
+  props: WorkspaceProps &
+    ServiceActions & {
+      onAdd: () => void;
+      onEdit: (group: Group) => void;
+      onDelete: (group: Group) => void;
+      onExport: (group: Group) => void;
+      onImport: () => void;
+      unresolvedServices: ReadonlySet<string>;
+      onPlan: (group: Group) => void;
+    },
 ) {
   const groups = Object.values(props.config.groups);
   return (
-    <section className="page">
+    <section className="page workspace-page">
       <PageHeader
         eyebrow="Control room / recipes"
         title="Repeatable starts."
@@ -57,120 +49,28 @@ export function GroupsView(
           action={props.onAdd}
         />
       ) : (
-        <div className="table-shell">
-          <table className="control-table recipe-table">
-            <thead>
-              <tr>
-                <th scope="col">Recipe</th>
-                <th scope="col">Includes</th>
-                <th scope="col">State</th>
-                <th scope="col">Controls</th>
-              </tr>
-            </thead>
-            <tbody>
-              {groups.map((group) => {
-                const ids = resolveGroup(group.id, props.config);
-                const states = ids.map(
-                  (id) => scopedRuntimeEntry(props.runtime, props.labId, id)?.status,
-                );
-                const active = ids.some((id) => {
-                  const entry = scopedRuntimeEntry(props.runtime, props.labId, id);
-                  return canStop(
-                    entry?.status,
-                    props.config.commands[id]?.stopCommand,
-                    entry?.managed,
-                    entry?.cleanupPending,
-                  );
-                });
-                const owned = hasDesktopActivation(
-                  { kind: "group", id: group.id },
-                  props.activations,
-                  props.labId,
-                );
-                return (
-                  <Fragment key={group.id}>
-                    <tr className="table-parent-row recipe-parent-row">
-                      <th scope="row">
-                        <div className="table-stack">
-                          <span className="group-symbol">
-                            <Glyph name="recipe" />
-                          </span>
-                          <span>
-                            <small>LAUNCH RECIPE</small>
-                            <strong>{group.name}</strong>
-                            <code>{describeTargets(group.targets, props.config)}</code>
-                          </span>
-                        </div>
-                      </th>
-                      <td>
-                        {ids.length} command{ids.length === 1 ? "" : "s"}
-                      </td>
-                      <td>
-                        <Status label={aggregateStatus(states)} />
-                      </td>
-                      <td className="table-actions">
-                        <div className="manage-actions">
-                          <button onClick={() => props.onEdit(group)}>Configure</button>
-                          <button onClick={() => props.onExport(group)}>Export recipe</button>
-                          <button onClick={() => props.onPlan(group)}>Preview launch</button>
-                          <button
-                            type="button"
-                            onClick={() => props.onEstimate({ kind: "group", id: group.id })}
-                          >
-                            Estimate
-                          </button>
-                          <button
-                            className="danger-text"
-                            disabled={active}
-                            title={active ? "Stop this recipe before removing it" : undefined}
-                            onClick={() => props.onDelete(group)}
-                          >
-                            Remove
-                          </button>
-                        </div>
-                        {owned ? (
-                          <button
-                            className="stop"
-                            onClick={() => props.onStop({ kind: "group", id: group.id })}
-                          >
-                            Stop
-                          </button>
-                        ) : (
-                          <button
-                            className="primary compact"
-                            disabled={
-                              !ids.length ||
-                              (props.labId === DEFAULT_LAB_ID &&
-                                ids.some((id) => props.unresolvedServices.has(id)))
-                            }
-                            onClick={() => props.onRun({ kind: "group", id: group.id })}
-                          >
-                            Run
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                    {group.targets.map((target) => (
-                      <tr className="table-child-row" key={`${target.kind}-${target.id}`}>
-                        <td>
-                          <span className="tree-branch" aria-hidden="true" />
-                        </td>
-                        <td>
-                          <div className="target-row">
-                            <span className="target-kind">{target.kind[0].toUpperCase()}</span>
-                            <strong>{targetName(target, props.config)}</strong>
-                          </div>
-                        </td>
-                        <td className="muted">{target.kind}</td>
-                        <td />
-                      </tr>
-                    ))}
-                  </Fragment>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+        <Workspace
+          data={props}
+          service={props}
+          recipe
+          actions={(id, busy) => {
+            const group = props.config.groups[id];
+            return (
+              <>
+                <button onClick={() => props.onEdit(group)}>Configure</button>
+                <button onClick={() => props.onExport(group)}>Export recipe</button>
+                <button onClick={() => props.onPlan(group)}>Preview launch</button>
+                <button
+                  className="danger-text"
+                  disabled={busy}
+                  onClick={() => props.onDelete(group)}
+                >
+                  Remove
+                </button>
+              </>
+            );
+          }}
+        />
       )}
     </section>
   );
@@ -190,13 +90,30 @@ export function GroupEditor({
   const [targets, setTargets] = useState<TargetRef[]>(value?.targets ?? []);
   const [search, setSearch] = useState("");
   const [groupId] = useState(() => value?.id ?? crypto.randomUUID());
+  const draft = JSON.stringify([name, targets]);
+  const [initialDraft] = useState(draft);
+  const selectedServices = new Set(
+    resolveGroup(groupId, {
+      ...config,
+      groups: { ...config.groups, [groupId]: { id: groupId, name, targets } },
+    }),
+  );
+  const match = Object.values(config.groups).find((recipe) => {
+    if (recipe.id === groupId) return false;
+    if (name.trim() && recipe.name.toLowerCase() === name.trim().toLowerCase()) return true;
+    if (!selectedServices.size) return false;
+    const existing = resolveGroup(recipe.id, config);
+    return (
+      existing.length === selectedServices.size && existing.every((id) => selectedServices.has(id))
+    );
+  });
   const targetDescriptionPrefix = useId();
   const editing = useDefinitionReview(editor, api.previewRecipe);
   const choices: Array<{ target: TargetRef; name: string; detail: string }> = [
     ...Object.values(config.projects).map((project) => ({
       target: { kind: "project" as const, id: project.id },
       name: project.name,
-      detail: `${project.commandIds.length} project commands`,
+      detail: `${project.commandIds.length} stack services`,
     })),
     ...Object.values(config.commands).map((command) => ({
       target: { kind: "command" as const, id: command.id },
@@ -208,7 +125,7 @@ export function GroupEditor({
       .map((group) => ({
         target: { kind: "group" as const, id: group.id },
         name: group.name,
-        detail: "Nested group",
+        detail: "Nested recipe",
       })),
   ].filter((choice) =>
     `${choice.name} ${choice.detail}`.toLowerCase().includes(search.toLowerCase()),
@@ -220,9 +137,11 @@ export function GroupEditor({
   }
 
   const modal = {
-    title: value ? "Edit group" : "New group",
-    subtitle: "One button can run projects, commands, and nested groups.",
+    title: value ? "Edit recipe" : "New recipe",
+    subtitle: "Recipes are shared across labs. Runs use only the selected environment.",
     onClose,
+    dirty: draft !== initialDraft,
+    busy: editing.applying,
   };
   if (editing.review) {
     return (
@@ -263,10 +182,16 @@ export function GroupEditor({
             <span>{editing.error}</span>
           </div>
         )}
+        {match && (
+          <p role="status">
+            Existing recipe “{match.name}” matches this name or includes the same services. Reuse it
+            or continue with a separate recipe.
+          </p>
+        )}
         <label>
-          Group name
+          Recipe name
           <input
-            aria-label="Group name"
+            aria-label="Recipe name"
             required
             value={name}
             onChange={(event) => setName(event.target.value)}
@@ -280,7 +205,7 @@ export function GroupEditor({
             aria-label="Add targets"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search projects, commands, and groups…"
+            placeholder="Search stacks, services, and recipes…"
           />
         </label>
         <div className="target-picker">
@@ -317,11 +242,9 @@ export function GroupEditor({
           {targets.length} target{targets.length === 1 ? "" : "s"} selected
         </p>
         <div className="modal-actions">
-          <button type="button" onClick={onClose}>
-            Cancel
-          </button>
+          <CancelButton />
           <button className="primary" disabled={editing.previewing || editing.stale} type="submit">
-            {editing.previewing ? "Loading preview…" : "Preview group"}
+            {editing.previewing ? "Loading preview…" : "Preview recipe"}
           </button>
         </div>
       </form>

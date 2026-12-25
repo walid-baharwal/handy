@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { PageHeader } from "../../components/ui";
+import { Modal, PageHeader } from "../../components/ui";
 import {
   aggregateStatus,
   canStop,
@@ -15,6 +15,8 @@ import "./service-console.css";
 export function RunningView(
   props: CommonViewProps & {
     logs: LogEntry[];
+    labName?: string;
+    expired?: boolean;
     selected: string | null;
     onSelect: (id: string | null) => void;
     onClear: () => void;
@@ -26,6 +28,7 @@ export function RunningView(
     onLoadOlder?: () => void;
   },
 ) {
+  const [confirmClear, setConfirmClear] = useState(false);
   const [localSearch, setLocalSearch] = useState("");
   const search = props.search ?? localSearch;
   const setSearch = props.onSearch ?? setLocalSearch;
@@ -72,14 +75,18 @@ export function RunningView(
   if (query) emptyMessage = "No logs match your search.";
   else if (selected) emptyMessage = "No logs for this service yet.";
   const selectedEntry = selectedInstance ? props.runtime.get(selectedInstance) : undefined;
+  const pending = selected ? props.pendingAction?.({ kind: "command", id: selected }) : undefined;
   const selectedCanStop = canStop(
     selectedEntry?.status,
-    selectedCommand?.stopCommand,
+    selectedCommand?.execution?.cleanup?.executable || selectedCommand?.stopCommand,
     selectedEntry?.managed,
     selectedEntry?.cleanupPending,
   );
   const allStatus = aggregateStatus(
-    commands.map((command) => scopedRuntimeEntry(props.runtime, props.labId, command.id)?.status),
+    commands.map((command) => {
+      const entry = scopedRuntimeEntry(props.runtime, props.labId, command.id);
+      return entry?.statusUnknown ? "unknown" : entry?.status;
+    }),
   )
     .toLowerCase()
     .replace(" ", "-");
@@ -105,6 +112,31 @@ export function RunningView(
 
   return (
     <section className="running-page">
+      {confirmClear && (
+        <Modal
+          title={`Clear all logs in ${props.labName ?? props.labId}?`}
+          subtitle="This clears retained logs for every service in this lab, including lines hidden by filters. This cannot be undone."
+          onClose={() => setConfirmClear(false)}
+        >
+          <form onSubmit={(event) => event.preventDefault()}>
+            <div className="modal-actions">
+              <button type="button" onClick={() => setConfirmClear(false)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="danger-text"
+                onClick={() => {
+                  setConfirmClear(false);
+                  props.onClear();
+                }}
+              >
+                Clear all logs
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
       <PageHeader
         eyebrow="Control room / live output"
         title="Console"
@@ -125,7 +157,7 @@ export function RunningView(
           </button>
           {commands.map((command) => {
             const entry = scopedRuntimeEntry(props.runtime, props.labId, command.id);
-            const status = entry?.status ?? "stopped";
+            const status = entry?.statusUnknown ? "unknown" : (entry?.status ?? "stopped");
             return (
               <button
                 className={selected === command.id ? "selected" : ""}
@@ -159,7 +191,11 @@ export function RunningView(
               placeholder="Search session logs…"
             />
             <span>
-              {visibleLogs.length} {visibleLogs.length === 1 ? "line" : "lines"}
+              <span>
+                {visibleLogs.length} {visibleLogs.length === 1 ? "line" : "lines"}
+              </span>{" "}
+              loaded{!console.isFollowing && " · Paused"}
+              {props.expired && " · Older logs expired"}
             </span>
             {props.hasOlder && (
               <button
@@ -178,10 +214,14 @@ export function RunningView(
             >
               {console.isFollowing ? "Following" : "Jump to latest"}
             </button>
-            <button disabled={visibleLogs.length === 0} onClick={copyVisibleLogs}>
+            <button
+              disabled={visibleLogs.length === 0}
+              title="Copy all loaded matching lines"
+              onClick={copyVisibleLogs}
+            >
               {copyLabel}
             </button>
-            <button disabled={props.logs.length === 0} onClick={props.onClear}>
+            <button disabled={props.logs.length === 0} onClick={() => setConfirmClear(true)}>
               Clear lab logs
             </button>
             {selected && (
@@ -193,7 +233,9 @@ export function RunningView(
               </button>
             )}
             {selected &&
-              (selectedCanStop ? (
+              (pending || selectedEntry?.statusUnknown ? (
+                <button disabled>{pending || "Status unknown"}</button>
+              ) : selectedCanStop ? (
                 <button
                   className="stop"
                   onClick={() => props.onStop({ kind: "command", id: selected })}

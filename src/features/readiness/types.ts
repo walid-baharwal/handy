@@ -34,7 +34,13 @@ export interface GraphNode {
 export interface PlannedAcquisition {
   serviceId: string;
   instanceId: string;
-  action: "launch" | "checkExisting" | "waitForAdmission" | "observeRemote" | "cleanupRequired";
+  action:
+    | "launch"
+    | "checkStatus"
+    | "checkExisting"
+    | "waitForAdmission"
+    | "observeRemote"
+    | "cleanupRequired";
   current?: NonNullable<ReadinessNodeResult["evidence"]>;
 }
 

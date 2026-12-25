@@ -31,11 +31,16 @@ git diff --check
 pnpm format:check
 pnpm build
 pnpm test:frontend
+pnpm exec playwright install --only-shell chromium
+pnpm test:browser
+python3 tests/compose-service.py
 cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --locked
 pnpm test:core
 pnpm test
 git diff --check origin/main...HEAD
 ```
+
+Run `pnpm build` before `pnpm test:browser`. The runner serves `dist/` over a temporary loopback port and discovers `tests/*-browser.cjs`. The log fixture bundles a test-only entry for the production console component. Linux CI installs the pinned Chromium headless shell with its shared libraries and archives only fixture names, exit codes and signals on failure. For a local system Chromium, set `HANDY_CHROME` to its executable path in place of installing the pinned shell.
 
 Include new tests in the commands CI actually runs. Currently `test:frontend` names one test file. Extend the script when adding files. Use the Windows runner in [test-native.mjs](../../scripts/test-native.mjs). Keep core tests independent of a display. For timing failures, capture the first failure, replace timing guesses with a bounded condition, and cover the case in PR CI under normal suite concurrency.
 
@@ -45,7 +50,7 @@ Include new tests in the commands CI actually runs. Currently `test:frontend` na
 2. In phase 1 exercise the packaged UI and a real stdio MCP client. Repeat after the CLI lands, changes to IPC/packaging and at final acceptance. For intermediate phases run the relevant scenario in the phase checklist. Rebuild after changes to the tested code.
 3. Verify the exact process counts, matching runtime and owner identities, safe retries, disconnect/reconnect, scoped release, bounded logs, secret redaction and clean tray quit/reopen. Extend the harness as new controls land. Check accessible names, keyboard navigation, pending and error states for changed desktop flows.
 4. Record the tested source SHA, package and binary SHA-256, OS, commands, expected and observed results, any failures and sanitized evidence. Keep screenshots, compact snapshots and reports under a dated phase directory in `docs/evidence/` when useful. Exclude credentials, real machine paths, raw environment values, local connection files, full journals and binary packages.
-5. On Linux, Windows and both Mac architectures, distinguish compilation, automated tests, package creation and actual packaged execution. Label any unrun desktop scenario explicitly. The current CI matrix builds packages but does not run the Linux native UI harness.
+5. On Linux, Windows and both Mac architectures, distinguish compilation, automated tests, package creation and actual packaged execution. Label any unrun desktop scenario explicitly. Linux main-branch CI tests an extracted RPM through both the native UI harness and the tray and no-tray fixture. Each uses its own D-Bus session and disposable profile.
 
 ## Merge and resume
 

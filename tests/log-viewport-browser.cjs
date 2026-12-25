@@ -12,17 +12,14 @@ const assert = require("node:assert/strict");
     page.setDefaultTimeout(4000);
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
-    await page.route(
-      (url) => url.pathname === "/src/main.tsx",
-      (route) =>
-        route.fulfill({
-          contentType: "text/javascript",
-          body: `
-import React from '/node_modules/.vite/deps/react.js';
-import ReactDOM from '/node_modules/.vite/deps/react-dom_client.js';
+    const fixture = `
+import React from 'react';
+import ReactDOM from 'react-dom/client';
 const {useState}=React;
 import {RunningView} from '/src/features/running/index.tsx';
 import '/src/styles.css';
+import '/src/features/workspace/workspace.css';
+
 const labId='fixture', instanceId='7:fixtureapi';
 const logs=(start,count)=>Array.from({length:count},(_,index)=>{
  const sequence=start+index;
@@ -65,8 +62,28 @@ function Fixture(){
    view));
 }
 ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(Fixture));
-`,
-        }),
+`;
+    // Bundle only this test harness. The app's HTML and CSS are served unchanged,
+    // with no dependency on Vite's private optimized dependency cache.
+    const { build } = await import("vite");
+    const { output } = await build({
+      logLevel: "error",
+      plugins: [{
+        name: "log-fixture",
+        resolveId(id) { if (id === "log-fixture") return "\0log-fixture"; },
+        load(id) { if (id === "\0log-fixture") return fixture; },
+      }],
+      build: { cssCodeSplit: false, write: false, rollupOptions: { input: "log-fixture" } },
+    });
+    const entry = output.find(item => item.type === "chunk" && item.isEntry);
+    const style = output.find(item => item.fileName.endsWith(".css"));
+    await page.route(
+      url => url.pathname === "/src/main.tsx" || /^\/assets\/index-[^/]+\.js$/.test(url.pathname),
+      route => route.fulfill({ contentType: "text/javascript", body:
+        (new URL(route.request().url()).pathname === "/src/main.tsx"
+          ? "const style=document.createElement('style');style.textContent="+JSON.stringify(style.source)+";document.head.append(style);"
+          : "") + entry.code }),
+
     );
     await page.goto(process.env.HANDY_UI_URL ?? "http://127.0.0.1:4181/");
     const panel = page.locator(".console");
@@ -80,6 +97,13 @@ ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(
         results.push({ name, pass: false, error: e.message });
       }
     }
+    await check("clearing filtered logs requires whole lab scope confirmation",async()=>{
+      await page.getByRole("button",{name:"Clear lab logs"}).click();
+      const prompt=page.getByRole("dialog",{name:"Clear all logs in fixture?"});
+      await prompt.getByText(/every service/).waitFor();
+      await prompt.getByRole("button",{name:"Cancel"}).click();
+      assert.ok(await page.locator(".log-line").count()>0);
+    });
     const bottom = () => panel.evaluate((e) => e.scrollHeight - e.scrollTop - e.clientHeight);
     const wheel = async (y) => {
       await panel.hover();
@@ -215,6 +239,35 @@ ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(
       const after = await topRow();
       assert.equal(after.key, before.key);
       assert.ok(Math.abs(after.offset - before.offset) <= 2, JSON.stringify({ after, before }));
+    });
+    await check("sustained output keeps the rendered window bounded", async () => {
+      const session = await page.context().newCDPSession(page);
+      await session.send("Performance.enable");
+      const metrics = async () => Object.fromEntries(
+        (await session.send("Performance.getMetrics")).metrics.map(({name, value}) => [name, value])
+      );
+      const sample = async (work) => {
+        const before = await metrics();
+        await work();
+        const after = await metrics();
+        return {
+          rendererBusyPercent: Math.round(100 * (after.TaskDuration - before.TaskDuration) /
+            (after.Timestamp - before.Timestamp)),
+          jsHeapMiB: Math.round(after.JSHeapUsedSize / 1048576),
+        };
+      };
+      const idle = await sample(() => page.waitForTimeout(1000));
+      await page.getByRole("button", { name: "Jump to latest" }).click();
+      const streaming = await sample(async () => {
+        for (let batch = 0; batch < 20; batch++) {
+          await page.evaluate(first => window.addLogs(first, 100), 15022 + 100 * batch);
+          await page.waitForTimeout(50);
+        }
+        await panel.getByText("line-[17021]", { exact: false }).waitFor();
+      });
+      assert.ok((await page.locator(".log-line").count()) < 90);
+      assert.ok((await bottom()) <= 24);
+      console.log(JSON.stringify({ idle, streaming }));
     });
     await check(
       "controlled search renders native matches whose returned prefix omits the query",

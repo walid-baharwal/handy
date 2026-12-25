@@ -112,11 +112,11 @@ Use **Recipes → Export recipe** in the desktop or `handy recipes export --reci
 Set a command's optional status command when you want Handy to recognize a service started from another terminal or before Handy opened. Handy runs the check from the command's working directory when it starts, then every 15 seconds.
 
 - Exit code `0` means the service is running.
-- Any other exit code means the service is stopped.
-- Handy stops a service it detected outside the app only when you configure a stop command.
+- Exit code `1` means stopped. Other exits, unavailable checks and timeouts now mean unknown and block a new launch. Update older probes that return other codes for a confirmed stop.
+- A normal release leaves an external service running. To stop one explicitly, review its exact status and stop commands in Default. The stop command must verify the intended instance itself.
 - Quitting Handy leaves externally started services running.
 
-Docker Compose suggestions include status and stop commands. Handy treats the Compose command as running while at least one container reports a running state.
+Compose detection now suggests a read-only service listing. Replace older detector-generated project-wide controls before running them. See [manage a pre-existing Compose service](docs/agent-control.md#manage-a-pre-existing-compose-service) for a scoped Linux example.
 
 Handy keeps direct child-process tracking for commands without a status command. Process-name matching is not used because unrelated programs can share the same executable or command line.
 

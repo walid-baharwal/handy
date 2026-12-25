@@ -64,6 +64,7 @@ pub struct RuntimeEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub applied_limits: Option<crate::execution_bindings::docker_lifecycle::DockerLimits>,
     pub status: ProcessStatus,
+    pub status_unknown: bool,
     pub managed: bool,
     pub cleanup_pending: bool,
     pub health: String,
@@ -135,6 +136,61 @@ struct LaunchRecord {
 enum Invocation {
     Shell(String),
     Program(Program),
+}
+
+impl Invocation {
+    fn compose_down(&self) -> bool {
+        // Recognize direct Compose commands, including common global options.
+        // Shell scripts and aliases still require review by the owner.
+        fn subcommand<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<&'a str> {
+            while let Some(word) = words.next() {
+                match word {
+                    "-f"
+                    | "--file"
+                    | "-p"
+                    | "--project-name"
+                    | "--project-directory"
+                    | "--context"
+                    | "-c"
+                    | "-h"
+                    | "--host"
+                    | "--config"
+                    | "--profile"
+                    | "--env-file"
+                    | "--ansi"
+                    | "--progress"
+                    | "--parallel" => {
+                        words.next();
+                    }
+                    option if option.starts_with('-') => {}
+                    command => return Some(command),
+                }
+            }
+            None
+        }
+        let parts: Vec<_> = match self {
+            Self::Shell(script) => script
+                .split(|c: char| c.is_whitespace() || ";&|".contains(c))
+                .filter(|part| !part.is_empty())
+                .map(|part| part.trim_matches(['\'', '"']).to_ascii_lowercase())
+                .collect(),
+            Self::Program(program) => std::iter::once(&program.executable)
+                .chain(&program.args)
+                .map(|part| part.to_ascii_lowercase())
+                .collect(),
+        };
+        parts.iter().enumerate().any(|(index, word)| {
+            let mut args = parts[index + 1..].iter().map(String::as_str);
+            let name = word
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches(".exe");
+            let compose = name == "docker-compose"
+                || (name == "docker" && subcommand(&mut args) == Some("compose"));
+            compose && subcommand(&mut args) == Some("down")
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -737,7 +793,11 @@ impl RuntimeManager {
             .map_err(|_| "Status check could not start")?;
         let pid = child.id();
         match timeout(STATUS_TIMEOUT, child.wait()).await {
-            Ok(Ok(status)) => Ok(status.success()),
+            Ok(Ok(status)) => match status.code() {
+                Some(0) => Ok(true),
+                Some(1) => Ok(false),
+                _ => Err("Status unavailable. Expected exit 0 for running or 1 for stopped"),
+            },
             Ok(Err(_)) => Err("Status check failed"),
             Err(_) => {
                 if let Some(pid) = pid {
@@ -818,7 +878,8 @@ impl RuntimeManager {
                     ProcessStatus::Stopped
                 };
                 if state.entries.get(key).is_none_or(|entry| {
-                    entry.status != status
+                    entry.status_unknown
+                        || entry.status != status
                         || entry.generation_id != generation.map(|id| id.to_string())
                 }) {
                     self.set_status(&mut state, key, generation, status, None);
@@ -837,7 +898,14 @@ impl RuntimeManager {
                 Ok(())
             }
             Err(error) => {
+                let entry = state
+                    .entries
+                    .entry(key.clone())
+                    .or_insert_with(|| stopped_entry(key));
+                entry.status_unknown = true;
+                entry.health = "unknown".into();
                 if state.status_warnings.insert(key.clone()) {
+                    self.changes.notify();
                     self.push_log(key, generation, LogStream::System, error.into());
                 }
                 Err(format!("STATUS_UNAVAILABLE: {error}"))
@@ -974,7 +1042,22 @@ impl RuntimeManager {
         revision: u64,
         observe_existing: bool,
     ) -> Result<StartDisposition, String> {
+        // Block known project-wide cleanup forms. Trusted user scripts remain responsible
+        // for verifying their own exact external target.
+        if settings
+            .stop_script
+            .as_ref()
+            .is_some_and(Invocation::compose_down)
+        {
+            return Err(
+                "COMPOSE_SCOPE_REQUIRED: replace project-wide down with a scoped service command"
+                    .into(),
+            );
+        }
         let mut state = self.state.lock().unwrap();
+        if observe_existing && state.status_warnings.contains(key) {
+            return Err("STATUS_UNAVAILABLE: check service status before starting".into());
+        }
         if state.containers.contains_key(key) {
             return Err("INSTANCE_CONFLICT: the instance already uses the Docker backend".into());
         }
@@ -1046,9 +1129,17 @@ impl RuntimeManager {
             &settings.command,
             settings.cwd.clone(),
         );
+        let generation = Uuid::new_v4();
+        if let Some(records) = self.lab_records.get() {
+            records.begin_process(key, generation).map_err(|_| {
+                "PROCESS_CHECKPOINT_FAILED: check pending process reviews and profile storage"
+                    .to_owned()
+            })?;
+        }
         let mut child = match process.spawn() {
             Ok(child) => child,
             Err(error) => {
+                self.finish_process_intent(key, generation);
                 self.set_status(&mut state, key, None, ProcessStatus::Failed, None);
                 self.push_log(
                     key,
@@ -1062,7 +1153,6 @@ impl RuntimeManager {
         let pid = child
             .id()
             .ok_or_else(|| "The process started without a process id".to_string())?;
-        let generation = Uuid::new_v4();
         let launch = Arc::new(LaunchRecord {
             generation,
             isolated_root,
@@ -1178,6 +1268,21 @@ impl RuntimeManager {
         Ok(StartDisposition::Managed)
     }
 
+    fn finish_process_intent(&self, key: &InstanceKey, generation: Uuid) {
+        if self
+            .lab_records
+            .get()
+            .is_some_and(|records| records.end_process(key, &generation.to_string()).is_err())
+        {
+            self.push_log(
+                key,
+                Some(generation),
+                LogStream::System,
+                "Could not clear the process checkpoint. Review the service on reopen.".into(),
+            );
+        }
+    }
+
     fn child_exited(
         &self,
         key: &InstanceKey,
@@ -1214,6 +1319,7 @@ impl RuntimeManager {
             }
         }
         if !state.cleanup.contains_key(key) && !stopping {
+            self.finish_process_intent(key, generation);
             state.launches.remove(key);
         }
         let status = if stopping && state.cleanup.contains_key(key) {
@@ -1228,7 +1334,8 @@ impl RuntimeManager {
 
     #[cfg(test)]
     async fn stop(&self, command: &HandyCommand, project: &Project) -> Result<(), String> {
-        self.release(command, project, true).await.map(|_| ())
+        let external = !self.entry(&command.id).managed;
+        self.release(command, project, external).await.map(|_| ())
     }
 
     pub async fn release(
@@ -1253,10 +1360,6 @@ impl RuntimeManager {
         project: &Project,
         explicit_desktop: bool,
     ) -> Result<bool, String> {
-        let container = self.state.lock().unwrap().containers.contains_key(key);
-        if container {
-            return self.release_container(key).await;
-        }
         let desktop = if explicit_desktop {
             let definition = self
                 .state
@@ -1265,12 +1368,27 @@ impl RuntimeManager {
                 .definitions
                 .get(key.command_id())
                 .cloned();
-            Some(LaunchSettings::from_definition(
-                command,
-                project,
-                &self.environment,
-                definition,
-            )?)
+            let settings =
+                LaunchSettings::from_definition(command, project, &self.environment, definition)?;
+            if settings
+                .stop_script
+                .as_ref()
+                .is_some_and(Invocation::compose_down)
+            {
+                return Err("COMPOSE_SCOPE_REQUIRED: use a scoped stop".into());
+            }
+            let Some(probe) = settings.status_script.as_ref() else {
+                return Err("STATUS_UNAVAILABLE: external stop requires a status command".into());
+            };
+            if settings.stop_script.is_none()
+                || Self::check_status(&settings.environment, probe, settings.cwd.clone()).await
+                    != Ok(true)
+            {
+                return Err(
+                    "STATUS_UNAVAILABLE: refresh before stopping an external service".into(),
+                );
+            }
+            Some(settings)
         } else {
             None
         };
@@ -1287,13 +1405,25 @@ impl RuntimeManager {
         desktop: Option<LaunchSettings>,
     ) -> Result<bool, String> {
         let container = self.state.lock().unwrap().containers.contains_key(key);
-        if container {
+        if container && desktop.is_none() {
             return self.release_container(key).await;
         }
         let (control, cleanup, generation) = {
             let mut state = self.state.lock().unwrap();
             if state.releasing.contains(key) {
                 return Err("CLEANUP_PENDING: release is already in progress".into());
+            }
+            if desktop.is_some()
+                && (state.launches.contains_key(key)
+                    || state.containers.contains_key(key)
+                    || !state.entries.get(key).is_some_and(|entry| {
+                        entry.status == ProcessStatus::Running
+                            && !entry.status_unknown
+                            && !entry.managed
+                            && entry.generation_id.is_none()
+                    }))
+            {
+                return Err("STATUS_UNAVAILABLE: external service changed".into());
             }
             if !state.cleanup.contains_key(key)
                 && state
@@ -1317,6 +1447,31 @@ impl RuntimeManager {
                 }
             }
             let control = state.controls.get(key).cloned();
+            // A foreground bridge can exit without stopping its service. During a
+            // requested release, keep its frozen probe and checkpoint until verified.
+            // Retrying this cleanup only probes, it never signals a surviving peer.
+            if control.is_some() && !state.cleanup.contains_key(key) {
+                if let Some(settings) = state
+                    .launches
+                    .get(key)
+                    .map(|launch| Arc::clone(&launch.settings))
+                    .filter(|settings| {
+                        settings.status_script.is_some()
+                            && settings.stop_script.is_none()
+                            && !settings.one_shot
+                    })
+                {
+                    state.cleanup.insert(
+                        key.clone(),
+                        Cleanup {
+                            settings,
+                            script_completed: true,
+                            owned: true,
+                            failed: false,
+                        },
+                    );
+                }
+            }
             let cleanup = state
                 .cleanup
                 .get(key)
@@ -1443,7 +1598,9 @@ impl RuntimeManager {
             return Err(format!("STOP_FAILED: {error}"));
         }
         state.cleanup.remove(key);
-        state.launches.remove(key);
+        if let Some(launch) = state.launches.remove(key) {
+            self.finish_process_intent(key, launch.generation);
+        }
         self.set_status(&mut state, key, generation, ProcessStatus::Stopped, None);
         if cleanup.is_some() {
             self.push_log(
@@ -1566,6 +1723,7 @@ impl RuntimeManager {
         }
         entry.generation_id = generation.map(|id| id.to_string());
         entry.worktree = worktree;
+        entry.status_unknown = false;
         entry.status = status;
         entry.exit_code = exit_code;
         entry.managed =
@@ -1814,6 +1972,7 @@ fn stopped_entry(key: &InstanceKey) -> RuntimeEntry {
         applied_limits: None,
         health: "unknown".into(),
         status: ProcessStatus::Stopped,
+        status_unknown: false,
         managed: false,
         cleanup_pending: false,
         exit_code: None,
@@ -1991,6 +2150,32 @@ fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compose_down_is_a_subcommand_not_a_service_or_path() {
+        assert!(Invocation::Program(Program {
+            executable: "docker".into(),
+            args: ["compose", "-f", "/tmp/with space/compose.yaml", "down"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        })
+        .compose_down());
+        for script in [
+            "docker compose -f /tmp/down/compose.yaml stop api",
+            "docker compose stop down",
+            "docker compose -p down stop api",
+        ] {
+            assert!(!Invocation::Shell(script.into()).compose_down(), "{script}");
+        }
+        for script in [
+            "docker --context local compose down",
+            "docker compose -p test -f compose.yml down -v",
+            "/usr/bin/docker-compose down",
+        ] {
+            assert!(Invocation::Shell(script.into()).compose_down(), "{script}");
+        }
+    }
 
     #[cfg(unix)]
     fn long_running() -> &'static str {

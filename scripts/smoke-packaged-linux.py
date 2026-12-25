@@ -8,6 +8,7 @@ No test hooks, configuration-file edits, Vite server or alternative runtime are 
 import argparse
 import definition_scenario
 import agent_scenario
+import workspace_scenario
 import hashlib
 import json
 import os
@@ -141,13 +142,13 @@ class NativeUI:
                 if node.get_role() != Atspi.Role.TABLE:
                     continue
                 table = node.get_table_iface()
-                if table is None or table.get_n_columns() != 4:
+                if table is None or table.get_n_columns() != 5:
                     continue
                 for row in range(table.get_n_rows()):
                     header = table.get_accessible_at(row, 0)
                     if recipe_name not in text(header).splitlines():
                         continue
-                    controls = table.get_accessible_at(row, 3)
+                    controls = table.get_accessible_at(row, 4)
                     if controls is not None and self.find(BUTTON_ROLE, button, controls):
                         return controls
             except GLib.Error:
@@ -191,9 +192,9 @@ def normalized_labels(node):
 
 
 def record_stack_editor_controls(application, evidence):
-    labels = {"Add a stack", "Preview project", "Project folder", "Project name",
+    labels = {"Add a stack", "Preview stack", "Stack folder", "Stack name",
               "Command name", "Start executable", "Start arguments as a JSON array",
-              "New recipe", "Group name", "Add targets", "Preview group",
+              "New recipe", "Recipe name", "Add targets", "Preview recipe",
               "Console", "Services with session output", "Session log output"}
     console_labels = ("All services", "API fixture", "Shared fixture", "Worker fixture")
     found = []
@@ -359,9 +360,12 @@ def run(args):
             time.sleep(0.3)
         tray = TrayHost()
         desktop = Atspi.get_desktop(0)
+        startup = time.monotonic()
         app = subprocess.Popen([str(args.binary)], stdout=native_log, stderr=native_log)
         application = wait_for("packaged desktop", lambda: packaged_application(desktop, app.pid))
         ui = NativeUI(application, args.xdotool)
+        wait_for("initial stack action", lambda: ui.find(BUTTON_ROLE, "Add a stack"))
+        report["freshProfileMs"] = round(1000 * (time.monotonic() - startup))
         ui.click("Enable local automation")
         wait_for("MCP enabled through UI", connection_file.exists)
         client = McpClient(args.binary, connection_file, native_log)
@@ -392,9 +396,9 @@ def run(args):
             return {"WIDTH=880", "HEIGHT=600"} <= set(geometry.splitlines())
         wait_for("880×600 window", minimum_geometry)
         ui.click("Add a stack", pointer=True)
-        wait_for("project editor", lambda: ui.find(BUTTON_ROLE, "Preview project"))
-        ui.fill("Project folder", str(lab))
-        ui.fill("Project name", "Packaged smoke lab")
+        wait_for("project editor", lambda: ui.find(BUTTON_ROLE, "Preview stack"))
+        ui.fill("Stack folder", str(lab))
+        ui.fill("Stack name", "Packaged smoke lab")
         services = ["API fixture", "Shared fixture", "Worker fixture"]
         for index, name in enumerate(services):
             ui.click("＋ Add manually")
@@ -402,7 +406,7 @@ def run(args):
             ui.fill("Start executable", "/usr/bin/python3", index=index)
             ui.fill("Start arguments as a JSON array", json.dumps(["-u", str(service), str(index)]), index=index)
         (evidence / "project-editor.txt").write_text(text(application))
-        ui.click("Preview project")
+        ui.click("Preview stack")
         ui.click("Apply changes")
         wait_for("saved project", lambda: len(client.tool("handy_snapshot")["config"]["commands"]) == 3)
         report["checks"].append("Project editor preview and apply worked at 880×600")
@@ -417,18 +421,19 @@ def run(args):
         wait_for("definition edits enabled", lambda: ui.find(Atspi.Role.TOGGLE_BUTTON, "Allow definition edits").get_state_set().contains(Atspi.StateType.CHECKED))
         ui.click("02 Recipes")
         ui.click("New recipe")
-        ui.fill("Group name", "Unsaved desktop draft")
+        ui.fill("Recipe name", "Unsaved desktop draft")
         definition_scenario.apply_and_check(cli, change, lab / "0.starts", ui, application, text,
                                             wait_for, "Unsaved desktop draft", button_role=BUTTON_ROLE)
         report["checks"].append("CLI authorization, competing previews and exact retry preserved stale desktop draft without execution")
         ui.click("Cancel")
+        ui.click("Discard changes")
         for name, selections in [("UI recipe", services[:2]), ("Agent recipe", services[1:])]:
             ui.click("New recipe")
-            ui.fill("Group name", name)
+            ui.fill("Recipe name", name)
             for selection in selections:
                 checkbox = wait_for("target " + selection, lambda: ui.find(Atspi.Role.CHECK_BOX, selection, exact=False))
                 checkbox.get_action_iface().do_action(0)
-            ui.click("Preview group")
+            ui.click("Preview recipe")
             ui.click("Apply changes")
             wait_for("saved " + name, lambda: any(g["name"] == name for g in client.tool("handy_snapshot")["config"]["groups"].values()))
             wait_for("desktop saved " + name, lambda: ui.recipe_controls(name, "Run"))
@@ -525,6 +530,7 @@ def run(args):
         report["checks"].append("MCP retry and reconnect preserved both acquisitions without duplicate processes")
         ui.click("02 Recipes")
         ui.click("Stop", wait_for("UI recipe stop", lambda: ui.recipe_controls("UI recipe", "Stop")))
+        ui.click("Release my run")
         checkpoint("02-ui-released", {services[0]: "stopped", services[1]: "running", services[2]: "running"})
         report["checks"].append("UI released its recipe; shared and worker processes remained running for the agent recipe")
         client.operation(client.tool("handy_stop", {"requestId": str(uuid.uuid4()), "expectedSessionId": both["sessionId"],
@@ -567,9 +573,12 @@ def run(args):
         tray.quit()
         assert app.wait(timeout=15) == 0
         report["checks"].append("Quit Handy through the native tray menu exited cleanly")
+        startup = time.monotonic()
         app = subprocess.Popen([str(args.binary)], stdout=native_log, stderr=native_log)
         application = wait_for("reopened packaged UI", lambda: packaged_application(desktop, app.pid))
         ui = NativeUI(application, args.xdotool)
+        wait_for("stack restored", lambda: ui.find(None, "More for Packaged smoke lab"))
+        report["restoredProfileMs"] = round(1000 * (time.monotonic() - startup))
         wait_for("automation restored", lambda: ui.find(BUTTON_ROLE, "Disable access"))
         wait_for("reopened automation enabled", connection_file.exists)
         fresh_connection = json.loads(connection_file.read_text())
@@ -650,11 +659,14 @@ def run(args):
         report["checks"].append("Packaged CLI moved a sanitized recipe to a fresh profile, required edit access, replayed its exact ID mapping and blocked execution with unresolved bindings")
         pregrant = subprocess.run([str(args.binary), "--connection", str(connection_file), "control", "list", "--json"], capture_output=True, text=True, timeout=45)
         assert pregrant.returncode == 3 and json.loads(pregrant.stdout)["error"]["code"] == "FULL_AGENT_CONTROL_DISABLED", pregrant.stdout
+        ui.click("Automation settings", role=Atspi.Role.UNKNOWN)
         ui.click("Full agent control", role=Atspi.Role.TOGGLE_BUTTON)
         wait_for("full control enabled", lambda: ui.find(Atspi.Role.TOGGLE_BUTTON, "Full agent control").get_state_set().contains(Atspi.StateType.CHECKED))
         owner_workspace = recipient / "owner-fixture"
         owner_workspace.mkdir()
         report["agentControl"] = agent_scenario.exercise(args.binary, connection_file, owner_workspace)
+        workspace_scenario.exercise(args.binary, connection_file, owner_workspace, ui, wait_for, BUTTON_ROLE, Atspi)
+        report["checks"].append("32 services searchable by keyboard, detail and logs by pointer, scope and focus retained")
         report["checks"].append("Owner-granted CLI created, trusted, ran, released, updated and removed a fixture without implicit execution")
         ui.click("Full agent control", role=Atspi.Role.TOGGLE_BUTTON)
         wait_for("full control revoked", lambda: not ui.find(Atspi.Role.TOGGLE_BUTTON, "Full agent control").get_state_set().contains(Atspi.StateType.CHECKED))

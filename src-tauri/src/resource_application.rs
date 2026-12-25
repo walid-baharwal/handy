@@ -523,6 +523,7 @@ impl HandyApplication {
                 }
                 AcquisitionAction::CheckExisting if item.current.is_some() => "existing",
                 AcquisitionAction::CheckExisting
+                | AcquisitionAction::CheckStatus
                 | AcquisitionAction::WaitForAdmission
                 | AcquisitionAction::CleanupRequired => {
                     result.unresolved_service_ids.push(item.service_id.clone());

@@ -22,6 +22,12 @@ import type {
 } from "./types";
 import "./resources.css";
 
+function sampleAge(timestamp?: number | null) {
+  if (!timestamp || timestamp > Date.now()) return "Sample age unknown";
+  const seconds = Math.floor((Date.now() - timestamp) / 1000);
+  return `${new Date(timestamp).toLocaleTimeString()} · ${seconds}s ago${seconds > 15 ? " · Stale" : ""}`;
+}
+
 const dimensions = {
   cpu: "CPU",
   memory: "Memory",
@@ -95,6 +101,17 @@ export function ResourcesView({
     (base.sessionId !== policy.sessionId ||
       base.policyRevision !== policy.policyRevision ||
       base.configRevision !== configRevision);
+  // An unrelated policy change can be reviewed without retyping staged requests.
+  // Never transfer a draft to a different session or a changed service definition.
+  const canRefreshDraft =
+    policy &&
+    base &&
+    policy.sessionId === base.sessionId &&
+    policy.configRevision === configRevision &&
+    base.configRevision === configRevision &&
+    draft.every((change) =>
+      policy.services.some((service) => service.serviceId === change.serviceId),
+    );
   const name = (id: string) => config.commands[id]?.name ?? id;
 
   useEffect(() => {
@@ -260,7 +277,7 @@ export function ResourcesView({
             <h2>Host availability</h2>
             {status && (
               <small>
-                Sampled {new Date(status.host.sampledAt).toLocaleTimeString()}
+                Sampled {sampleAge(status.host.sampledAt)}
                 {status.host.cpuEstimate ? " · CPU estimated" : ""}
               </small>
             )}
@@ -278,9 +295,13 @@ export function ResourcesView({
                 {dimensions[item.dimension]} {item.deviceId}
               </strong>
               <small>
-                {formatCapacity(item, item.available)} available ·{" "}
-                {formatCapacity(item, item.reserve)} reserved · {formatCapacity(item, item.usable)}{" "}
-                usable
+                {item.available == null
+                  ? "Available capacity unknown"
+                  : formatCapacity(item, item.available) + " available"}{" "}
+                · {formatCapacity(item, item.reserve)} reserved ·{" "}
+                {item.usable == null
+                  ? "Usable capacity unknown"
+                  : formatCapacity(item, item.usable) + " usable"}
               </small>
               <small>
                 {formatCapacity(item, item.total)} total · {metric?.reason ?? metric?.source}
@@ -367,7 +388,10 @@ export function ResourcesView({
         {policy?.services.map((service) => {
           const observed = usage.find((item) => item.serviceId === service.serviceId);
           const current = observed && runtime.get(observed.instanceId);
-          const measured = current?.generationId === observed?.generationId ? observed : undefined;
+          const measured =
+            current?.generationId && current.generationId === observed?.generationId
+              ? observed
+              : undefined;
           return (
             <div className="resource-detail resource-service" key={service.serviceId}>
               <div>
@@ -400,9 +424,7 @@ export function ResourcesView({
                     {formatCpu(measured.peakCpuMillicores)}) · Memory{" "}
                     {formatBytes(measured.memoryBytes)} (peak{" "}
                     {formatBytes(measured.peakMemoryBytes)}){" "}
-                    {measured.sampledAt
-                      ? `· ${new Date(measured.sampledAt).toLocaleTimeString()}`
-                      : ""}
+                    {measured.sampledAt ? `· ${sampleAge(measured.sampledAt)}` : ""}
                     {measured.unavailableReason && ` · ${measured.unavailableReason}`}
                   </small>
                 )}
@@ -418,8 +440,22 @@ export function ResourcesView({
           <div className="modal-actions">
             {stale && (
               <small role="status">
-                Definitions or policy changed. Discard this batch and review the current policy.
+                {canRefreshDraft
+                  ? "Resource policy changed. Keep the draft and review its impact again."
+                  : "Definitions or session changed. Discard this batch and review the current policy."}
               </small>
+            )}
+            {stale && canRefreshDraft && (
+              <button
+                type="button"
+                disabled={busy || !!review}
+                onClick={() => {
+                  setBase(policy);
+                  setError("");
+                }}
+              >
+                Review against latest policy
+              </button>
             )}
             <button type="button" onClick={discard}>
               Discard batch

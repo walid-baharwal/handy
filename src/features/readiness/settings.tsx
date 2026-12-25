@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Modal } from "../../components/ui";
+import { CancelButton, Modal } from "../../components/ui";
 import { formatError } from "../../lib/runtime";
 import type { Config, DefinitionPreview, HandyCommand } from "../../types";
 import { DefinitionReview, EditConflict, useDefinitionReview } from "../definitions/review";
@@ -29,6 +29,7 @@ export function ReadinessSettings(props: {
   const { command, onClose } = props;
   const [stored, setStored] = useState<StoredReadiness>();
   const [endpoints, setEndpoints] = useState<EndpointView[]>([]);
+  const [attempt, retry] = useState(0);
   const [error, setError] = useState("");
   useEffect(() => {
     let disposed = false;
@@ -48,13 +49,28 @@ export function ReadinessSettings(props: {
     return () => {
       disposed = true;
     };
-  }, [command.id]);
+  }, [command.id, attempt]);
 
   if (stored) return <ReadinessForm {...props} stored={stored} endpoints={endpoints} />;
   return (
     <Modal title="Service readiness" subtitle={command.name} onClose={onClose}>
       <form>
-        {error ? <p role="alert">{error}</p> : <p role="status">Loading readiness settings…</p>}
+        {error ? (
+          <p role="alert">
+            {error}{" "}
+            <button
+              type="button"
+              onClick={() => {
+                setError("");
+                retry(attempt + 1);
+              }}
+            >
+              Retry
+            </button>
+          </p>
+        ) : (
+          <p role="status">Loading readiness settings…</p>
+        )}
       </form>
     </Modal>
   );
@@ -105,6 +121,8 @@ function ReadinessForm({
     <Modal
       title="Service readiness"
       subtitle={command.name}
+      dirty={JSON.stringify(policy) !== JSON.stringify(stored.policy)}
+      busy={flow.applying}
       onClose={() => {
         if (!flow.applying) onClose();
       }}
@@ -367,9 +385,7 @@ function ReadinessForm({
             </div>
           ))}
           <div className="modal-actions">
-            <button type="button" onClick={onClose}>
-              Cancel
-            </button>
+            <CancelButton />
             <button className="primary" type="submit" disabled={flow.previewing || flow.stale}>
               {flow.previewing ? "Loading preview…" : "Preview readiness settings"}
             </button>

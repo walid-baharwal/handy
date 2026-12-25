@@ -1,0 +1,335 @@
+/* Match the printed-paper shell while keeping interactive surfaces opaque. */
+:root {
+  --muted: #525f59;
+}
+:where(input, button, textarea, select, summary, [tabindex]):focus-visible {
+  outline: 3px solid var(--blue);
+  outline-offset: 2px;
+}
+:where(input, select, textarea):enabled:hover {
+  border-color: var(--ink);
+}
+button:disabled {
+  cursor: not-allowed;
+}
+button:active:not(:disabled) {
+  transform: translate(1px, 1px);
+  box-shadow: none;
+}
+.error-banner span,
+.modal,
+.shell-drawer {
+  overflow-wrap: anywhere;
+}
+:where(.modal, .shell-drawer, main) * {
+  scrollbar-color: #60736a #d9ddd3;
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+.runtime-panel.shell-activity {
+  gap: 4px 14px;
+  margin: 12px clamp(16px, 3vw, 42px) 0;
+  padding: 7px 12px;
+  font-size: 12px;
+  border: 1px solid var(--line);
+}
+.shell-activity .mcp-controls {
+  flex: 0 1 auto;
+  gap: 8px;
+}
+.shell-activity .mcp-copy {
+  flex: auto;
+}
+.shell-activity .mcp-copy small {
+  font-size: 11px;
+}
+#automation-access-help {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.workspace-totals {
+  font:
+    600 12px ui-monospace,
+    monospace;
+  margin-inline-end: auto;
+}
+.shell-disclosure[open] {
+  flex: 0 1 auto;
+}
+.shell-disclosure > summary {
+  padding: 6px 2px;
+}
+.shell-disclosure[open] > summary {
+  background: var(--lime);
+}
+.shell-drawer {
+  position: fixed;
+  top: var(--drawer-top, 130px);
+  right: clamp(18px, 3vw, 44px);
+  width: min(620px, 90vw);
+  max-height: calc(100dvh - var(--drawer-top, 130px) - 24px);
+  overflow: auto;
+  scrollbar-gutter: stable;
+  padding: 18px;
+  border: 2px solid var(--ink);
+  background: var(--paper);
+  box-shadow: 5px 5px 0 var(--ink);
+  z-index: 30;
+  font-size: 14px;
+}
+.shell-drawer > .mcp-actions {
+  margin-bottom: 12px;
+}
+.workspace-page {
+  padding: 16px clamp(16px, 3vw, 42px) 42px;
+}
+.workspace-page .page-header {
+  margin-bottom: 14px;
+  padding: 0;
+  border: none;
+  align-items: center;
+}
+.workspace-page .page-header h1 {
+  margin: 2px 0;
+  font-size: clamp(32px, 3.8vw, 50px);
+}
+.workspace-page .page-header p {
+  display: none;
+}
+.workspace-page .page-header small {
+  font-size: 11px;
+}
+.workspace-filters,
+.workspace-no-results {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px;
+  background: var(--paper);
+  border: 1px solid var(--ink);
+  border-bottom: 0;
+}
+.workspace-no-results {
+  border-bottom: 1px solid var(--ink);
+}
+.workspace-filters :is(select, input, button) {
+  width: auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 6px 8px;
+  font-size: 13px;
+  min-height: 34px;
+  background: var(--paper);
+  color: var(--ink);
+  border: 1px solid var(--line);
+}
+.workspace-filters select {
+  max-width: 18%;
+}
+.workspace-filters input {
+  flex: 1;
+  background: #fffefa;
+}
+.workspace-filters button {
+  font-weight: 600;
+}
+.workspace-shell.table-shell {
+  overflow: visible;
+  background: var(--paper);
+}
+.workspace-table.control-table {
+  min-width: 0;
+  table-layout: fixed;
+  font-size: 13px;
+}
+.workspace-table :is(th, td) {
+  padding: 8px 10px;
+  overflow-wrap: anywhere;
+}
+.workspace-table thead th {
+  position: sticky;
+  top: 0;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  z-index: 2;
+}
+.workspace-table thead th:nth-child(2) {
+  width: 15%;
+}
+.workspace-table thead th:nth-child(3),
+.workspace-table thead th:nth-child(4) {
+  width: 13%;
+}
+.workspace-table :is(th, td):last-child {
+  width: clamp(206px, 24%, 280px);
+  text-align: right;
+}
+.workspace-table .manage-actions,
+.detail-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 7px;
+  border: 0;
+}
+.workspace-table .manage-actions button,
+.detail-actions button,
+.workspace-table .expander {
+  padding: 6px 9px;
+  min-height: 32px;
+  font-size: 12px;
+  border: 1px solid var(--ink);
+  font-weight: 600;
+  max-width: 100%;
+}
+.workspace-table .manage-actions button:last-child {
+  border-color: var(--line);
+}
+.workspace-table .table-child-row:is(:hover, :focus-within) > * {
+  background: #edf3df;
+}
+.workspace-name {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.workspace-name .service-light {
+  margin-left: 16px;
+  flex: none;
+}
+.workspace-name span:last-child {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+.workspace-name strong {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 14px;
+}
+.table-parent-row .workspace-name strong {
+  font:
+    500 21px Georgia,
+    serif;
+  letter-spacing: -0.03em;
+}
+.workspace-table .status-pill {
+  font-size: 10px;
+  letter-spacing: 0.02em;
+}
+.workspace-table small,
+.workspace-name code {
+  display: block;
+  color: var(--muted);
+  font:
+    12px ui-monospace,
+    monospace;
+}
+.workspace-table .table-child-row td:nth-child(3),
+.workspace-table .table-child-row td:nth-child(4) {
+  text-transform: capitalize;
+}
+.detail-actions {
+  justify-content: start;
+  padding: 14px 0;
+}
+.service-details {
+  display: grid;
+  grid-template-columns: minmax(100px, 1fr) 3fr;
+  margin: 6px 0 0;
+  font-size: 14px;
+}
+.service-details :is(dd, dt) {
+  margin: 0;
+  padding: 10px 6px;
+  border-top: 1px solid var(--line);
+}
+.service-details dt {
+  font-weight: 600;
+}
+.service-details dd {
+  font:
+    13px / 1.5 ui-monospace,
+    monospace;
+}
+@media (max-width: 1000px) {
+  .workspace-table :is(th, td) {
+    padding: 7px 6px;
+  }
+  .workspace-table .manage-actions {
+    gap: 5px;
+  }
+  .workspace-table .manage-actions button {
+    padding: 6px;
+  }
+  .workspace-filters {
+    gap: 5px;
+  }
+  .workspace-page {
+    padding-top: 10px;
+  }
+  .workspace-page .page-header {
+    margin-bottom: 8px;
+  }
+}
+
+.detail-actions,
+.workspace-parent-detail,
+.service-details {
+  margin-inline: 21px;
+}
+.service-details dt {
+  padding-left: 0;
+}
+.service-details {
+  padding-bottom: 20px;
+}
+.modal:has(.service-details) {
+  overflow-y: scroll;
+  scrollbar-gutter: stable;
+}
+.modal header > div {
+  min-width: 0;
+}
+.modal header h2 {
+  overflow-wrap: anywhere;
+}
+.workspace-table button {
+  scroll-margin-block: 50px;
+}
+.shell-drawer small {
+  font-size: 12px;
+}
+.shell-drawer .activation-row {
+  padding-block: 9px;
+}
+.shell-activity > button {
+  padding: 6px 9px;
+}
+.modal .operation-row > strong + span {
+  display: block;
+  margin-block-start: 4px;
+  font-size: 14px;
+  line-height: 1.4;
+}
+.modal .form-section-head > div {
+  gap: 6px;
+  min-width: 0;
+}
+.modal .form-section-head small {
+  font-size: 12px;
+  line-height: 1.4;
+}

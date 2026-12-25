@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Modal } from "../../components/ui";
+import { Modal, CancelButton } from "../../components/ui";
 import { formatError } from "../../lib/runtime";
 import { ReceiptDetails, ScenarioReview } from "./review";
 import type { IntegrationPreview, IntegrationReceipt } from "./types";
@@ -112,6 +112,8 @@ export function IntegrationSettings({
 
   return (
     <Modal
+      dirty={!receipt && !!text.trim()}
+      busy={busy}
       title="Integration verification"
       subtitle={`Lab ${receipt?.review.scenario.labId ?? labId}`}
       onClose={() => {
@@ -236,9 +238,7 @@ export function IntegrationSettings({
             </button>
           </div>
           <div className="modal-actions">
-            <button type="button" disabled={busy} onClick={onClose}>
-              Close
-            </button>
+            <CancelButton label="Close" disabled={busy} />
             <button type="submit" className="primary" disabled={busy}>
               {busy ? "Loading…" : "Preview verification"}
             </button>
