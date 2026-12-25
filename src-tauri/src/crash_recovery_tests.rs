@@ -142,7 +142,10 @@ async fn interrupted_owner_child() {
             )
             .unwrap();
         let receipt = finished(&app, &switched).await;
-        panic!("switch completed before interruption: {:?}", receipt.results);
+        panic!(
+            "switch completed before interruption: {:?}",
+            receipt.results
+        );
     } else if phase == "cleanup" {
         assert_eq!(finished(&app, &started).await.state, "succeeded");
         let _ = release(
