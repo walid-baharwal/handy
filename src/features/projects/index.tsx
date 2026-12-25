@@ -89,10 +89,12 @@ export function ProjectEditor({
   const form = useRef<HTMLFormElement>(null);
   const addCommand = useRef<HTMLButtonElement>(null);
   const pendingCommandFocus = useRef<string | null>(null);
+  const draft = JSON.stringify([name, baseDir, commands]);
   const editing = useDefinitionReview(
     editor,
     (draft: { project: Project; commands: HandyCommand[] }, revision) =>
       api.previewProject(draft.project, draft.commands, revision),
+    draft,
   );
   useLayoutEffect(() => {
     const command = pendingCommandFocus.current;
@@ -104,7 +106,6 @@ export function ProjectEditor({
     (field ?? addCommand.current)?.focus();
   }, [commands]);
 
-  const draft = JSON.stringify([name, baseDir, commands]);
   const [initialDraft] = useState(draft);
   const folderKey = (path: string) => path.trim().replace(/[\\/]+$/, "");
   const match = Object.values(config.projects).find(

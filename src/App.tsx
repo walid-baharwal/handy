@@ -70,6 +70,9 @@ export default function App() {
   const [runtimeRevision, setRuntimeRevision] = useState(0);
   const [labId, setLabId] = useState(DEFAULT_LAB_ID);
   const labRef = useRef(DEFAULT_LAB_ID);
+  // Leaving a lab invalidates outstanding launch consent, even when returning to it.
+  const labSelection = useRef(0);
+  const latestDefinition = useRef({ sessionId: "", configRevision: 1 });
   const [labs, setLabs] = useState<LabRecord[]>([]);
   const [labSettings, setLabSettings] = useState(false);
   const [storedConfig, setConfig] = useState<Config>(emptyConfig);
@@ -120,6 +123,7 @@ export default function App() {
 
   function selectLab(id: string) {
     if (id === labRef.current) return;
+    labSelection.current += 1;
     labRef.current = id;
     setLoading(true);
     setEstimatedTarget(null);
@@ -160,6 +164,10 @@ export default function App() {
       try {
         const snapshot = await api.compactSnapshot(labId);
         if (disposed || labRef.current !== labId) return;
+        latestDefinition.current = {
+          sessionId: snapshot.sessionId,
+          configRevision: snapshot.configRevision,
+        };
         setSessionId(snapshot.sessionId);
         setReuseFacts(snapshot.reuseFacts);
         setConfigRevision(snapshot.configRevision);
@@ -290,11 +298,18 @@ export default function App() {
       setPending(new Map(submitting.current));
     }
   }
+  function outdatedPlan(plan: ResourcePlan) {
+    return (
+      plan.labId !== labId || plan.sessionId !== sessionId || plan.configRevision !== configRevision
+    );
+  }
+  const warningChanged = launchWarning && outdatedPlan(launchWarning.plan);
   function start(target: TargetRef) {
     return submitAction(target, "Starting…", () => api.start(target, sessionId, labId));
   }
   function run(target: TargetRef) {
     const opener = document.activeElement;
+    const selection = labSelection.current;
     return submitAction(target, "Starting…", async () => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -304,7 +319,15 @@ export default function App() {
             timer = setTimeout(resolve, 1200);
           }),
         ]);
-        if (labRef.current !== labId) return;
+        if (selection !== labSelection.current) return;
+        if (
+          sessionId !== latestDefinition.current.sessionId ||
+          configRevision !== latestDefinition.current.configRevision ||
+          (estimate && outdatedPlan(estimate))
+        ) {
+          setError("The launch configuration changed. Review the target and run it again.");
+          return;
+        }
         if (estimate?.status === "insufficient") {
           setLaunchWarnings((warnings) => [...warnings, { target, plan: estimate, opener }]);
         } else {
@@ -1060,12 +1083,20 @@ export default function App() {
           <form
             onSubmit={(event) => {
               event.preventDefault();
+              if (warningChanged) return;
               const { target } = launchWarning;
               dismissLaunchWarning();
               void start(target);
             }}
           >
-            <Estimate plan={launchWarning.plan} config={config} compact />
+            {warningChanged ? (
+              <p role="alert">
+                The launch configuration changed. Cancel and review the target before running it
+                again.
+              </p>
+            ) : (
+              <Estimate plan={launchWarning.plan} config={config} compact />
+            )}
             <div className="modal-actions">
               <button type="button" onClick={dismissLaunchWarning}>
                 Cancel
@@ -1079,7 +1110,7 @@ export default function App() {
               >
                 Adjust settings
               </button>
-              <button type="submit" className="primary">
+              <button type="submit" className="primary" disabled={warningChanged}>
                 Start anyway
               </button>
             </div>

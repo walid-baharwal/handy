@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "../../api";
 import { formatError } from "../../lib/runtime";
 import type { DefinitionPreview } from "../../types";
@@ -22,7 +22,15 @@ export function useDefinitionReview<
     DefinitionPreview,
     "previewId" | "sessionId" | "configRevision"
   > = DefinitionPreview,
->(editor: DefinitionEditorProps, previewChange: (draft: T, revision: number) => Promise<P>) {
+>(
+  editor: DefinitionEditorProps,
+  previewChange: (draft: T, revision: number) => Promise<P>,
+  draftKey: string,
+) {
+  const currentDraft = useRef(draftKey);
+  useLayoutEffect(() => {
+    currentDraft.current = draftKey;
+  }, [draftKey]);
   const [base, setBase] = useState({
     revision: editor.initialRevision,
     sessionId: editor.sessionId,
@@ -43,6 +51,10 @@ export function useDefinitionReview<
     setPreviewing(true);
     try {
       const preview = await previewChange(draft, base.revision);
+      if (currentDraft.current !== draftKey) {
+        setError("The draft changed while the preview was loading. Preview the latest changes.");
+        return;
+      }
       setReview({ preview, requestId: crypto.randomUUID(), attempted: false });
     } catch (cause) {
       setError(formatError(cause));

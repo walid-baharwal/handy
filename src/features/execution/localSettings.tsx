@@ -1,6 +1,6 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Modal } from "../../components/ui";
+import { CancelButton, Modal } from "../../components/ui";
 import { formatError } from "../../lib/runtime";
 import { useDefinitionReview } from "../definitions/review";
 import type {
@@ -105,6 +105,7 @@ function SettingsEditor({
   view,
 }: Props & { view: ContainerSettingsView }) {
   const [draft, setDraft] = useState<ContainerSettings>(view.settings ?? {});
+  const draftKey = JSON.stringify(draft);
   const flow = useDefinitionReview<ContainerSettings | null, ContainerSettingsPreview>(
     { initialRevision: view.configRevision, configRevision, sessionId, onApplied },
     (settings, expectedConfigRevision) =>
@@ -119,6 +120,7 @@ function SettingsEditor({
           approveRestore: approval && "restore" in approval ? true : undefined,
         },
       }),
+    draftKey,
   );
   const busy = flow.applying || flow.previewing;
   const { gateway, data, localEndpoint } = draft;
@@ -140,6 +142,8 @@ function SettingsEditor({
 
   return (
     <Modal
+      busy={busy}
+      dirty={draftKey !== JSON.stringify(view.settings ?? {})}
       title={approval ? "Review image access" : "Lab service settings"}
       subtitle={`${serviceName} · ${labName}`}
       onClose={() => {
@@ -410,9 +414,13 @@ function SettingsEditor({
           </>
         )}
         <div className="modal-actions">
-          <button type="button" disabled={busy} onClick={preview ? flow.back : onClose}>
-            {preview ? "Back to settings" : "Cancel"}
-          </button>
+          {preview ? (
+            <button type="button" disabled={busy} onClick={flow.back}>
+              Back to settings
+            </button>
+          ) : (
+            <CancelButton disabled={busy} />
+          )}
           <button
             type="submit"
             className="primary"
