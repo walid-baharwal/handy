@@ -345,6 +345,8 @@ pub struct ImageVersionPreview {
     pub candidate: ImageCandidate,
     pub restoring: bool,
     pub pull_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readiness_deadline_ms: Option<u64>,
     pub expires_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connectivity: Option<crate::application::ConnectivityView>,
@@ -673,6 +675,7 @@ impl ImageCatalogApp {
             candidate: projected,
             restoring: request.restore,
             pull_required,
+            readiness_deadline_ms: None,
             expires_at: epoch_millis().saturating_add(PREVIEW_TTL.as_millis() as u64),
             connectivity: None,
             applied_limits: None,

@@ -286,7 +286,9 @@ impl LocalDockerImages {
             let mut stdin = child.stdin.take().ok_or(DockerReadError::LaunchFailed)?;
             let stdout = child.stdout.take().ok_or(DockerReadError::LaunchFailed)?;
             let stderr = child.stderr.take().ok_or(DockerReadError::LaunchFailed)?;
-            let upload = async {
+            // The builder reads its archive through EOF. Move the pipe into this
+            // future so it closes before we wait for Docker to finish its output.
+            let upload = async move {
                 stdin
                     .write_all(&archive)
                     .await

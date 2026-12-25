@@ -238,10 +238,29 @@ async fn default_container_stop_retains_exact_claim_after_mount_observation_chan
 
 #[tokio::test]
 async fn portable_baseline_uses_saved_pin_across_switch_and_restore() {
+    exercise_swap(None).await;
+}
+
+#[tokio::test]
+async fn portable_baseline_checks_delayed_readiness_and_failed_restore() {
+    exercise_swap(Some(false)).await;
+}
+
+#[tokio::test]
+async fn portable_baseline_preserves_explicit_restore_after_503() {
+    exercise_swap(Some(true)).await;
+}
+
+async fn exercise_swap(fail_switch: Option<bool>) {
+    use crate::dependency_graph::{ReadinessPolicy, ReadinessProbe, ReadinessTiming};
     use crate::execution_bindings::image_catalog_app::{
         ImageCandidateRecord, ImageCatalogScope, ImageEvidence, ImagePreviewRequest,
         ImageSwitchRequest,
     };
+    use crate::readiness_scheduler::NodePhase;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let (directory, app) = profile(AUTHOR_REF, AUTHOR_TOKEN);
     let docker = DockerFixture::new(&directory, "baseline-private-engine", "portable_cached");
@@ -278,6 +297,54 @@ async fn portable_baseline_uses_saved_pin_across_switch_and_restore() {
     app.save_container_binding(service, Some(binding.clone()), revision)
         .await
         .unwrap();
+    let failures = Arc::new(AtomicUsize::new(0));
+    let server = if fail_switch.is_some() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let endpoint_id =
+            super::approve_endpoint(&app, listener.local_addr().unwrap().port(), "/ready");
+        super::set_policy(
+            &app,
+            service,
+            ReadinessPolicy {
+                probe: Some(ReadinessProbe::Http { endpoint_id }),
+                timing: ReadinessTiming {
+                    deadline_ms: 750,
+                    attempt_ms: 200,
+                    interval_ms: 50,
+                },
+                ..Default::default()
+            },
+        );
+        let remaining = failures.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let status = if remaining
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    "503 Unavailable"
+                } else {
+                    "204 No Content"
+                };
+                let _ = socket
+                    .write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n").as_bytes())
+                    .await;
+            }
+        }))
+    } else {
+        None
+    };
     let target = TargetRef {
         kind: TargetKind::Project,
         id: "baseline-fixture".into(),
@@ -339,6 +406,9 @@ async fn portable_baseline_uses_saved_pin_across_switch_and_restore() {
             )
             .await
             .unwrap();
+        assert_eq!(preview.readiness_deadline_ms, fail_switch.map(|_| 750));
+        let should_fail = fail_switch == Some(!restoring);
+        failures.store(if should_fail { usize::MAX } else { 5 }, Ordering::SeqCst);
         let operation = app
             .admit_image_operation(
                 ImageSwitchRequest {
@@ -350,7 +420,22 @@ async fn portable_baseline_uses_saved_pin_across_switch_and_restore() {
                 restoring,
             )
             .unwrap();
-        assert_eq!(finished(&app, &operation).await.state, "succeeded");
+        let receipt = finished(&app, &operation).await;
+        if should_fail {
+            assert_eq!(receipt.state, "failed");
+            assert_eq!(receipt.error.unwrap().code, "REPLACEMENT_NOT_READY");
+            assert_eq!(receipt.readiness[0].phase, NodePhase::Failed);
+            assert_eq!(app.runtime.entry(service).health, "unhealthy");
+        } else {
+            assert_eq!(receipt.state, "succeeded");
+            if fail_switch.is_some() {
+                assert_eq!(receipt.readiness[0].phase, NodePhase::Ready);
+                assert_eq!(failures.load(Ordering::SeqCst), 0);
+            } else {
+                assert_eq!(receipt.readiness[0].phase, NodePhase::Started);
+            }
+        }
+
         assert_eq!(
             app.runtime.entry(service).container.unwrap().image_id,
             expected
@@ -368,6 +453,9 @@ async fn portable_baseline_uses_saved_pin_across_switch_and_restore() {
         .state,
         "succeeded"
     );
+    if let Some(server) = server {
+        server.abort();
+    }
     docker.bind(&app, service, temporary).await;
     let edited = export();
     assert!(matches!(
@@ -1040,3 +1128,336 @@ async fn portable_container_inputs_transfer_as_unresolved_scoped_roles() {
 
 #[path = "crash_recovery_tests.rs"]
 mod crash_recovery_tests;
+
+#[tokio::test]
+async fn portable_mixed_recipe_rebinds_builds_and_switches_one_service() {
+    use crate::dependency_graph::{ReadinessPolicy, ReadinessProbe};
+    use crate::execution_bindings::build_requests::{
+        ImageBuildApplyRequest, ImageBuildApprovalRequest, ImageBuildPreviewRequest,
+    };
+    use crate::execution_bindings::image_catalog_app::{
+        ImageCatalogRequest, ImageCatalogScope, ImagePreviewRequest, ImageSwitchRequest,
+    };
+    use crate::execution_bindings::local_build::{BuildNetwork, BuildRecipe};
+    use crate::instance::InstanceKey;
+    use crate::lab_isolation::lab_records::LabCreateRequest;
+    use crate::portable::SlotKind;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (source, author) = profile(AUTHOR_REF, AUTHOR_TOKEN);
+    let engine = DockerFixture::new(&source, "author-engine", "portable_cached");
+    let published = ImageArtifactRef::Published {
+        repository: REPOSITORY.into(),
+        digest: image_id("3"),
+        platform: PLATFORM.into(),
+    };
+    let local = ImageArtifactRef::Local {
+        image_id: image_id("1"),
+        platform: PLATFORM.into(),
+        exact_build: None,
+    };
+    let remote_policy = |endpoint_id| ReadinessPolicy {
+        probe: Some(ReadinessProbe::Remote { endpoint_id }),
+        ..Default::default()
+    };
+    let names = ["worker", "api", "cache", "observer"];
+    author
+        .save_project(
+            project("mixed", &source),
+            names.iter().map(|id| command("mixed", id, id)).collect(),
+            author.snapshot().config_revision,
+        )
+        .unwrap();
+    super::set_process(&author, "worker", "author", Some(AUTHOR_TOKEN));
+    engine.bind(&author, "api", published.clone()).await;
+    engine.bind(&author, "cache", local.clone()).await;
+    super::set_policy(
+        &author,
+        "observer",
+        remote_policy(super::approve_endpoint(&author, 8151, "/author-only")),
+    );
+    author
+        .save_group(
+            Group {
+                id: "mixed-recipe".into(),
+                name: "Mixed stack".into(),
+                targets: names.iter().map(|name| command_target(name)).collect(),
+            },
+            author.snapshot().config_revision,
+        )
+        .unwrap();
+    let recipe = |id: &str| PortableExportRequest {
+        target: TargetRef {
+            kind: TargetKind::Recipe,
+            id: id.into(),
+        },
+    };
+    let bundle = author
+        .export_portable_recipe(recipe("mixed-recipe"))
+        .unwrap()
+        .projection
+        .bundle;
+    let bundle_json = serde_json::to_string(&bundle).unwrap();
+    for private in [
+        AUTHOR_TOKEN,
+        "/author-only",
+        "author-engine",
+        &image_id("1"),
+    ] {
+        assert!(!bundle_json.contains(private));
+    }
+    close_profile(author, &source).await;
+
+    let (destination, app) = profile(RECIPIENT_REF, RECIPIENT_TOKEN);
+    let docker = DockerFixture::new(&destination, "local-engine", "portable_build");
+    let preview = app
+        .preview_portable_import(
+            PortableImportRequest {
+                bundle_json,
+                reuse: vec![],
+            },
+            Actor::desktop(),
+        )
+        .unwrap();
+    let receipt = app
+        .apply_portable_import(
+            DefinitionApplyRequest {
+                preview_id: preview.preview_id,
+                expected_session_id: preview.session_id,
+                expected_config_revision: preview.config_revision,
+                request_id: Uuid::new_v4().to_string(),
+            },
+            Actor::desktop(),
+        )
+        .unwrap();
+    let stack = &receipt.mapping[&bundle.entry.id];
+    let project_id = &receipt.mapping[&bundle.projects[0].id];
+    let [worker, api, cache, observer] = names.map(|name| {
+        &receipt.mapping[&bundle
+            .services
+            .iter()
+            .find(|row| row.name == name)
+            .unwrap()
+            .id]
+    });
+    assert!(app
+        .submit(start_request(&app, group_target(stack)), Actor::desktop())
+        .is_err());
+    assert!(app.list_approved_endpoints().is_empty());
+    assert!(docker.calls().is_empty());
+    let root = destination.with_extension("approved");
+    let tree = root.join("source");
+    let git = super::git_executable();
+    let commit = super::checkout(&git, &tree, "FROM scratch");
+    let current = app.snapshot();
+    let commands = current.config.projects[project_id]
+        .command_ids
+        .iter()
+        .map(|id| current.config.commands[id].clone())
+        .collect();
+    app.save_project(
+        project(project_id, &root),
+        commands,
+        current.config_revision,
+    )
+    .unwrap();
+    super::set_process(&app, worker, "worker", None);
+    super::set_worktree(
+        &app,
+        worker,
+        project_id,
+        &tree,
+        &git,
+        &commit,
+        RECIPIENT_REF,
+    );
+    docker.bind(&app, api, published).await;
+    docker.bind(&app, cache, local).await;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let endpoint = super::approve_endpoint(&app, listener.local_addr().unwrap().port(), "/ready");
+    super::set_policy(&app, observer, remote_policy(endpoint));
+    super::link_slot(&app, observer, SlotKind::ApprovedEndpoint);
+    let review = app.review_definition_trust(worker).unwrap();
+    app.approve_definition_trust(worker, review.config_revision, review.execution_revision)
+        .unwrap();
+    let scope = ImageCatalogScope {
+        lab_id: "default".into(),
+        service_id: api.clone(),
+    };
+    let session = app.changes.session_id.clone();
+    let build = app
+        .preview_image_build(ImageBuildPreviewRequest {
+            scope: scope.clone(),
+            binding_id: app.list_bindings("default", Some(api)).unwrap()[0]
+                .id
+                .clone(),
+            expected_session_id: session.clone(),
+            recipe: BuildRecipe {
+                commit,
+                context: ".".into(),
+                dockerfile: "README".into(),
+                platform: PLATFORM.into(),
+                arguments: Default::default(),
+                network: BuildNetwork::None,
+                memory_bytes: 64 * 1024 * 1024,
+                cpu_count: 1,
+                use_cache: false,
+                credential_refs: vec![],
+            },
+        })
+        .await
+        .unwrap();
+    assert!(!docker
+        .calls()
+        .iter()
+        .flatten()
+        .any(|arg| matches!(arg.as_str(), "build" | "run" | "pull")));
+    app.approve_image_build(ImageBuildApprovalRequest {
+        preview_id: build.preview_id.clone(),
+        recipe_digest: build.recipe_digest.clone(),
+        expected_session_id: session.clone(),
+    })
+    .unwrap();
+    let build_op = app
+        .admit_image_build(
+            ImageBuildApplyRequest {
+                preview_id: build.preview_id,
+                recipe_digest: build.recipe_digest,
+                expected_session_id: session.clone(),
+                request_id: Uuid::new_v4().to_string(),
+            },
+            Actor::agent(),
+        )
+        .unwrap();
+    let built = finished(&app, &build_op).await;
+    assert_eq!(built.state, "succeeded", "{:?}", built.error);
+    assert_eq!(built.build_artifact.unwrap().image_id, image_id("1"));
+    let candidate = app
+        .list_images(ImageCatalogRequest {
+            scope: scope.clone(),
+            source_id: Some("local-build".into()),
+            pull_request: None,
+            commit: None,
+            cursor: None,
+            limit: None,
+        })
+        .unwrap()
+        .candidates
+        .remove(0);
+    let baseline = app
+        .export_portable_recipe(recipe(stack))
+        .unwrap()
+        .projection
+        .bundle;
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        socket
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let start = app
+        .submit(start_request(&app, group_target(stack)), Actor::desktop())
+        .unwrap();
+    let started = finished(&app, &start).await;
+    assert_eq!(
+        started.state, "succeeded",
+        "{:?} {:?}",
+        started.error, started.results
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("the imported endpoint must be observed")
+        .unwrap();
+    assert!(!app.runtime.entry(observer).managed);
+    let peers = || [worker, cache].map(|id| app.runtime.entry(id).generation_id.unwrap());
+    let original = peers();
+    let other = app
+        .create_lab(LabCreateRequest {
+            name: "Other lab".into(),
+            expected_session_id: session.clone(),
+            request_id: Uuid::new_v4().to_string(),
+        })
+        .unwrap()
+        .lab_id;
+    let second = app
+        .submit_in_lab(
+            start_request(&app, command_target(api)),
+            Actor::desktop(),
+            &other,
+        )
+        .unwrap();
+    let second_start = finished(&app, &second).await;
+    assert_eq!(second_start.state, "succeeded", "{:?}", second_start.error);
+    let other_entry = || {
+        app.runtime
+            .entry_instance(&InstanceKey::new(&other, api))
+            .container
+            .unwrap()
+    };
+    let other_id = other_entry().runtime_id.unwrap();
+    let preview = app
+        .preview_image_switch(
+            ImagePreviewRequest {
+                scope,
+                candidate_id: Some(candidate.candidate_id),
+                restore: false,
+                pull_requested: false,
+                expected_session_id: session.clone(),
+            },
+            Actor::agent(),
+        )
+        .await
+        .unwrap();
+    let swap = app
+        .admit_image_operation(
+            ImageSwitchRequest {
+                preview_id: preview.preview_id,
+                expected_session_id: session,
+                request_id: Uuid::new_v4().to_string(),
+            },
+            Actor::agent(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(finished(&app, &swap).await.state, "succeeded");
+    assert_eq!(
+        app.runtime.entry(api).container.unwrap().image_id,
+        image_id("1")
+    );
+    assert_eq!(other_entry().runtime_id.unwrap(), other_id);
+    assert_eq!(other_entry().image_id, image_id("2"));
+    assert_eq!(original, peers());
+    let exported = app
+        .export_portable_recipe(recipe(stack))
+        .unwrap()
+        .projection
+        .bundle;
+    assert_eq!(exported, baseline);
+    assert!(!serde_json::to_string(&exported)
+        .unwrap()
+        .contains(RECIPIENT_TOKEN));
+    assert_eq!(
+        release(
+            &app,
+            start.activation_id.as_deref().unwrap(),
+            Actor::desktop()
+        )
+        .await
+        .state,
+        "succeeded"
+    );
+    assert_eq!(other_entry().runtime_id.unwrap(), other_id);
+    close_profile(app, &destination).await;
+    std::fs::remove_dir_all(root).unwrap();
+}

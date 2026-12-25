@@ -113,6 +113,12 @@ Prefer a compatible existing definition rather than making a duplicate. Reusing 
 
 The optional lab resource summary reports recorded local state, not live-verified inventory. A resource with no current claims is not necessarily empty or safe to reuse. These views are sanitized and bounded. They may not reveal private paths, credentials, data contents, application-level compatibility or every external process, and observations can change after a read. Unknown, missing, redacted or stale data is not evidence of compatibility or availability. Ask the owner or use an approved inspection path for the missing facts; create a new definition or resource only when it is actually needed and authorized. MCP callers use `handy_list_projects`, `handy_list_recipes`, `handy_lab_list`, `handy_lab_inspect`, `handy_definition_inspect`, `handy_list_services`, `handy_list_activations` and `handy_launch_plan` with the corresponding exact IDs and lab scope. Set `resources: true` on `handy_lab_inspect` for the summary, and `compact: true` for filtered or paged project, recipe and service MCP lists. Follow cursors only on paged reads; the lab list itself is bounded and unpaged.
 
+The optional `resources.recovery[]` entries describe startup checks for interrupted Docker runs with `serviceId` when known, `observation` and `nextStep`. For `RECOVERY_REQUIRED`, open **Run environments → Inspect resources** and preview cleanup. Handy does not automatically adopt or remove interrupted resources.
+
+Interrupted local processes appear as `processUnknown`. CLI inspection is read-only. Independently verify that the named process has stopped before selecting **I verified … has stopped** and **Clear process review** in the desktop app.
+
+For an external service reporting `unknown` with `checkStatus`, follow [Existing Compose service](agent-control.md#manage-a-pre-existing-compose-service) to verify the exact service before starting it.
+
 ## Inspect logs and readiness
 
 In the desktop, choose the lab and open **Console**. It opens at the latest retained output and follows live output. Select a service or search the text, then scroll up or choose **Load older logs** when more history is available. Use **Jump to latest** after browsing. **Clear lab logs** applies to the selected lab, including lines outside the current service or text filter.
@@ -179,7 +185,7 @@ handy stop --lab "$lab" --activation "$extra" \
 ```sh
 handy images preview --lab "$lab" --service "$service" --candidate "$candidate" \
   --json > fixture-switch-review.json
-jq -e '.data | {labId, serviceId, generationId, current, candidate, pullRequired, expiresAt}' \
+jq -e '.data | {labId, serviceId, generationId, current, candidate, pullRequired, readinessDeadlineMs, expiresAt}' \
   fixture-switch-review.json
 ```
 
@@ -194,12 +200,16 @@ handy images switch --preview "$switch_preview" --session "$switch_session" \
 handy images list --lab "$lab" --service "$service" --json
 ```
 
+When the preview includes `readinessDeadlineMs`, Handy keeps the switch or restore operation running after launch until the new generation passes its local probe or the deadline expires. Inspect `data.readiness` for the generation and phase. A successful `started` result without a probe confirms launch only. A `ready` result confirms a passing probe. A client wait timeout does not stop the operation.
+
+If the operation fails with `REPLACEMENT_NOT_READY`, the launched image remains selected. Check its logs and current health. If you choose to restore, review the previous image as shown below. Restoring an image does not restore database contents. Check schema compatibility first.
+
 If delivery is uncertain or the wait expires, use `handy operation get "$switch_request" --verbose --json` before retrying. Retry the same intent with the original preview, session and request UUID. If the server reports `IMAGE_PREVIEW_CHANGED`, read current state and create a fresh preview. Treat a failed replacement receipt as a failure even when it reports `REPLACEMENT_RESTORED`. Check the final selected image and operation result.
 
 ```sh
 handy images preview --lab "$lab" --service "$service" --restore \
   --json > fixture-restore-review.json
-jq -e '.data | {labId, serviceId, current, candidate, restoring, pullRequired}' \
+jq -e '.data | {labId, serviceId, current, candidate, restoring, pullRequired, readinessDeadlineMs}' \
   fixture-restore-review.json
 ```
 
@@ -222,7 +232,7 @@ MCP clients use `handy_image_list` or `handy_image_refresh` with `labId` and `se
 
 The desktop owner chooses **Internal bridge** and a stable DNS alias for each approved member in one named lab. Handy verifies membership on the approved local engine. Services share an internal network only when their bindings opt in to the same lab and engine. Peers should authenticate callers where the application requires it. A stable alias lets peers connect again after a switch. Expect a brief reconnect window for open connections.
 
-Use the same `images list`, `images preview`, `images switch` and `images restore` commands above. List reports `data.connectivity` for the selected lab and service. Review the mode, alias, approved peers and observed attachment in list and preview before applying. Check the operation result and the new generation's verified network alias when present. Check readiness separately, using the activation or service status. A rollback or pending cleanup is part of the operation outcome. The CLI and MCP can inspect and apply the same reviewed image change. Network configuration and cleanup decisions stay with the desktop owner.
+Use the same `images list`, `images preview`, `images switch` and `images restore` commands above. List reports `data.connectivity` for the selected lab and service. Review the mode, alias, approved peers and observed attachment in list and preview before applying. Check the operation result and the new generation's verified network alias when present. Check current health through the activation or service status after the operation ends. A rollback or pending cleanup is part of the operation outcome. The CLI and MCP can inspect and apply the same reviewed image change. Network configuration and cleanup decisions stay with the desktop owner.
 
 For local inputs, read `data.serviceSettings` in the same image list and preview. It reports the selected lab and service, settings revision, approved loopback publication when present, and counts or presence for local input categories. File and mount paths, reference names, environment variables and values stay in the desktop. Ask the owner to review any required local settings and approve the exact candidate or restore image before repeating a blocked preview. Resource and image approval are scoped to the recipient lab. The emulator configuration, when present, uses an explicit same-lab endpoint.
 

@@ -689,6 +689,7 @@ impl HandyApplication {
         }
         let build_records = trusted_artifact_records(&data, &scope, &artifact)?;
         let builds = matching_builds(&build_records, &artifact);
+        let deadline = Self::replacement_policy(&data, &key).map(|(_, timing)| timing.deadline_ms);
         data.image_operations
             .catalog
             .preview(
@@ -706,6 +707,7 @@ impl HandyApplication {
                 &builds,
             )
             .map(|mut preview| {
+                preview.readiness_deadline_ms = deadline;
                 preview.connectivity = Some(connectivity);
                 preview.service_settings = summary.revision.is_some().then_some(summary);
                 preview.applied_limits = (!limits.is_empty()).then_some(limits);
@@ -1132,12 +1134,8 @@ impl HandyApplication {
         let _lifecycle = lifecycle.lock().await;
         let started = std::time::Instant::now();
         let result = self.replace_image(&intent, &key).await;
-        self.monitor_replacement(&key);
         let entry = self.runtime.entry_instance(&key);
-        if entry
-            .container
-            .as_ref()
-            .is_some_and(|container| container.network_alias.is_some())
+        if entry.generation_id.is_some()
             && entry.generation_id.as_deref() != Some(intent.expected_generation.as_str())
         {
             use crate::readiness_scheduler::{LaunchEvidence, NodePhase, NodeResult};
@@ -1157,7 +1155,6 @@ impl HandyApplication {
                 instance_id: entry.instance_id.clone(),
                 phase: match entry.status {
                     ProcessStatus::Completed => NodePhase::Completed,
-                    ProcessStatus::Running if entry.health == "healthy" => NodePhase::Ready,
                     ProcessStatus::Running => NodePhase::Started,
                     _ => NodePhase::Failed,
                 },
@@ -1226,7 +1223,27 @@ impl HandyApplication {
             data.dirty_activations
                 .insert(activation.id.clone(), activation);
         }
+        // Publish ownership before starting the generation monitor. Otherwise its first
+        // poll can see an unclaimed replacement and exit before sampling anything.
+        let readiness = Self::replacement_policy(&data, &key)
+            .filter(|_| operation.error.is_none() && entry.status == ProcessStatus::Running)
+            .zip(
+                operation
+                    .readiness
+                    .first()
+                    .and_then(|node| node.evidence.as_ref())
+                    .map(|evidence| evidence.generation_id.clone()),
+            );
+        if readiness.is_some() {
+            operation.state = "running".into();
+        }
         self.checkpoint(&mut data, operation);
+        drop(data);
+        if let Some((policy, generation)) = readiness {
+            self.wait_for_image_readiness(key, generation, operation.clone(), started, policy);
+        } else {
+            self.monitor_replacement(&key);
+        }
     }
 
     async fn replace_image(

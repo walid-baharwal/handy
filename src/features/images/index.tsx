@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useRef, useState } from "react";
 import { Modal } from "../../components/ui";
 import { formatBytes, formatCpu } from "../../lib/resources";
 import { formatError } from "../../lib/runtime";
@@ -115,6 +115,7 @@ export function VersionPicker({
     if (previewId) reviewHeading.current?.focus();
   }, [previewId]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Refresh live settings after edits, replacements, restarts and reconnection.
   useEffect(() => {
     let disposed = false;
     void getContainerConnectivity(labId, serviceId).then(
@@ -266,6 +267,7 @@ export function VersionPicker({
       const artifact = preview.candidate.artifact;
       const sameScope =
         preview.generationId === review.preview.generationId &&
+        preview.readinessDeadlineMs === review.preview.readinessDeadlineMs &&
         artifact?.identity === previousArtifact?.identity &&
         artifact?.kind === previousArtifact?.kind &&
         artifact?.platform === previousArtifact?.platform &&
@@ -410,8 +412,7 @@ export function VersionPicker({
                 {review.preview.restoring ? "Preview restore" : "Preview version switch"}
               </strong>
               <small>
-                Lab {labName} · instance {runtime?.instanceId} · {runtime?.health ?? "unknown"}{" "}
-                health
+                {labName} · Health · {runtime?.health ?? "unknown"}
               </small>
             </div>
           </div>
@@ -446,8 +447,12 @@ export function VersionPicker({
           <div className="operation-row">
             <strong>Replacement scope</strong>
             <small>
-              Only this service is replaced. Its existing readiness configuration stays in use.
+              Only this service is replaced.{" "}
+              {review.preview.readinessDeadlineMs
+                ? `Handy waits up to ${review.preview.readinessDeadlineMs / 1000} s after launch for readiness. If the check times out, review logs or choose Preview restore.`
+                : "No readiness probe is configured. Success confirms launch only."}
             </small>
+            <small>Restoring an image does not restore database contents.</small>
             {limits ? (
               <small>
                 Preserved limits ·{" "}
@@ -469,8 +474,8 @@ export function VersionPicker({
               </small>
             )}
             <small>
-              If the receipt reports pending cleanup, open Manage labs to inspect retained resources
-              before retrying the replacement.
+              If cleanup is pending, select Manage beside Run environment and inspect retained
+              resources before retrying.
             </small>
           </div>
           {review.preview.pullRequired && (
@@ -566,7 +571,7 @@ export function VersionPicker({
             <ArtifactDetails artifact={page?.current} />
           </div>
           <div className="operation-row">
-            <strong>Runtime · {runtime?.health ?? "unknown"} health</strong>
+            <strong>Health · {runtime?.health ?? "unknown"}</strong>
             {runtime?.container ? (
               <>
                 <code className="connection-path">{runtime.container.imageId}</code>

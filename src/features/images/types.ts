@@ -1,5 +1,5 @@
-import type { AppliedContainerLimits, ConnectivityView } from "../execution/types";
 import type { ContainerSettingsSummary } from "../execution/localSettingsTypes";
+import type { AppliedContainerLimits, ConnectivityView } from "../execution/types";
 
 export interface ImageArtifact {
   kind: "published" | "local";
@@ -64,6 +64,7 @@ export interface ImagePreview {
   candidate: ImageCandidate;
   restoring: boolean;
   pullRequired: boolean;
+  readinessDeadlineMs?: number;
   expiresAt: number;
   connectivity?: ConnectivityView | null;
   appliedLimits?: AppliedContainerLimits | null;
