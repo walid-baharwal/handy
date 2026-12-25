@@ -233,6 +233,7 @@ fn unix_endpoint(directory: &Path) -> Result<(String, Option<SocketDirectory>), 
 }
 
 fn private_directory(path: &Path) -> Result<(), String> {
+    #[cfg(not(windows))]
     fs::create_dir_all(path).map_err(|error| error.to_string())?;
     #[cfg(unix)]
     {
@@ -245,34 +246,7 @@ fn private_directory(path: &Path) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use std::process::{Command, Stdio};
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err("Refusing a redirected IPC directory".into());
-        }
-        let output = Command::new("whoami.exe")
-            .args(["/user", "/fo", "csv", "/nh"])
-            .output()
-            .map_err(|_| "Cannot identify Windows user")?;
-        let output = String::from_utf8_lossy(&output.stdout);
-        let sid = output
-            .split('"')
-            .find(|part| part.starts_with("S-1-"))
-            .ok_or("Cannot identify Windows user SID")?;
-        let status = Command::new("icacls.exe")
-            .arg(path)
-            .args(["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|_| "Cannot restrict IPC permissions")?;
-        if !status.success() {
-            return Err("Cannot restrict IPC permissions".into());
-        }
-    }
+    preferences::prepare_directory(path)?;
     Ok(())
 }
 

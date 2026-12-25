@@ -95,19 +95,12 @@ pub(super) fn read_private_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> 
 }
 
 #[cfg(windows)]
-pub(super) fn trusted_directory(path: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
-    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
-        .open(path)
-        .is_ok_and(|file| {
-            file.metadata()
-                .is_ok_and(|m| m.is_dir() && owner_only(&file, &m))
-        })
-}
+#[path = "ipc_windows.rs"]
+mod windows;
+#[cfg(windows)]
+use windows::owner_only;
+#[cfg(windows)]
+pub(super) use windows::{prepare_directory, trusted_directory};
 
 #[cfg(unix)]
 pub(super) fn trusted_directory(path: &Path) -> bool {
@@ -125,112 +118,56 @@ fn private_mode(metadata: &Metadata) -> bool {
     metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0
 }
 
-#[cfg(windows)]
-fn owner_only(file: &fs::File, metadata: &Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    use std::os::windows::io::AsRawHandle;
-    const REPARSE_POINT: u32 = 0x400;
-    metadata.file_attributes() & REPARSE_POINT == 0 && private_acl(file.as_raw_handle())
-}
-
-// Query the same handle used for reads. Windows PowerShell's path provider
-// can reject canonical (verbatim) paths, and starting it per check also races
-// the launcher's short deadline under concurrent startup.
-#[cfg(windows)]
-fn private_acl(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
-    use std::ptr::{addr_of_mut, null_mut};
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS},
-        Security::{
-            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
-            EqualSid, GetAce, GetTokenInformation, IsValidAcl, IsWellKnownSid, TokenUser,
-            WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER,
-            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
-        },
-        System::{
-            SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
-            Threading::{GetCurrentProcess, OpenProcessToken},
-        },
-    };
-
-    // SAFETY: the live process token is queried into an aligned buffer large
-    // enough for TOKEN_USER and a maximum-sized SID. Owner, ACL, and ACE pointers
-    // belong to the OS-validated descriptor until the single LocalFree below.
-    unsafe {
-        let mut token = null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
-        }
-        let mut buffer = [0usize; 64];
-        let mut len = 0;
-        let ok = GetTokenInformation(
-            token,
-            TokenUser,
-            buffer.as_mut_ptr().cast(),
-            std::mem::size_of_val(&buffer) as u32,
-            &mut len,
-        );
-        CloseHandle(token);
-        if ok == 0 {
-            return false;
-        }
-        let sid = (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-        let mut owner = null_mut();
-        let mut acl = null_mut();
-        let mut descriptor = null_mut();
-        if GetSecurityInfo(
-            handle,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
-            null_mut(),
-            &mut acl,
-            null_mut(),
-            &mut descriptor,
-        ) != ERROR_SUCCESS
-        {
-            return false;
-        }
-        let private = (|| {
-            if owner.is_null()
-                || acl.is_null()
-                || IsValidAcl(acl) == 0
-                || (EqualSid(owner, sid) == 0
-                    && IsWellKnownSid(owner, WinLocalSystemSid) == 0
-                    && IsWellKnownSid(owner, WinBuiltinAdministratorsSid) == 0)
-            {
-                return false;
-            }
-            let mut granted = false;
-            for i in 0..(*acl).AceCount {
-                let mut ace = null_mut();
-                if GetAce(acl, i.into(), &mut ace) == 0 || ace.is_null() {
-                    return false;
-                }
-                match u32::from((*ace.cast::<ACE_HEADER>()).AceType) {
-                    ACCESS_DENIED_ACE_TYPE => continue,
-                    ACCESS_ALLOWED_ACE_TYPE => {
-                        let allowed = ace.cast::<ACCESS_ALLOWED_ACE>();
-                        if EqualSid(addr_of_mut!((*allowed).SidStart).cast(), sid) == 0 {
-                            return false;
-                        }
-                        granted = true;
-                    }
-                    // Do not accept other forms of grants we cannot verify.
-                    _ => return false,
-                }
-            }
-            granted
-        })();
-        LocalFree(descriptor);
-        private
-    }
-}
-
 #[cfg(all(windows, test))]
 mod windows_regression {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn public_ipc_directory_with_policy_is_never_repaired_into_a_trusted_grant() {
+        let profile = std::env::temp_dir().join(format!("Handy ACL {}", uuid::Uuid::new_v4()));
+        let dir = profile.join("ipc");
+        fs::create_dir_all(&dir).unwrap();
+        let file = PreferencesFile::new(&dir);
+        let policy = br#"{"enabled":true,"definitionEdits":true,"fullAgentControl":true}"#;
+        fs::write(&file.0, policy).unwrap();
+        assert!(Command::new("icacls.exe")
+            .arg(&dir)
+            .args(["/grant", "*S-1-1-0:R", "/q"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(super::super::private_directory(&dir).is_err());
+        assert!(file.load().is_err());
+        assert_eq!(fs::read(&file.0).unwrap(), policy);
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn new_private_directory_retains_saved_access_and_rejects_reopened_public_files() {
+        let profile = std::env::temp_dir().join(format!("Handy ACL {}", uuid::Uuid::new_v4()));
+        let dir = profile.join("ipc");
+        fs::create_dir(&profile).unwrap();
+        super::super::private_directory(&dir).unwrap();
+        let file = PreferencesFile::new(&dir);
+        let policy = AccessPreferences {
+            enabled: true,
+            full_agent_control: true,
+            ..Default::default()
+        };
+        file.save(&policy).unwrap();
+        super::super::private_directory(&dir).unwrap();
+        assert!(file.load().unwrap() == policy);
+        assert!(Command::new("icacls.exe")
+            .arg(&file.0)
+            .args(["/grant", "*S-1-1-0:R", "/q"])
+            .status()
+            .unwrap()
+            .success());
+        super::super::private_directory(&dir).unwrap();
+        assert!(file.load().is_err());
+        fs::remove_dir_all(profile).unwrap();
+    }
 
     #[test]
     fn private_acl_accepts_inherited_owner_only_files_and_rejects_extra_readers() {
