@@ -75,45 +75,47 @@ export function ServiceBudgetEditor({
   }
   return (
     <Modal dirty={initial !== draft} title="Service resources" subtitle={name} onClose={onClose}>
-      <form onSubmit={stage}>
+      <form className="resource-policy" onSubmit={stage}>
         {error && (
           <div role="alert" className="error-banner">
             <span>{error}</span>
           </div>
         )}
-        <label>
-          Apply to
-          <select
-            value={scope}
-            onChange={(event) => setScope(event.target.value === "service" ? "service" : "lab")}
-          >
-            <option value="lab">This lab override</option>
-            <option value="service">Service default across labs</option>
-          </select>
-        </label>
-        <label>
-          Preset
-          <select
-            value={preset}
-            onChange={(event) => {
-              const next = event.target.value;
-              setPreset(next);
-              if (next === "light" || next === "balanced" || next === "performance") {
-                const [cpu, memory] = presets[next];
-                setCpu(cpu);
-                setMemory(memory);
-                setDevice("");
-                setVram("");
-                setDisk("");
-              }
-            }}
-          >
-            <option value="custom">Custom</option>
-            <option value="light">Light</option>
-            <option value="balanced">Balanced</option>
-            <option value="performance">Performance</option>
-          </select>
-        </label>
+        <div className="split-fields">
+          <label>
+            Apply to
+            <select
+              value={scope}
+              onChange={(event) => setScope(event.target.value === "service" ? "service" : "lab")}
+            >
+              <option value="lab">This lab override</option>
+              <option value="service">Service default across labs</option>
+            </select>
+          </label>
+          <label>
+            Preset
+            <select
+              value={preset}
+              onChange={(event) => {
+                const next = event.target.value;
+                setPreset(next);
+                if (next === "light" || next === "balanced" || next === "performance") {
+                  const [cpu, memory] = presets[next];
+                  setCpu(cpu);
+                  setMemory(memory);
+                  setDevice("");
+                  setVram("");
+                  setDisk("");
+                }
+              }}
+            >
+              <option value="custom">Custom</option>
+              <option value="light">Light</option>
+              <option value="balanced">Balanced</option>
+              <option value="performance">Performance</option>
+            </select>
+          </label>
+        </div>
         <div className="split-fields">
           <label>
             CPU request in millicores
@@ -140,38 +142,40 @@ export function ServiceBudgetEditor({
             />
           </label>
         </div>
-        <label>
-          Additional disk request in MiB
-          <input
-            inputMode="numeric"
-            placeholder="Unknown"
-            value={disk}
-            onChange={(event) => {
-              setDisk(event.target.value);
-              setPreset("custom");
-            }}
-          />
-        </label>
-        <label>
-          GPU estimate
-          <select
-            value={device}
-            onChange={(event) => {
-              setDevice(event.target.value);
-              setPreset("custom");
-            }}
-          >
-            <option value="">None</option>
-            {device && !devices.some((item) => item.id === device) && (
-              <option value={device}>{device} (unmeasured)</option>
-            )}
-            {devices.map((item) => (
-              <option value={item.id} key={item.id}>
-                {item.name ?? item.id}
-              </option>
-            ))}
-          </select>
-        </label>
+        <div className="split-fields">
+          <label>
+            Additional disk request in MiB
+            <input
+              inputMode="numeric"
+              placeholder="Unknown"
+              value={disk}
+              onChange={(event) => {
+                setDisk(event.target.value);
+                setPreset("custom");
+              }}
+            />
+          </label>
+          <label>
+            GPU estimate
+            <select
+              value={device}
+              onChange={(event) => {
+                setDevice(event.target.value);
+                setPreset("custom");
+              }}
+            >
+              <option value="">None</option>
+              {device && !devices.some((item) => item.id === device) && (
+                <option value={device}>{device} (unmeasured)</option>
+              )}
+              {devices.map((item) => (
+                <option value={item.id} key={item.id}>
+                  {item.name ?? item.id}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
         {device && (
           <label>
             VRAM request in MiB
@@ -241,6 +245,7 @@ export function ReserveEditor({
       onClose={onClose}
     >
       <form
+        className="resource-policy"
         onSubmit={(event) => {
           event.preventDefault();
           try {
@@ -259,24 +264,26 @@ export function ReserveEditor({
             <span>{error}</span>
           </div>
         )}
-        <label>
-          CPU reserve percent
-          <input
-            required
-            inputMode="numeric"
-            value={cpu}
-            onChange={(event) => setCpu(event.target.value)}
-          />
-        </label>
-        <label>
-          Memory reserve percent
-          <input
-            required
-            inputMode="numeric"
-            value={memory}
-            onChange={(event) => setMemory(event.target.value)}
-          />
-        </label>
+        <div className="split-fields">
+          <label>
+            CPU reserve percent
+            <input
+              required
+              inputMode="numeric"
+              value={cpu}
+              onChange={(event) => setCpu(event.target.value)}
+            />
+          </label>
+          <label>
+            Memory reserve percent
+            <input
+              required
+              inputMode="numeric"
+              value={memory}
+              onChange={(event) => setMemory(event.target.value)}
+            />
+          </label>
+        </div>
         <label>
           Disk reserve in MiB
           <input

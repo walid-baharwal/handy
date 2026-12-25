@@ -19,6 +19,8 @@ const {useState}=React;
 import {RunningView} from '/src/features/running/index.tsx';
 import '/src/styles.css';
 import '/src/features/workspace/workspace.css';
+import "/src/features/shell.css";
+import "/src/shared-controls.css";
 
 const labId='fixture', instanceId='7:fixtureapi';
 const logs=(start,count)=>Array.from({length:count},(_,index)=>{
@@ -39,7 +41,7 @@ function Fixture(){
  });
  window.addLogs=(first,count)=>setEntries(current=>[...current,...logs(first,count)]);
  const view=React.createElement(RunningView,{
-  labId,config,activations:[],runtime:new Map(),logs:nativeSearch?.entries??entries,selected,
+  labId,config,activations:[],runtime:new Map([[instanceId,{labId,instanceId,status:'running',health:'healthy',managed:true}]]),logs:nativeSearch?.entries??entries,selected,
   search:nativeSearch?.query,
   onSelect:setSelected,onClear:()=>setEntries([]),onRun(){},onEstimate(){},onStop(){},
   hasOlder,loadingOlder,onLoadOlder:()=>{
@@ -97,6 +99,22 @@ ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(
         results.push({ name, pass: false, error: e.message });
       }
     }
+    await check("health labels are concise",async()=>{
+      const service = await page.locator(".process-list").getByRole("button", {name:/Fixture API/}).innerText();
+      assert.match(service, /healthy/i);
+      assert.doesNotMatch(service, /healthy health/i);
+    });
+    await check("wide Console keeps output controls on the search row", async () => {
+      await page.setViewportSize({width:1440,height:900});
+      await page.getByRole("button",{name:/All services/i}).click();
+      const search = await page.getByRole("searchbox").boundingBox();
+      const clear = await page.getByRole("button",{name:"Clear lab logs"}).boundingBox();
+      assert.equal(clear.y + clear.height / 2, search.y + search.height / 2);
+      assert(search.width >= 220, "leave a useful query width");
+    });
+    await page.setViewportSize({width:880,height:600});
+    await page.reload();
+    await panel.waitFor();
     await check("clearing filtered logs requires whole lab scope confirmation",async()=>{
       await page.getByRole("button",{name:"Clear lab logs"}).click();
       const prompt=page.getByRole("dialog",{name:"Clear all logs in fixture?"});
@@ -154,6 +172,19 @@ ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(
       await check(`initial tail and toolbar are fully visible at ${width}×${height}`, async () => {
         await fullyVisible(newest);
         await fullyVisible(page.getByRole("searchbox", { name: "Search session logs" }));
+      });
+      await check(`search, log actions and service actions fit at ${width}×${height}`, async () => {
+        const search = await page.getByRole("searchbox").boundingBox();
+        assert.equal(search.height, 36);
+        const toolbar = page.locator(".console-toolbar");
+        const bounds = await toolbar.boundingBox();
+        for (const action of await toolbar.getByRole("button").all()) {
+          const box = await action.boundingBox();
+          assert.equal(box.height, 30);
+          assert(box.x >= bounds.x && box.x + box.width <= bounds.x + bounds.width + 1);
+          assert(box.y >= search.y + search.height + 8);
+        }
+        assert((await panel.boundingBox()).height >= 240, "leave room to read ten log rows");
       });
       await page.evaluate(() => window.addLogs(15001, 1));
       const update = page.locator('.log-line[data-sequence="15001"]');

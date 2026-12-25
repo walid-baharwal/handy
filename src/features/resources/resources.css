@@ -1,16 +1,86 @@
+.page.resources-page {
+  container-type: inline-size;
+}
+
+.resource-overview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+
+@container (min-width: 800px) {
+  .resource-overview {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.resources-page > .resource-section {
+  margin-top: 16px;
+}
+
+.resources-page .resource-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  column-gap: 16px;
+}
+
+.resources-page .resource-metrics .resource-detail {
+  align-content: start;
+  padding-block: 16px;
+  border-bottom: 1px solid var(--paper-deep);
+  overflow-wrap: anywhere;
+}
+
+.resources-page .resource-observations {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.resources-page .resource-section button {
+  padding: 4px 12px;
+  font-size: 13px;
+  min-height: var(--control-height, 36px);
+}
+
+.resources-page .resource-service button,
+.resources-page .resource-section-head button {
+  min-height: var(--compact-height, 30px);
+}
+
+.resources-page .resource-service > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.modal .resource-policy .split-fields {
+  align-items: end;
+  gap: 16px;
+}
+
+.modal .resource-policy label {
+  min-width: 0;
+  gap: 8px;
+}
+
+.modal .resource-policy :is(input, select) {
+  min-width: 0;
+  height: var(--control-height, 36px);
+  padding-block: 4px;
+}
+
 .resources-page .resource-control-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: end;
-  gap: 12px;
-  max-width: 650px;
-  margin-block: 12px 4px;
+  gap: 16px;
+  margin-block: 16px 8px;
 }
 
 .resources-page .resource-control-row label {
   display: grid;
   min-width: 0;
-  gap: 7px;
+  gap: 8px;
   color: var(--ink);
   font-family: ui-monospace, monospace;
   font-size: 13px;
@@ -19,7 +89,7 @@
 
 .resources-page .resource-control-row select {
   min-width: 0;
-  min-height: 38px;
+  height: var(--control-height, 36px);
   padding: 6px 10px;
   color: var(--ink);
   background: var(--paper);
@@ -35,13 +105,12 @@
 }
 
 .resources-page .resource-control-row button {
-  min-height: 38px;
+  height: var(--control-height, 36px);
 }
 
 .resources-page .resource-section {
   min-width: 0;
-  margin-top: 18px;
-  padding: clamp(14px, 2.4vw, 23px);
+  padding: 16px;
   color: var(--ink);
   background: var(--paper);
   border: 1px solid var(--ink);
@@ -54,7 +123,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px 16px;
-  padding-bottom: 12px;
+  padding-bottom: 16px;
   border-bottom: 1px solid var(--ink);
 }
 
@@ -90,8 +159,8 @@
 }
 
 .resources-page .resource-service {
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: start;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) minmax(0, 3fr) auto;
+  align-items: center;
   gap: 16px;
 }
 
@@ -112,5 +181,78 @@
   .resources-page .resource-service button,
   .resources-page .resource-control-row button {
     justify-self: start;
+  }
+}
+
+.resources-page .modal .resource-detail {
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.resources-page .modal .resource-detail small {
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.resources-page .usable-capacity {
+  font:
+    700 16px / 1.4 ui-monospace,
+    monospace;
+  color: #37583a;
+  font-variant-numeric: tabular-nums;
+}
+
+.resources-page .resource-storage {
+  display: grid;
+  grid-template-columns: minmax(90px, 20%) minmax(0, 1fr);
+  gap: 16px;
+  align-items: center;
+}
+
+.resources-page .resource-storage .resource-section-head {
+  padding: 0;
+  border: none;
+}
+
+.resources-page .resource-storage .resource-control-row {
+  margin: 0;
+}
+
+.resources-page .resource-section-head input {
+  max-width: 260px;
+}
+
+.resources-page .resource-batch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  background: var(--paper-deep);
+  padding: 8px 16px;
+  font-size: 13px;
+}
+
+.resources-page .resource-batch strong {
+  margin-inline-end: auto;
+}
+
+.resources-page .resource-service small:first-child {
+  margin-top: 0;
+}
+
+@container (max-width: 690px) {
+  .resources-page .resource-storage {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .resources-page .resource-service {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+  }
+  .resources-page .resource-service > div {
+    grid-column: 1;
+  }
+  .resources-page .resource-service button {
+    grid-column: 2;
+    grid-row: 1;
   }
 }

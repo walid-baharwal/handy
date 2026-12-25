@@ -2,16 +2,70 @@
   container-type: inline-size;
 }
 
+.running-page .running-layout {
+  grid-template-columns: clamp(180px, 22%, 260px) minmax(0, 1fr);
+}
+
+.running-page .process-list {
+  padding: 8px;
+}
+
+.running-page .process-list button {
+  gap: 8px;
+  padding: 8px;
+}
+
+.running-page .process-list button > div {
+  gap: 4px;
+}
+
+.running-page .process-list strong {
+  font-size: 12px;
+}
+
+.running-page .process-list small {
+  font-size: 10px;
+  line-height: 1.4;
+  text-transform: none;
+}
+
 .running-page .console-toolbar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 8px;
+  gap: 8px;
+}
+
+.console-query,
+.console-actions,
+.console-service-actions {
+  display: flex;
   flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.running-page .clear-lab-logs {
+  margin-inline-start: auto;
+  color: var(--red-deep);
+  border-color: currentColor;
+}
+
+.running-page .clear-lab-logs:hover:not(:disabled) {
+  color: var(--paper);
+  background-color: var(--red-deep);
 }
 
 .running-page .console-toolbar button {
-  min-height: 29px;
+  min-height: var(--compact-height, 30px);
+  padding: 4px 8px;
+  font-size: 10px;
 }
 
 .running-page .console-toolbar input {
+  height: var(--control-height, 36px);
   min-width: min(100%, 150px);
+  padding: 0 8px;
 }
 
 .running-page .console-empty {
@@ -80,10 +134,6 @@
   font-size: 10px;
 }
 
-.running-page .console-toolbar button {
-  font-size: 10px;
-}
-
 .running-page .follow-button {
   min-width: 103px;
 }
@@ -105,7 +155,7 @@
 .console-workspace > .running-page {
   flex: 1 0 240px;
   min-height: 0;
-  padding-bottom: 20px;
+  padding-bottom: 16px;
 }
 
 .console-workspace .running-layout {
@@ -114,17 +164,26 @@
   height: auto;
 }
 
-@media (max-height: 650px) {
-  .console-workspace .running-page .page-header {
-    padding-bottom: 9px;
-    margin-bottom: 12px;
-  }
-}
-
 .running-page .older-logs-error {
-  flex: 1 0 100%;
+  grid-column: 1 / -1;
   margin: 0;
   color: var(--red-deep);
   overflow-wrap: anywhere;
   font-size: 11px;
+}
+
+.running-page .console-panel {
+  container-type: inline-size;
+}
+
+@container (min-width: 700px) {
+  .running-page .console-toolbar:not(:has(.console-service-actions)) {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+}
+
+@container (min-width: 860px) {
+  .running-page .console-toolbar {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
 }

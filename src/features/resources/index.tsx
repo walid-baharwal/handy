@@ -93,6 +93,7 @@ export function ResourcesView({
   }>();
   const [busy, setBusy] = useState(false);
   const [selected, setSelected] = useState("");
+  const [serviceFilter, setServiceFilter] = useState("");
   const [plan, setPlan] = useState<ResourcePlan>();
   const [planBusy, setPlanBusy] = useState(false);
   const stale =
@@ -113,6 +114,14 @@ export function ResourcesView({
       policy.services.some((service) => service.serviceId === change.serviceId),
     );
   const name = (id: string) => config.commands[id]?.name ?? id;
+  const query = serviceFilter.trim().toLowerCase();
+  const visibleServices = policy?.services.filter(({ serviceId }) =>
+    name(serviceId).toLowerCase().includes(query),
+  );
+  const hiddenChanges = draft.filter(
+    (change) => !name(change.serviceId).toLowerCase().includes(query),
+  ).length;
+  const stagedCount = draft.length + Number(Boolean(reserve));
 
   useEffect(() => {
     let disposed = false;
@@ -248,11 +257,9 @@ export function ResourcesView({
   }
 
   return (
-    <section className="page resources-page">
+    <section className="page workspace-page resources-page">
       <PageHeader
-        eyebrow={`Control room / lab ${labId}`}
         title="Resources"
-        description="See host headroom, estimate a launch and review local resource settings."
         action={
           <button
             type="button"
@@ -271,108 +278,170 @@ export function ResourcesView({
           <span>{error}</span>
         </div>
       )}
-      <section className="resource-section" aria-label="Host availability">
-        <div className="resource-section-head">
-          <div>
-            <h2>Host availability</h2>
-            {status && (
-              <small>
-                Sampled {sampleAge(status.host.sampledAt)}
-                {status.host.cpuEstimate ? " · CPU estimated" : ""}
-              </small>
-            )}
-          </div>
-          <button type="button" disabled={!policy} onClick={() => setEdit("reserve")}>
-            Edit reserve
-          </button>
-        </div>
-        {!status && <p role="status">Host measurements unavailable.</p>}
-        {status?.dimensions.map((item) => {
-          const metric = availableMetric(status.host, item);
-          return (
-            <div key={`${item.dimension}:${item.deviceId ?? ""}`} className="resource-detail">
-              <strong>
-                {dimensions[item.dimension]} {item.deviceId}
-              </strong>
-              <small>
-                {item.available == null
-                  ? "Available capacity unknown"
-                  : formatCapacity(item, item.available) + " available"}{" "}
-                · {formatCapacity(item, item.reserve)} reserved ·{" "}
-                {item.usable == null
-                  ? "Usable capacity unknown"
-                  : formatCapacity(item, item.usable) + " usable"}
-              </small>
-              <small>
-                {formatCapacity(item, item.total)} total · {metric?.reason ?? metric?.source}
-              </small>
+      <div className="resource-overview">
+        <section className="resource-section" aria-label="Host availability">
+          <div className="resource-section-head">
+            <div>
+              <h2>Host availability</h2>
+              {status && (
+                <small>
+                  Sampled {sampleAge(status.host.sampledAt)}
+                  {status.host.cpuEstimate ? " · CPU estimated" : ""}
+                </small>
+              )}
             </div>
-          );
-        })}
-        {status && (
-          <div className="resource-detail">
-            <small>
-              Processes: {status.host.processCount.value ?? "Unavailable"} ·{" "}
-              {status.host.processCount.reason || status.host.processCount.source}
-            </small>
-            {status.host.gpuStatus.value === 0 && <small>No GPU detected.</small>}
-            {status.host.gpuStatus.reason && <small>GPU: {status.host.gpuStatus.reason}</small>}
+            <button type="button" disabled={!policy} onClick={() => setEdit("reserve")}>
+              Edit reserve
+            </button>
           </div>
-        )}
-      </section>
-      <section className="resource-section" aria-label="Estimate a launch">
-        <div className="resource-section-head">
-          <h2>Estimate a launch</h2>
+          {!status && <p role="status">Host measurements unavailable.</p>}
+          <div className="resource-metrics">
+            {status?.dimensions.map((item) => {
+              const metric = availableMetric(status.host, item);
+              return (
+                <div key={`${item.dimension}:${item.deviceId ?? ""}`} className="resource-detail">
+                  <strong>
+                    {dimensions[item.dimension]} {item.deviceId}
+                  </strong>
+                  {item.usable != null && (
+                    <b className="usable-capacity">{formatCapacity(item, item.usable)} usable</b>
+                  )}
+                  <small>
+                    {item.available == null
+                      ? "Available capacity unknown"
+                      : formatCapacity(item, item.available) + " available"}{" "}
+                    · {formatCapacity(item, item.reserve)} reserved
+                    {item.usable == null && " · Usable capacity unknown"}
+                  </small>
+                  <small>
+                    {formatCapacity(item, item.total)} total · {metric?.reason ?? metric?.source}
+                  </small>
+                </div>
+              );
+            })}
+          </div>
+          {status && (
+            <div className="resource-detail resource-observations">
+              <small>
+                Processes: {status.host.processCount.value ?? "Unavailable"} ·{" "}
+                {status.host.processCount.reason || status.host.processCount.source}
+              </small>
+              {status.host.gpuStatus.value === 0 && <small>No GPU detected.</small>}
+              {status.host.gpuStatus.reason && <small>GPU: {status.host.gpuStatus.reason}</small>}
+            </div>
+          )}
+        </section>
+        <section className="resource-section" aria-label="Estimate a launch">
+          <div className="resource-section-head">
+            <div>
+              <h2>Estimate a launch</h2>
+              <small>Check extra demand without starting anything.</small>
+            </div>
+          </div>
+          <form className="resource-control-row" onSubmit={estimate}>
+            <label>
+              Launch target
+              <select
+                value={selected}
+                disabled={planBusy}
+                onChange={(event) => {
+                  setSelected(event.target.value);
+                  setPlan(undefined);
+                }}
+              >
+                <option value="">Choose a target</option>
+                <optgroup label="Recipes">
+                  {Object.values(config.groups).map((item) => (
+                    <option key={item.id} value={`group:${item.id}`}>
+                      {item.name}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Stacks">
+                  {Object.values(config.projects).map((item) => (
+                    <option key={item.id} value={`project:${item.id}`}>
+                      {item.name}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Services">
+                  {Object.values(config.commands).map((item) => (
+                    <option key={item.id} value={`command:${item.id}`}>
+                      {item.name}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+            </label>
+            <button type="submit" disabled={!selected || planBusy}>
+              {planBusy ? "Estimating…" : "Estimate launch"}
+            </button>
+          </form>
+          {plan && (
+            <Estimate
+              plan={plan}
+              config={config}
+              stale={
+                plan.configRevision !== configRevision ||
+                plan.runtimeRevision !== runtimeRevision ||
+                plan.policyRevision !== policy?.policyRevision
+              }
+            />
+          )}
+        </section>
+      </div>
+      <section className="resource-section" aria-label="Storage inventory">
+        <div className="resource-storage">
+          <div className="resource-section-head">
+            <h2>Storage</h2>
+          </div>
+          <div className="resource-control-row">
+            <label>
+              Optional approved Docker engine
+              <select
+                value={engineServiceId}
+                disabled={storageBusy}
+                onChange={(event) => {
+                  setEngineServiceId(event.target.value);
+                  setStorage(undefined);
+                }}
+              >
+                <option value="">Profile filesystem only</option>
+                {Object.values(config.commands).map((command) => (
+                  <option key={command.id} value={command.id}>
+                    {command.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button type="button" disabled={storageBusy} onClick={() => void loadStorage()}>
+              {storageBusy ? "Inspecting…" : "Inspect storage"}
+            </button>
+          </div>
         </div>
-        <form className="resource-control-row" onSubmit={estimate}>
-          <label>
-            Launch target
-            <select
-              value={selected}
-              disabled={planBusy}
-              onChange={(event) => {
-                setSelected(event.target.value);
-                setPlan(undefined);
-              }}
-            >
-              <option value="">Choose a target</option>
-              <optgroup label="Recipes">
-                {Object.values(config.groups).map((item) => (
-                  <option key={item.id} value={`group:${item.id}`}>
-                    {item.name}
-                  </option>
-                ))}
-              </optgroup>
-              <optgroup label="Stacks">
-                {Object.values(config.projects).map((item) => (
-                  <option key={item.id} value={`project:${item.id}`}>
-                    {item.name}
-                  </option>
-                ))}
-              </optgroup>
-              <optgroup label="Services">
-                {Object.values(config.commands).map((item) => (
-                  <option key={item.id} value={`command:${item.id}`}>
-                    {item.name}
-                  </option>
-                ))}
-              </optgroup>
-            </select>
-          </label>
-          <button type="submit" disabled={!selected || planBusy}>
-            {planBusy ? "Estimating…" : "Estimate launch"}
-          </button>
-        </form>
-        {plan && (
-          <Estimate
-            plan={plan}
-            config={config}
-            stale={
-              plan.configRevision !== configRevision ||
-              plan.runtimeRevision !== runtimeRevision ||
-              plan.policyRevision !== policy?.policyRevision
-            }
-          />
+        {storage && (
+          <>
+            <small>
+              {storage.filesystemScope} · {formatBytes(storage.availableBytes)} free{" "}
+              {storage.availableReason}
+            </small>
+            <p>These categories can overlap. Shared and unverified resources are retained.</p>
+            {storage.engineScope && (
+              <small>Docker storage is a daemon-wide estimate for the approved local engine.</small>
+            )}
+            <div className="resource-metrics">
+              {storage.categories.map((item) => (
+                <div className="resource-detail" key={item.id}>
+                  <strong>
+                    {item.id} · {formatBytes(item.bytes)}
+                  </strong>
+                  <small>
+                    {item.measurement} · {item.retention} · {item.reason}
+                  </small>
+                </div>
+              ))}
+            </div>
+          </>
         )}
       </section>
       <section className="resource-section" aria-label="Service resource settings">
@@ -381,63 +450,22 @@ export function ResourcesView({
             <h2>Service resources</h2>
             <small>Usage and peaks are for the current generation.</small>
           </div>
+          {!!policy?.services.length && (
+            <input
+              type="search"
+              aria-label="Filter services"
+              value={serviceFilter}
+              onChange={(event) => setServiceFilter(event.target.value)}
+              placeholder={`Filter services (${policy.services.length})`}
+            />
+          )}
         </div>
-        {policy?.services.length === 0 && (
-          <p className="resource-empty">No service resources to configure in this lab.</p>
-        )}
-        {policy?.services.map((service) => {
-          const observed = usage.find((item) => item.serviceId === service.serviceId);
-          const current = observed && runtime.get(observed.instanceId);
-          const measured =
-            current?.generationId && current.generationId === observed?.generationId
-              ? observed
-              : undefined;
-          return (
-            <div className="resource-detail resource-service" key={service.serviceId}>
-              <div>
-                <strong>{name(service.serviceId)}</strong>
-                <small>
-                  {profiles[service.source]} · {formatCpu(service.request.cpuMillis)} CPU ·{" "}
-                  {formatBytes(service.request.memoryBytes)} memory
-                </small>
-                <small>
-                  Additional disk {formatBytes(service.request.diskBytes)}
-                  {service.request.gpu &&
-                    ` · ${formatBytes(service.request.gpu.vramBytes)} VRAM on ${service.request.gpu.deviceId}`}
-                </small>
-                {service.limits && (
-                  <small>
-                    Requested limits {formatCpu(service.limits.cpuMillis)} CPU ·{" "}
-                    {formatBytes(service.limits.memoryBytes)} memory ·{" "}
-                    {limitNames[service.limitState]}
-                  </small>
-                )}
-                {service.appliedLimits && (
-                  <small>
-                    Applied limits {formatCpu(service.appliedLimits.cpuMillis)} CPU ·{" "}
-                    {formatBytes(service.appliedLimits.memoryBytes)} memory
-                  </small>
-                )}
-                {measured && (
-                  <small>
-                    {measured.coverage} · CPU {formatCpu(measured.cpuMillicores)} (peak{" "}
-                    {formatCpu(measured.peakCpuMillicores)}) · Memory{" "}
-                    {formatBytes(measured.memoryBytes)} (peak{" "}
-                    {formatBytes(measured.peakMemoryBytes)}){" "}
-                    {measured.sampledAt ? `· ${sampleAge(measured.sampledAt)}` : ""}
-                    {measured.unavailableReason && ` · ${measured.unavailableReason}`}
-                  </small>
-                )}
-                {!measured && <small>No verified usage sample for this generation.</small>}
-              </div>
-              <button type="button" onClick={() => setEdit(service)}>
-                Edit resources
-              </button>
-            </div>
-          );
-        })}
-        {(draft.length > 0 || reserve) && (
-          <div className="modal-actions">
+        {stagedCount > 0 && (
+          <div className="resource-batch">
+            <strong>
+              {stagedCount} staged {stagedCount === 1 ? "change" : "changes"}
+              {hiddenChanges > 0 ? ` · ${hiddenChanges} hidden by filter` : ""}
+            </strong>
             {stale && (
               <small role="status">
                 {canRefreshDraft
@@ -466,60 +494,72 @@ export function ResourcesView({
               disabled={busy || stale}
               onClick={() => void preview()}
             >
-              Preview batch ({draft.length + Number(Boolean(reserve))})
+              Preview batch ({stagedCount})
             </button>
           </div>
         )}
-      </section>
-      <section className="resource-section" aria-label="Storage inventory">
-        <div className="resource-section-head">
-          <h2>Storage</h2>
-        </div>
-        <div className="resource-control-row">
-          <label>
-            Optional approved Docker engine
-            <select
-              value={engineServiceId}
-              disabled={storageBusy}
-              onChange={(event) => {
-                setEngineServiceId(event.target.value);
-                setStorage(undefined);
-              }}
-            >
-              <option value="">Profile filesystem only</option>
-              {Object.values(config.commands).map((command) => (
-                <option key={command.id} value={command.id}>
-                  {command.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button type="button" disabled={storageBusy} onClick={() => void loadStorage()}>
-            {storageBusy ? "Inspecting…" : "Inspect storage"}
-          </button>
-        </div>
-        {storage && (
-          <>
-            <small>
-              {storage.filesystemScope} · {formatBytes(storage.availableBytes)} free{" "}
-              {storage.availableReason}
-            </small>
-            <p>These categories can overlap. Shared and unverified resources are retained.</p>
-            {storage.engineScope && (
-              <small>Docker storage is a daemon-wide estimate for the approved local engine.</small>
-            )}
-            {storage.categories.map((item) => (
-              <div className="resource-detail" key={item.id}>
-                <strong>
-                  {item.id} · {formatBytes(item.bytes)}
-                </strong>
-                <small>
-                  {item.measurement} · {item.retention} · {item.reason}
-                </small>
-              </div>
-            ))}
-          </>
+        {!!policy?.services.length && visibleServices?.length === 0 && (
+          <p className="resource-empty">No services match this filter.</p>
         )}
+        {policy?.services.length === 0 && (
+          <p className="resource-empty">No service resources to configure in this lab.</p>
+        )}
+        {visibleServices?.map((service) => {
+          const observed = usage.find((item) => item.serviceId === service.serviceId);
+          const current = observed && runtime.get(observed.instanceId);
+          const measured =
+            current?.generationId && current.generationId === observed?.generationId
+              ? observed
+              : undefined;
+          return (
+            <div className="resource-detail resource-service" key={service.serviceId}>
+              <div>
+                <strong>{name(service.serviceId)}</strong>
+                <small>{profiles[service.source]}</small>
+              </div>
+              <div>
+                <small>
+                  Request · {formatCpu(service.request.cpuMillis)} CPU ·{" "}
+                  {formatBytes(service.request.memoryBytes)} memory
+                </small>
+                <small>
+                  Additional disk {formatBytes(service.request.diskBytes)}
+                  {service.request.gpu &&
+                    ` · ${formatBytes(service.request.gpu.vramBytes)} VRAM on ${service.request.gpu.deviceId}`}
+                </small>
+                {service.limits && (
+                  <small>
+                    Requested limits {formatCpu(service.limits.cpuMillis)} CPU ·{" "}
+                    {formatBytes(service.limits.memoryBytes)} memory ·{" "}
+                    {limitNames[service.limitState]}
+                  </small>
+                )}
+                {service.appliedLimits && (
+                  <small>
+                    Applied limits {formatCpu(service.appliedLimits.cpuMillis)} CPU ·{" "}
+                    {formatBytes(service.appliedLimits.memoryBytes)} memory
+                  </small>
+                )}
+              </div>
+              <div>
+                {measured && (
+                  <small>
+                    {measured.coverage} · CPU {formatCpu(measured.cpuMillicores)} (peak{" "}
+                    {formatCpu(measured.peakCpuMillicores)}) · Memory{" "}
+                    {formatBytes(measured.memoryBytes)} (peak{" "}
+                    {formatBytes(measured.peakMemoryBytes)}){" "}
+                    {measured.sampledAt ? `· ${sampleAge(measured.sampledAt)}` : ""}
+                    {measured.unavailableReason && ` · ${measured.unavailableReason}`}
+                  </small>
+                )}
+                {!measured && <small>No verified usage sample for this generation.</small>}
+              </div>
+              <button type="button" onClick={() => setEdit(service)}>
+                Edit resources
+              </button>
+            </div>
+          );
+        })}
       </section>
       {edit &&
         policy &&
