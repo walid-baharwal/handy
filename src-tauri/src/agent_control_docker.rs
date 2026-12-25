@@ -285,7 +285,10 @@ async fn execute(
         }
         "preview_image_version" => {
             let request: ImagePreviewRequest = checked_request(input, PREVIEW_FIELDS)?;
-            encode(app.preview_image_switch(request, actor).await?)
+            encode(
+                app.preview_image_switch(request, actor.for_full_definition_control())
+                    .await?,
+            )
         }
         "apply_image_version" => {
             let value = parse::<ImageApplyWire>(input)?;
@@ -293,7 +296,11 @@ async fn execute(
             let request: ImageSwitchRequest = parse(value.request)?;
             confirmation(confirmed)?;
             encode(access.with_full_agent_control(generation, || {
-                app.admit_image_operation(request, actor, value.restoring)
+                app.admit_image_operation(
+                    request,
+                    actor.for_full_definition_control(),
+                    value.restoring,
+                )
             })?)
         }
         "get_desktop_container_binding" => {
@@ -718,6 +725,116 @@ mod tests {
         );
         drop(endpoint);
         fixture.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_control_image_preview_requires_confirmed_full_control_apply() {
+        let fixture = crate::core_tests::Fixture::new();
+        let docker_config = fixture.directory.join("fake-agent-docker-config");
+        std::fs::create_dir(&docker_config).unwrap();
+        std::fs::write(docker_config.join("mode"), "mixed_lab").unwrap();
+        let executable = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/execution_bindings/docker_lifecycle_fixture.py");
+        let binding = parse_binding(json!({
+            "dockerExecutable":executable, "dockerConfig":docker_config,
+            "dockerContext":"fixture", "artifact":{"kind":"local",
+            "imageId":format!("sha256:{}", "1".repeat(64)), "platform":"linux/amd64"},
+            "candidates":[{"candidateId":"next","sourceId":"fixture","recordedAt":1,
+            "evidence":"inspectedLocalImage","artifact":{"kind":"local",
+            "imageId":format!("sha256:{}", "2".repeat(64)), "platform":"linux/amd64"}}]
+        }))
+        .unwrap();
+        fixture
+            .app
+            .save_container_binding("db", binding, fixture.app.snapshot().config_revision)
+            .await
+            .unwrap();
+        let endpoint = LocalEndpoint::start(fixture.app.clone(), &fixture.directory).unwrap();
+        let status = endpoint.set_enabled(true).unwrap();
+        let descriptor: Value =
+            serde_json::from_slice(&std::fs::read(status.connection_file).unwrap()).unwrap();
+        let token = descriptor["token"].as_str().unwrap();
+        endpoint.set_full_agent_control(true).unwrap();
+        let run = |action, input, confirmed| {
+            dispatch(
+                &fixture.app,
+                &endpoint.access,
+                token,
+                Actor::agent(),
+                action,
+                input,
+                confirmed,
+            )
+        };
+        let session = &fixture.app.changes.session_id;
+        let receipt = fixture
+            .app
+            .submit(
+                crate::application::OperationRequest {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    expected_session_id: session.clone(),
+                    action: crate::application::Action::Start,
+                    target: Some(crate::model::TargetRef {
+                        kind: crate::model::TargetKind::Command,
+                        id: "db".into(),
+                    }),
+                    activation_id: None,
+                },
+                Actor::desktop(),
+            )
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let operation = fixture.app.operation(&receipt.id).unwrap();
+                if !matches!(operation.state.as_str(), "queued" | "running") {
+                    assert_eq!(operation.state, "succeeded", "{:?}", operation.results);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let preview = run(
+            "preview_image_version",
+            json!({"request":{
+                "labId":"default","serviceId":"db","candidateId":"next","expectedSessionId":session
+            }}),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let request = ImageSwitchRequest {
+            preview_id: preview["previewId"].as_str().unwrap().to_owned(),
+            expected_session_id: session.clone(),
+            request_id: uuid::Uuid::new_v4().to_string(),
+        };
+        let apply = json!({"request":{"previewId":request.preview_id,"requestId":request.request_id,
+            "expectedSessionId":session},"restoring":false});
+        assert_eq!(
+            run("apply_image_version", apply.clone(), false)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .code,
+            "CONTROL_CONFIRMATION_REQUIRED"
+        );
+        endpoint.set_full_agent_control(false).unwrap();
+        let ordinary = endpoint.access.with_authorized(token, || {
+            fixture
+                .app
+                .admit_image_operation(request, Actor::agent(), false)
+        });
+        assert_eq!(ordinary.unwrap_err().code, "IMAGE_PREVIEW_CHANGED");
+        endpoint.set_full_agent_control(true).unwrap();
+        let confirmed = run("apply_image_version", apply, true).await;
+        drop(endpoint);
+        fixture.close().await;
+        let confirmed = confirmed.unwrap().unwrap();
+        assert_eq!(confirmed["action"], "switch");
+        assert_eq!(confirmed["labId"], "default");
     }
 
     #[test]

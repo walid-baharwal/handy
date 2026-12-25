@@ -136,6 +136,14 @@ impl From<&ContainerBinding> for ContainerBindingKey {
     }
 }
 
+fn image_review_authority(actor: &Actor) -> &str {
+    if actor.full_definition_control {
+        "full-agent-control"
+    } else {
+        &actor.kind
+    }
+}
+
 fn image_error(error: ImageCatalogError) -> AppError {
     use ImageCatalogError::*;
     let (code, message) = match error {
@@ -697,7 +705,7 @@ impl HandyApplication {
                 ImageAuthority {
                     scope: &scope,
                     session_id: &self.changes.session_id,
-                    actor_id: &actor.kind,
+                    actor_id: image_review_authority(&actor),
                     generation_id: entry.generation_id.as_deref().unwrap_or_default(),
                     owner_ids: &owners,
                     settings_revision: summary.revision,
@@ -753,7 +761,7 @@ impl HandyApplication {
         let scope = data
             .image_operations
             .catalog
-            .scope_for_preview(&request, &actor.kind)
+            .scope_for_preview(&request, image_review_authority(&actor))
             .map_err(image_error)?;
         let binding = scope_binding(&data, &scope)?;
         let key = instance(&scope);
@@ -768,7 +776,7 @@ impl HandyApplication {
                 ImageAuthority {
                     scope: &scope,
                     session_id: &self.changes.session_id,
-                    actor_id: &actor.kind,
+                    actor_id: image_review_authority(&actor),
                     generation_id: entry.generation_id.as_deref().unwrap_or_default(),
                     owner_ids: &owners,
                     settings_revision: scoped_container_settings(&data, &key)
