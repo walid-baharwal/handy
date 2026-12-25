@@ -4,6 +4,8 @@ The CLI and MCP use the running desktop under the same local account. See the [a
 
 ## Access
 
+Use **Enable local automation** in the top bar. Open **Automation settings** to review grants, find the connection file path or rotate access. These choices affect agents across all labs. **Activity** shows runs in the selected lab.
+
 | Desktop setting | What an authenticated agent can do |
 | --- | --- |
 | **Enable local automation** | Inspect definitions, labs, readiness, retained logs, resources, and exact operation receipts. Start an existing approved service or recipe, release an exact activation, and use existing scoped worktree and image lifecycle routes. |

@@ -29,7 +29,7 @@ Use the absolute executable path for an MCP host or agent runner that does not i
 
 ## Connect to the desktop
 
-Open **Handy** from the application menu. Ask the desktop owner to choose **Enable local automation** if it is off. The CLI and MCP connect to that running desktop under the same local account. Automation is off in a new profile. Handy remembers the owner's access and grant choices across restarts. **Automation settings** shows the connection file path while access is enabled and contains **Allow definition edits** and **Full agent control**. Ordinary inspection and lifecycle calls use the main automation permission. Use the lowest grant that covers the reviewed work.
+Open **Handy** from the application menu. The **handy •••** menu shows the running version. Ask the desktop owner to choose **Enable local automation** in the top bar if it is off. The CLI and MCP connect to that running desktop under the same local account. Automation is off in a new profile. Handy remembers the owner's access and grant choices across restarts. **Automation settings** shows the connection file path while access is enabled and contains **Allow definition edits** and **Full agent control**. Ordinary inspection and lifecycle calls use the main automation permission. Use the lowest grant that covers the reviewed work.
 
 The default Linux connection file is `${XDG_DATA_HOME:-$HOME/.local/share}/app.handy.desktop/ipc/connection.json`. When the agent and desktop use different data-directory settings, set `CONNECTION` to the path shown in **Automation settings**. Pass only the path. The file contains the local access credential, so keep its contents out of prompts, terminal output and shared artifacts.
 
@@ -39,13 +39,15 @@ handy --connection "$CONNECTION" status --json
 
 For a local MCP client, configure the installed executable with arguments `mcp` or `mcp --connection /absolute/path/to/connection.json` and use stdio transport. Reconnect after **Rotate access** or after reopening Handy. Both issue fresh credentials when automation is enabled and keep the owner's grants. **Disable access** revokes automation and clears both grants, so the owner chooses any extra grants again when enabling it. Existing activations stay in place when access is rotated or disabled.
 
+Use `handy labs list --json` to match the owner's **Run environment** to a lab ID. Pass that ID explicitly to lab-scoped calls. The desktop picker and list filters do not supply arguments to an agent. A desktop **Stack** corresponds to a project definition. Use **More** on the matching service row for the service ID. To compare owners, open **Activity** in that lab and match the activation ID to `handy activations list`.
+
 Start with read-only discovery, then use an explicit target, session and request UUID for any authorized lifecycle change.
 
 ```sh
 handy status --json
 handy recipes list --json
 handy labs list --json
-handy services list --status failed --fields id,name,status --json
+handy services list --lab LAB_ID --status failed --fields id,name,status --json
 handy start --lab LAB_ID --recipe RECIPE_ID --session SESSION_ID --request-id START_UUID --json
 handy activations list --lab LAB_ID --json
 handy operation get OPERATION_ID --json
@@ -113,7 +115,7 @@ Prefer a compatible existing definition rather than making a duplicate. Reusing 
 
 The optional lab resource summary reports recorded local state, not live-verified inventory. A resource with no current claims is not necessarily empty or safe to reuse. These views are sanitized and bounded. They may not reveal private paths, credentials, data contents, application-level compatibility or every external process, and observations can change after a read. Unknown, missing, redacted or stale data is not evidence of compatibility or availability. Ask the owner or use an approved inspection path for the missing facts; create a new definition or resource only when it is actually needed and authorized. MCP callers use `handy_list_projects`, `handy_list_recipes`, `handy_lab_list`, `handy_lab_inspect`, `handy_definition_inspect`, `handy_list_services`, `handy_list_activations` and `handy_launch_plan` with the corresponding exact IDs and lab scope. Set `resources: true` on `handy_lab_inspect` for the summary, and `compact: true` for filtered or paged project, recipe and service MCP lists. Follow cursors only on paged reads; the lab list itself is bounded and unpaged.
 
-The optional `resources.recovery[]` entries describe startup checks for interrupted Docker runs with `serviceId` when known, `observation` and `nextStep`. For `RECOVERY_REQUIRED`, open **Run environments → Inspect resources** and preview cleanup. Handy does not automatically adopt or remove interrupted resources.
+The optional `resources.recovery[]` entries describe startup checks for interrupted container and process runs with `serviceId` when known, `observation` and `nextStep`. For `RECOVERY_REQUIRED`, choose **Manage → Inspect resources** in the affected lab. Review the [recovery steps](user-guide.md#review-an-interrupted-run) for that resource. A local process requires independent verification that it stopped. Handy does not automatically adopt or remove interrupted resources.
 
 Interrupted local processes appear as `processUnknown`. Independently verify that the named process has stopped before selecting **I verified … has stopped** and **Clear process review** in the desktop app. With Full agent control, use the [confirmed recovery actions](agent-control.md#review-interrupted-runs). Ordinary automation can inspect these records only.
 
