@@ -76,7 +76,7 @@ export function ContainerSetup({
   }
   return (
     <Modal title="Container source" subtitle={serviceName} onClose={onClose}>
-      <form>
+      <form className="service-editor">
         {error ? <p role="alert">{error}</p> : <p role="status">Loading local Docker settings…</p>}
       </form>
     </Modal>
@@ -228,7 +228,7 @@ function ContainerForm({
         if (!saving) onClose();
       }}
     >
-      <form onSubmit={submit}>
+      <form className="service-editor" onSubmit={submit}>
         {stale && <p role="status">Configuration changed. Reopen this editor before saving.</p>}
         {error && (
           <div className="error-banner" role="alert">
@@ -400,7 +400,7 @@ function ContainerForm({
                   its own container settings before referencing its alias here.
                 </small>
                 {peers.map((peer) => (
-                  <div className="operation-row" key={peer.id}>
+                  <div className="operation-row input-mapping" key={peer.id}>
                     <label>
                       Peer environment variable
                       <input

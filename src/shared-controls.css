@@ -1,0 +1,338 @@
+:root {
+  --control-height: 36px;
+  --compact-height: 30px;
+  --space-1: 8px;
+  --space-2: 16px;
+  --space-3: 24px;
+  --field: #fffef9;
+  --field-border: #78827e;
+  --panel: #e5e4dc;
+  --focus: 3px solid var(--blue);
+  --focus-fill: #f2ffd0;
+}
+button,
+input,
+textarea,
+select {
+  box-sizing: border-box;
+  line-height: 1.35;
+}
+button {
+  min-height: var(--control-height);
+  padding: 7px 12px;
+  font-size: 13px;
+  font-weight: 600;
+}
+button:where(.compact, .icon-danger) {
+  min-height: var(--compact-height);
+}
+button:is(:hover, :active):not(:disabled) {
+  transform: none;
+}
+:is(input, select, textarea, button, summary, [tabindex]):focus-visible {
+  outline: var(--focus);
+  outline-offset: 2px;
+}
+input:where(:not([type="checkbox"], [type="radio"])),
+textarea,
+select {
+  min-width: 0;
+  min-height: var(--control-height);
+  padding: 7px 10px;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--ink);
+  background-color: var(--field);
+  border: 1px solid var(--field-border);
+  border-radius: 0;
+}
+:is(input, textarea)::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+:is(input, textarea, select):enabled:hover {
+  border-color: var(--ink);
+}
+:is(input, textarea, select):disabled {
+  color: var(--muted);
+  background-color: var(--paper-deep);
+  border-color: var(--line);
+  cursor: not-allowed;
+  opacity: 1;
+}
+input:where(:not([type="checkbox"], [type="radio"])):focus,
+textarea:focus,
+select:focus {
+  border-color: var(--ink);
+  background-color: var(--focus-fill);
+  box-shadow: none;
+}
+:is(input, textarea, select)[aria-invalid="true"] {
+  border-color: var(--red-deep);
+  box-shadow: inset 3px 0 var(--red-deep);
+}
+/* Use a CSS chevron without a data URL. The desktop policy permits local assets only. */
+:root select:not([multiple], [size]) {
+  align-items: center;
+  white-space: nowrap;
+  overflow: hidden;
+  appearance: none;
+  cursor: pointer;
+  text-overflow: ellipsis;
+  padding-inline-end: 32px;
+  --chevron:
+    linear-gradient(45deg, transparent 42%, currentColor 43% 66%, transparent 67%),
+    linear-gradient(-45deg, transparent 42%, currentColor 43% 66%, transparent 67%);
+  background-image: var(--chevron);
+  background-position:
+    right 16px center,
+    right 11px center;
+  background-repeat: no-repeat;
+  background-size: 6px 7px;
+}
+:root select:disabled {
+  cursor: not-allowed;
+}
+select option {
+  color: var(--ink);
+  background-color: var(--paper);
+  font: inherit;
+}
+select option:disabled {
+  color: var(--muted);
+}
+/* Keep the platform list and keyboard behavior on webviews without customizable selects. */
+@supports (appearance: base-select) and selector(::picker(select)) {
+  :root select:not([multiple], [size]),
+  select::picker(select) {
+    appearance: base-select;
+  }
+  :root select:not([multiple], [size]) {
+    /* WebKitGTK paints long labels into padding. A transparent border keeps
+       typeahead and native option semantics while reserving the arrow lane. */
+    --edge: var(--ink);
+    --rule: linear-gradient(var(--edge), var(--edge));
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    padding-inline-end: 0;
+    border: 1px solid transparent;
+    border-inline-end-width: 32px;
+    background-origin: border-box;
+    background-image: var(--chevron), var(--rule), var(--rule), var(--rule), var(--rule);
+    background-position:
+      right 16px center,
+      right 11px center,
+      left top,
+      left bottom,
+      left top,
+      right top;
+    background-size:
+      6px 7px,
+      6px 7px,
+      100% 1px,
+      100% 1px,
+      1px 100%,
+      1px 100%;
+  }
+  :root select:not([multiple], [size]):disabled {
+    --edge: var(--line);
+  }
+  :root select:not([multiple], [size])[aria-invalid="true"] {
+    --edge: var(--red-deep);
+  }
+  select::picker-icon {
+    display: none;
+  }
+  select::picker(select) {
+    max-height: min(45dvh, 360px);
+    max-width: calc(100vw - 24px);
+    padding: 4px;
+    border: 1px solid var(--ink);
+    border-radius: 0;
+    background: var(--paper);
+    color: var(--ink);
+    box-shadow: 3px 3px 0 var(--ink);
+    scrollbar-color: var(--muted) var(--paper-deep);
+  }
+  select option {
+    padding: 6px var(--space-1);
+    min-height: var(--compact-height);
+    font-size: 13px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  select option:checked {
+    background: var(--lime);
+    font-weight: 700;
+  }
+  select option:enabled:hover {
+    background: var(--ink);
+    color: var(--paper);
+  }
+  select option:focus-visible {
+    outline: 2px solid var(--blue);
+    outline-offset: -2px;
+  }
+  select:open {
+    border-color: var(--ink);
+  }
+}
+.modal-backdrop {
+  padding: var(--space-3);
+}
+.modal {
+  scroll-padding-block: 96px;
+  scrollbar-gutter: stable;
+  background-color: var(--paper);
+}
+.modal > header {
+  padding: var(--space-2) var(--space-3);
+  background-color: var(--panel);
+  gap: var(--space-2);
+}
+.modal > header p {
+  font-size: 13px;
+  line-height: 1.4;
+}
+.modal > header button {
+  line-height: 1;
+  display: grid;
+  place-content: center;
+  padding: 0;
+  min-height: var(--compact-height);
+  width: var(--compact-height);
+  flex: none;
+  border: 1px solid var(--ink);
+  color: var(--ink);
+  background: var(--paper);
+}
+.modal > header button:hover:not(:disabled) {
+  background: var(--red-deep);
+  color: var(--paper);
+  box-shadow: none;
+}
+.modal form {
+  padding: var(--space-3);
+  gap: var(--space-2);
+}
+.modal label {
+  gap: var(--space-1);
+  font-size: 13px;
+  line-height: 1.4;
+  min-width: 0;
+}
+.modal-actions {
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  margin: 0 calc(-1 * var(--space-3)) calc(-1 * var(--space-3));
+  background: var(--panel);
+}
+.modal .manage-actions {
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  border: 0;
+}
+.modal .manage-actions button {
+  border: 1px solid var(--ink);
+}
+.modal .selection-count,
+.modal .operation-row > code,
+.modal .target-picker small {
+  font-size: 12px;
+}
+.modal .target-picker {
+  padding: 4px;
+  gap: var(--space-1);
+  overscroll-behavior: contain;
+}
+.modal .target-picker label:focus-within,
+.modal .target-picker label:hover {
+  border-color: var(--ink);
+}
+input[type="checkbox"] {
+  appearance: none;
+  margin: 0;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--ink);
+  border-radius: 0;
+  display: grid;
+  place-content: center;
+  background: var(--field);
+  cursor: pointer;
+}
+input[type="checkbox"]:checked {
+  background: var(--lime);
+}
+input[type="checkbox"]:checked::before {
+  content: "";
+  width: 9px;
+  height: 5px;
+  border: solid var(--ink);
+  border-width: 0 0 2px 2px;
+  transform: translateY(-1px) rotate(-45deg);
+}
+button[role="switch"] {
+  text-align: start;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--ink);
+  background-color: var(--paper);
+  border: 1px solid var(--ink);
+}
+button[role="switch"]:before {
+  content: "";
+  flex: none;
+  width: 26px;
+  height: 14px;
+  background: var(--field);
+  border: 1px solid var(--ink);
+  box-shadow: inset 12px 0 var(--ink);
+}
+button[role="switch"][aria-checked="true"] {
+  background-color: var(--lime);
+}
+button[role="switch"][aria-checked="true"]::before {
+  box-shadow: inset -12px 0 var(--ink);
+}
+button[role="switch"]:hover:not(:disabled) {
+  color: var(--ink);
+  background-color: var(--focus-fill);
+  box-shadow: 2px 2px 0 var(--ink);
+}
+:is(.modal, .shell-drawer, .target-picker, textarea) {
+  scrollbar-width: auto;
+  scrollbar-color: var(--muted) var(--paper-deep);
+}
+:is(.modal, .shell-drawer) {
+  overscroll-behavior: contain;
+}
+:is(.modal, .shell-drawer) summary {
+  cursor: pointer;
+  padding-block: 6px;
+  font-size: 13px;
+}
+:is(.modal, .shell-drawer) summary:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+@media (forced-colors: active) {
+  input[type="checkbox"],
+  :root select:not([multiple], [size]) {
+    appearance: auto;
+    background-image: none;
+    border: 1px solid ButtonText;
+    box-shadow: none;
+  }
+  input[type="checkbox"]:checked::before {
+    content: none;
+  }
+  button[role="switch"]::before {
+    content: none;
+  }
+  button[role="switch"][aria-checked="true"] {
+    border: 3px double Highlight;
+  }
+}

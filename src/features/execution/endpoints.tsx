@@ -125,7 +125,7 @@ export function EndpointSettings({
       wide
     >
       {editing ? (
-        <form onSubmit={save}>
+        <form className="service-editor" onSubmit={save}>
           {error && (
             <div className="error-banner" role="alert">
               <span>{error}</span>
@@ -196,7 +196,7 @@ export function EndpointSettings({
           </div>
         </form>
       ) : (
-        <form onSubmit={(event) => event.preventDefault()}>
+        <form className="service-editor" onSubmit={(event) => event.preventDefault()}>
           {error && (
             <div className="error-banner" role="alert">
               <span>{error}</span>

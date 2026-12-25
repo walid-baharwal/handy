@@ -28,24 +28,25 @@ export function GroupsView(
   return (
     <section className="page workspace-page">
       <PageHeader
-        eyebrow="Control room / recipes"
-        title="Repeatable starts."
-        description="Compose the services you reach for together into a single, dependable launch."
+        title="Recipes"
         action={
           <div className="manage-actions">
             <button type="button" onClick={props.onImport}>
               Import recipe
             </button>
-            <button className="primary" onClick={props.onAdd}>
-              New recipe <Glyph name="launch" />
-            </button>
+            {groups.length > 0 && (
+              <button className="primary" onClick={props.onAdd}>
+                New recipe <Glyph name="launch" />
+              </button>
+            )}
           </div>
         }
       />
       {groups.length === 0 ? (
         <Empty
           title="Build a launch recipe"
-          text="Tie an API, web app, database, and worker together once. Handy keeps shared services alive when another recipe still needs them."
+          text="Collect existing services into a repeatable launch. Handy keeps shared services running while another run still uses them."
+          actionLabel="New recipe"
           action={props.onAdd}
         />
       ) : (
@@ -113,7 +114,7 @@ export function GroupEditor({
     ...Object.values(config.projects).map((project) => ({
       target: { kind: "project" as const, id: project.id },
       name: project.name,
-      detail: `${project.commandIds.length} stack services`,
+      detail: `${project.commandIds.length} service${project.commandIds.length === 1 ? "" : "s"} · ${project.baseDir}`,
     })),
     ...Object.values(config.commands).map((command) => ({
       target: { kind: "command" as const, id: command.id },
@@ -166,6 +167,7 @@ export function GroupEditor({
   return (
     <Modal {...modal}>
       <form
+        className="service-editor recipe-editor"
         onSubmit={(event) => {
           event.preventDefault();
           void editing.preview({ id: groupId, name: name.trim(), targets });
@@ -229,19 +231,24 @@ export function GroupEditor({
                   checked={checked}
                   onChange={() => toggle(choice.target)}
                 />
-                <span className="target-kind">{choice.target.kind[0].toUpperCase()}</span>
+                <span className="target-kind">
+                  {{ project: "Stack", command: "Service", group: "Recipe" }[choice.target.kind]}
+                </span>
                 <div>
                   <strong>{choice.name}</strong>
-                  <small id={descriptionId}>{choice.detail}</small>
+                  <small id={descriptionId} title={choice.detail}>
+                    {choice.detail}
+                  </small>
                 </div>
               </label>
             );
           })}
         </div>
-        <p className="selection-count" role="status">
-          {targets.length} target{targets.length === 1 ? "" : "s"} selected
-        </p>
         <div className="modal-actions">
+          <p className="selection-count" role="status">
+            {targets.length} target{targets.length === 1 ? "" : "s"} selected ·{" "}
+            {selectedServices.size} service{selectedServices.size === 1 ? "" : "s"}
+          </p>
           <CancelButton />
           <button className="primary" disabled={editing.previewing || editing.stale} type="submit">
             {editing.previewing ? "Loading preview…" : "Preview recipe"}

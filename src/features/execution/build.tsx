@@ -148,7 +148,7 @@ export function LocalBuild({
       wide
     >
       {recipe && review ? (
-        <form onSubmit={apply}>
+        <form className="service-editor" onSubmit={apply}>
           {error && (
             <div className="error-banner" role="alert">
               <span>{error}</span>
@@ -220,7 +220,7 @@ export function LocalBuild({
           </div>
         </form>
       ) : (
-        <form onSubmit={preview}>
+        <form className="service-editor" onSubmit={preview}>
           {error && (
             <div className="error-banner" role="alert">
               <span>{error}</span>

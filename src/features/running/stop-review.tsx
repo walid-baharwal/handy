@@ -131,6 +131,7 @@ export function StopDialog({
       onClose={onClose}
     >
       <form
+        className="decision-review"
         onSubmit={(event) => {
           event.preventDefault();
           if (!changed && !blocked && !inactive) onConfirm();
@@ -165,38 +166,49 @@ export function StopDialog({
             The run or configuration changed. Close and review the current service again.
           </p>
         )}
-        <ul>
-          {ids.map((id) => {
-            const current = scopedRuntimeEntry(runtime, labId, id);
-            const remaining = activations.filter(
-              (item) => item.id !== activation?.id && item.serviceIds.includes(id),
-            );
-            return (
-              <li key={id}>
-                <strong>{config.commands[id]?.name ?? id}</strong> ·{" "}
-                {remaining.length
-                  ? "Shared with " +
-                    remaining
-                      .map(
-                        (item) =>
-                          (item.actor.kind === "ui"
-                            ? "Desktop"
-                            : "Agent " + item.actor.sessionId.slice(0, 8)) +
-                          " · " +
-                          describeTargets([item.target], config),
-                      )
-                      .join(", ")
-                  : current?.statusUnknown
-                    ? "Status unknown"
-                    : current?.managed || current?.cleanupPending
-                      ? "Stop if still owned and unshared"
-                      : external
-                        ? "External"
-                        : "No managed process to stop"}
-              </li>
-            );
-          })}
-        </ul>
+        <section className="review-section" aria-labelledby="stop-reviewed-services">
+          <h3 id="stop-reviewed-services">Affected services</h3>
+          <ul>
+            {ids.map((id) => {
+              const current = scopedRuntimeEntry(runtime, labId, id);
+              const remaining = activations.filter(
+                (item) => item.id !== activation?.id && item.serviceIds.includes(id),
+              );
+              const owners = new Map<string, { label: string; count: number }>();
+              for (const item of remaining) {
+                const actor =
+                  item.actor.kind === "ui"
+                    ? "Desktop"
+                    : "Agent " + item.actor.sessionId.slice(0, 8);
+                const key = JSON.stringify([item.actor.kind, item.actor.sessionId, item.target]);
+                const owner = owners.get(key);
+                if (owner) owner.count += 1;
+                else
+                  owners.set(key, {
+                    label: actor + " · " + describeTargets([item.target], config),
+                    count: 1,
+                  });
+              }
+              return (
+                <li key={id}>
+                  <strong>{config.commands[id]?.name ?? id}</strong> ·{" "}
+                  {remaining.length
+                    ? "Shared with " +
+                      Array.from(owners.values(), ({ label, count }) =>
+                        count > 1 ? label + " (" + count + " runs)" : label,
+                      ).join(", ")
+                    : current?.statusUnknown
+                      ? "Status unknown"
+                      : current?.managed || current?.cleanupPending
+                        ? "Stop if still owned and unshared"
+                        : external
+                          ? "External"
+                          : "No managed process to stop"}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
         <div className="modal-actions">
           <button type="button" onClick={onClose}>
             Cancel

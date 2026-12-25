@@ -1,0 +1,434 @@
+.shell-drawer h2 {
+  margin: 0;
+  font:
+    500 25px / 1.2 Georgia,
+    serif;
+  letter-spacing: -0.03em;
+}
+.shell-drawer h3 {
+  font:
+    700 13px ui-monospace,
+    monospace;
+  margin: 18px 0 12px;
+}
+.shell-drawer p {
+  margin: 8px 0 12px;
+}
+.shell-drawer .activation-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  margin-top: 8px;
+  padding: 12px 0 4px;
+}
+.shell-drawer .activation-row [role="switch"] {
+  grid-column: 2;
+  grid-row: 1;
+}
+.shell-drawer small,
+.shell-drawer .activation-row small {
+  font-size: 13px;
+  color: var(--muted);
+}
+.shell-drawer .connection-path {
+  padding: 10px 12px;
+  background: var(--paper-deep);
+  border-left: 3px solid var(--ink);
+}
+.shell-drawer > .mcp-actions {
+  margin-bottom: 0;
+}
+.shell-drawer .operation-history > summary {
+  font-weight: 700;
+  padding: 8px 0;
+}
+.environment-manager .environment-section {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.environment-section small {
+  font:
+    12px ui-monospace,
+    monospace;
+  color: var(--muted);
+}
+.environment-actions,
+.environment-cleanup,
+.environment-create {
+  display: flex;
+  align-items: end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.environment-create,
+.environment-cleanup {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.environment-actions label,
+.environment-create label {
+  flex: 1 1 190px;
+  min-width: 0;
+}
+.environment-create :is(button, input),
+.environment-cleanup button,
+.environment-actions button {
+  min-height: 36px;
+}
+.environment-actions select,
+.environment-create input {
+  height: 36px;
+}
+.environment-manager .environment-cleanup {
+  align-items: center;
+  justify-content: space-between;
+}
+.environment-manager .environment-cleanup [role="switch"] {
+  text-align: left;
+}
+.environment-manager select {
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+.app-shell {
+  --rail-gutter: clamp(16px, 3vw, 42px);
+  grid-template-rows: 64px minmax(0, 1fr);
+}
+.app-shell > .sidebar {
+  padding: 0 16px;
+  gap: 12px;
+  align-items: center;
+  min-width: 0;
+}
+.sidebar nav {
+  align-self: stretch;
+}
+.sidebar nav button {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  white-space: nowrap;
+  padding: 0 10px;
+  font-size: 12px;
+}
+.sidebar nav button b {
+  width: auto;
+  min-width: 18px;
+  padding-inline: 3px;
+}
+.sidebar .brand {
+  width: auto;
+  gap: 10px;
+}
+.sidebar .brand strong {
+  color: var(--ink);
+}
+.sidebar .brand-options {
+  letter-spacing: 1px;
+  color: var(--muted);
+}
+.app-shell .shell-disclosure > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  min-height: 36px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.shell-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+.sidebar > .shell-disclosure > summary {
+  border-color: transparent;
+  padding-inline: 0 4px;
+}
+.app-shell .shell-disclosure > summary:hover {
+  text-decoration: none;
+  border-color: var(--ink);
+}
+.app-shell .shell-disclosure[open] > summary {
+  background: var(--lime);
+  border-color: var(--ink);
+}
+.sidebar .shell-utilities {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.sidebar .mcp-controls {
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+.sidebar .mcp-copy {
+  flex: auto;
+  white-space: normal;
+  text-align: center;
+  font-size: 12px;
+}
+.sidebar .mcp-copy:has(> #automation-access-help:only-child) {
+  display: none;
+}
+.sidebar .mcp-copy small {
+  font-size: 12px;
+  padding: 5px 8px;
+}
+.app-shell .sidebar-foot {
+  display: none;
+}
+main > .runtime-panel.shell-activity {
+  display: block;
+  margin: 0;
+  padding: 10px 0;
+  border-width: 0 0 1px;
+  border-color: var(--ink);
+}
+.context-content {
+  width: calc(min(100%, 1400px) - 2 * var(--rail-gutter));
+  margin-inline: auto;
+  display: flex;
+  gap: 14px;
+  align-items: center;
+}
+.context-content .run-environment {
+  border: 0;
+  gap: 8px;
+  padding: 0;
+  min-width: 0;
+}
+.context-content .lab-picker {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  font:
+    600 12px ui-monospace,
+    monospace;
+  white-space: nowrap;
+}
+.context-content .lab-picker select {
+  min-width: 100px;
+  width: clamp(152px, 18vw, 260px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  height: 36px;
+}
+.context-content button {
+  font-size: 12px;
+  height: 36px;
+}
+.context-content .runtime-overview {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+.workspace-totals {
+  white-space: nowrap;
+}
+.runtime-count {
+  font:
+    600 12px ui-monospace,
+    monospace;
+  padding: 2px 5px;
+  background: var(--paper-deep);
+  border: 1px solid var(--line);
+}
+main > .resources-page {
+  padding-inline: var(--rail-gutter);
+}
+.app-shell .shell-drawer {
+  right: var(--rail-gutter);
+  top: 126px;
+  max-height: calc(100dvh - 142px);
+  line-height: 1.45;
+}
+.sidebar .shell-drawer {
+  top: 66px;
+  max-height: calc(100dvh - 82px);
+}
+.sidebar > .shell-disclosure .shell-drawer {
+  left: 16px;
+  right: auto;
+  width: min(460px, 90vw);
+}
+.sidebar .shell-utilities .shell-drawer {
+  right: 16px;
+}
+.sidebar button[aria-disabled="true"] {
+  opacity: 0.65;
+  cursor: progress;
+}
+@media (max-width: 1100px) {
+  .sidebar nav button span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+  .app-shell > .sidebar {
+    gap: 8px;
+    padding-inline: 10px;
+  }
+  .sidebar nav button {
+    padding-inline: 7px;
+    gap: 4px;
+  }
+  .sidebar .shell-utilities,
+  .sidebar .mcp-controls {
+    gap: 5px;
+  }
+  .sidebar .brand {
+    gap: 6px;
+  }
+  .sidebar .mcp-copy small,
+  .sidebar .mcp-copy {
+    font-size: 11px;
+  }
+  .sidebar .mcp-actions button,
+  .sidebar .shell-utilities summary {
+    padding-inline: 6px;
+  }
+}
+@media (max-width: 920px) {
+  .sidebar .brand strong {
+    display: none;
+  }
+  .app-shell .context-content {
+    gap: 8px;
+  }
+  .context-content .runtime-overview {
+    gap: 8px;
+  }
+  .context-content .lab-picker {
+    gap: 6px;
+  }
+}
+@media (max-width: 800px) {
+  .app-shell {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .app-shell > .sidebar {
+    flex-wrap: wrap;
+    padding: 6px 10px;
+  }
+  .sidebar nav {
+    order: 1;
+    flex: 1 0 100%;
+  }
+  .sidebar nav button {
+    flex: 1;
+    justify-content: center;
+  }
+  .context-content {
+    flex-wrap: wrap;
+  }
+}
+@media (min-width: 1200px) {
+  .app-shell {
+    grid-template-columns: 212px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .app-shell > .sidebar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    padding: 0;
+    border: 0;
+    border-right: 2px solid var(--ink);
+    overflow-y: auto;
+  }
+  .sidebar > * {
+    flex-shrink: 0;
+  }
+  .sidebar > .shell-disclosure > summary {
+    height: 58px;
+    padding: 0 16px;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .sidebar .brand {
+    width: 100%;
+  }
+  .sidebar .brand strong {
+    font-size: 20px;
+  }
+  .sidebar .brand-options {
+    margin-left: auto;
+  }
+  .sidebar nav {
+    flex-direction: column;
+    margin-top: 20px;
+  }
+  .sidebar nav button {
+    padding: 0 20px;
+    gap: 16px;
+    min-height: 50px;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+    font-size: 14px;
+  }
+  .sidebar nav button:first-child {
+    border-top: 1px solid var(--line);
+  }
+  .sidebar nav button span {
+    font-size: 11px;
+  }
+  .sidebar nav button b {
+    margin-left: auto;
+  }
+  .sidebar .shell-utilities {
+    margin: auto 0 0;
+    display: grid;
+    gap: 10px;
+    padding: 16px;
+    border-top: 1px solid var(--line);
+  }
+  .sidebar .mcp-controls {
+    display: grid;
+    gap: 10px;
+  }
+  .sidebar .shell-utilities summary {
+    justify-content: center;
+  }
+  .sidebar .mcp-actions button {
+    width: 100%;
+  }
+  .sidebar .mcp-copy small {
+    width: 100%;
+    text-align: center;
+  }
+  .app-shell .sidebar-foot {
+    display: flex;
+    padding: 14px 16px;
+    margin: 0;
+    border-top: 1px solid var(--line);
+  }
+  .sidebar-foot b {
+    margin-left: auto;
+  }
+  .app-shell .shell-drawer {
+    top: 60px;
+    max-height: calc(100dvh - 76px);
+  }
+  .sidebar > .shell-disclosure .shell-drawer {
+    top: 12px;
+    right: auto;
+    left: 220px;
+  }
+  .sidebar .shell-utilities .shell-drawer {
+    top: auto;
+    bottom: 14px;
+    left: 220px;
+    right: auto;
+    max-height: calc(100dvh - 28px);
+  }
+}

@@ -151,13 +151,21 @@ function ServiceDetail({ data, command }: { data: WorkspaceProps; command: Handy
       <dd>{limits}</dd>
       <dt>Owners {facts ? "(" + facts.ownershipCount + ")" : ""}</dt>
       <dd>
-        {owners.map((a) => (
-          <div key={a.id}>
-            {a.actor.kind === "ui" ? "Desktop" : "Agent"} · {a.target.id} · {a.id}
-          </div>
-        ))}
         {!owners.length && (ownership(entry) === "external" ? "External" : "No active claims")}
-        {owners.length > 0 && <p>Review individual runs in Runtime activity.</p>}
+        {owners.length > 0 && (
+          <details>
+            <summary>
+              {owners.length} active claim{owners.length === 1 ? "" : "s"}
+            </summary>
+            <ul>
+              {owners.map((a) => (
+                <li key={a.id}>
+                  {a.actor.kind === "ui" ? "Desktop" : "Agent"} · {a.target.id} · {a.id}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
       </dd>
       {facts && (
         <>
@@ -423,7 +431,7 @@ export function Workspace({
                           </span>
                         </div>
                       </th>
-                      <td colSpan={3}>
+                      <td>
                         <Status
                           label={
                             unknown
@@ -433,6 +441,7 @@ export function Workspace({
                         />
                         {!owned && reason && <small>{reason}</small>}
                       </td>
+                      <td colSpan={2} />
                       <td>
                         <div className="manage-actions">
                           <button
@@ -594,11 +603,23 @@ export function Workspace({
           {command && <ServiceDetail data={data} command={command} />}
           {parent && (
             <div className="workspace-parent-detail">
-              <p>
-                {"baseDir" in parent
-                  ? parent.baseDir
-                  : members.map((i) => config.commands[i]?.name ?? i).join(", ")}
-              </p>
+              {"baseDir" in parent ? (
+                <dl>
+                  <dt>Stack folder</dt>
+                  <dd>{parent.baseDir || "Local folder required"}</dd>
+                </dl>
+              ) : members.length > 0 ? (
+                <div>
+                  <h3>Services</h3>
+                  <ol>
+                    {members.map((id) => (
+                      <li key={id}>{config.commands[id]?.name ?? id}</li>
+                    ))}
+                  </ol>
+                </div>
+              ) : (
+                <p>No services in this recipe.</p>
+              )}
               {busy && (
                 <p>Stop active services before removing this {recipe ? "recipe" : "stack"}.</p>
               )}
@@ -607,66 +628,5 @@ export function Workspace({
         </Modal>
       )}
     </div>
-  );
-}
-
-export function Drawer({ label, children }: { label: ReactNode; children: ReactNode }) {
-  const details = useRef<HTMLDetailsElement>(null);
-  const [open, setOpen] = useState(false);
-  useLayoutEffect(() => {
-    const element = details.current;
-    const panel = element?.closest(".shell-activity");
-    const main = panel?.closest("main");
-    if (!open || !element || !panel || !main) return;
-    const place = () => {
-      // The list can scroll behind a fixed drawer before a resize.
-      const top = Math.max(main.getBoundingClientRect().top, panel.getBoundingClientRect().bottom);
-      element.style.setProperty("--drawer-top", Math.min(top + 4, window.innerHeight * 0.4) + "px");
-    };
-    const observer = new ResizeObserver(place);
-    observer.observe(panel);
-    observer.observe(main);
-    place();
-    return () => observer.disconnect();
-  }, [open]);
-  useEffect(() => {
-    const element = details.current;
-    if (!open || !element) return;
-    const closeOutside = (e: Event) => {
-      if (e.target instanceof Element && !e.target.closest(".shell-activity, .modal-backdrop"))
-        element.open = false;
-    };
-    const escape = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !document.querySelector("[data-handy-modal]")) {
-        element.open = false;
-        element.querySelector("summary")?.focus();
-      }
-    };
-    document.addEventListener("keydown", escape, true);
-    document.addEventListener("pointerdown", closeOutside);
-    document.addEventListener("focusin", closeOutside);
-    return () => {
-      document.removeEventListener("keydown", escape, true);
-      document.removeEventListener("pointerdown", closeOutside);
-      document.removeEventListener("focusin", closeOutside);
-    };
-  }, [open]);
-  return (
-    <details
-      ref={details}
-      className="shell-disclosure"
-      onToggle={(e) => {
-        const current = e.currentTarget;
-        if (current.open)
-          for (const other of document.querySelectorAll<HTMLDetailsElement>(
-            ".shell-disclosure[open]",
-          ))
-            if (other !== current) other.open = false;
-        setOpen(current.open);
-      }}
-    >
-      <summary>{label}</summary>
-      {open && <div className="shell-drawer">{children}</div>}
-    </details>
   );
 }

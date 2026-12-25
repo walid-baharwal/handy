@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useEffect, useRef, useState } from "react";
-import { Modal } from "../../components/ui";
+import { CancelButton, Modal } from "../../components/ui";
 import { formatError } from "../../lib/runtime";
 import type {
   LabCleanupPreview,
@@ -173,6 +173,8 @@ export function LabSettings({
   return (
     <Modal
       title="Run environments"
+      dirty={Boolean(name.trim())}
+      busy={busy}
       subtitle={selected?.name ?? labId}
       onClose={() => {
         if (!busy) onClose();
@@ -285,7 +287,7 @@ export function LabSettings({
           </div>
         </form>
       ) : (
-        <form onSubmit={create}>
+        <form className="environment-manager" onSubmit={create}>
           <p className="lab-scope-help" id="lab-scope-help">
             Stacks and recipes are shared across labs. Each lab has its own runs and logs. Switching
             labs leaves running services alone.
@@ -305,55 +307,61 @@ export function LabSettings({
               )}
             />
           )}
-          <label>
-            Selected run environment
-            <select
-              aria-describedby="lab-scope-help"
-              value={labId}
+          <div className="environment-section">
+            <div className="environment-actions">
+              <label>
+                Selected run environment
+                <select
+                  aria-describedby="lab-scope-help"
+                  value={labId}
+                  disabled={busy}
+                  onChange={(event) => {
+                    onSelect(event.target.value);
+                    setDurableLabId(undefined);
+                    setDetail(undefined);
+                    setError("");
+                    setStatus("");
+                  }}
+                >
+                  {labs.map((lab) => (
+                    <option key={lab.labId} value={lab.labId}>
+                      {lab.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button type="button" disabled={busy} onClick={inspect}>
+                Inspect resources
+              </button>
+            </div>
+            {selected && (
+              <small>
+                Namespace {selected.namespace} · ID {selected.labId}
+              </small>
+            )}
+            <div className="environment-actions">
+              <button type="button" disabled={busy} onClick={exportSnapshot}>
+                Export lab snapshot
+              </button>
+              <button type="button" disabled={busy} onClick={previewRestore}>
+                Preview snapshot restore
+              </button>
+            </div>
+          </div>
+          <div className="environment-cleanup">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={includeDurableData}
               disabled={busy}
-              onChange={(event) => {
-                onSelect(event.target.value);
-                setDurableLabId(undefined);
-                setDetail(undefined);
-                setError("");
-                setStatus("");
-              }}
+              onClick={() => setDurableLabId(includeDurableData ? undefined : labId)}
             >
-              {labs.map((lab) => (
-                <option key={lab.labId} value={lab.labId}>
-                  {lab.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          {selected && (
-            <small>
-              Namespace {selected.namespace} · ID {selected.labId}
-            </small>
-          )}
-          <div className="manage-actions">
-            <button type="button" disabled={busy} onClick={inspect}>
-              Inspect resources
-            </button>
-            <button type="button" disabled={busy} onClick={exportSnapshot}>
-              Export lab snapshot
-            </button>
-            <button type="button" disabled={busy} onClick={previewRestore}>
-              Preview snapshot restore
+              Include durable data in cleanup preview · {includeDurableData ? "On" : "Off"}
             </button>
             <button type="button" disabled={busy} onClick={previewCleanup}>
               Preview cleanup
             </button>
           </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={includeDurableData}
-            disabled={busy}
-            onClick={() => setDurableLabId(includeDurableData ? undefined : labId)}
-          >
-            Include durable data in cleanup preview · {includeDurableData ? "On" : "Off"}
-          </button>
           {detail?.recovery?.length ? (
             <Recovery
               key={labId}
@@ -379,17 +387,17 @@ export function LabSettings({
               items={Object.values(detail.manifest.resources)}
             />
           )}
-          <label>
-            New lab name
-            <input required value={name} onChange={(event) => setName(event.target.value)} />
-          </label>
-          <div className="modal-actions">
-            <button type="button" disabled={busy} onClick={onClose}>
-              Close
-            </button>
-            <button className="primary" type="submit" disabled={busy}>
+          <div className="environment-create">
+            <label>
+              New lab name
+              <input required value={name} onChange={(event) => setName(event.target.value)} />
+            </label>
+            <button className="primary" type="submit" disabled={busy || !name.trim()}>
               Create lab
             </button>
+          </div>
+          <div className="modal-actions">
+            <CancelButton label="Close" disabled={busy} />
           </div>
         </form>
       )}
@@ -404,6 +412,7 @@ function blocked(review: Review) {
 }
 
 function Resources({ title, items }: { title: string; items: LabResource[] }) {
+  if (!items.length) return null;
   return (
     <div>
       <strong>{title}</strong>
@@ -424,6 +433,7 @@ function Resources({ title, items }: { title: string; items: LabResource[] }) {
 }
 
 function Messages({ title, items }: { title: string; items: string[] }) {
+  if (!items.length) return null;
   return (
     <div>
       <strong>{title}</strong>

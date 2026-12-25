@@ -80,7 +80,7 @@ export function LocalContainerSettings(props: Props) {
 
   return (
     <Modal title="Lab service settings" subtitle={`${serviceName} · ${labName}`} onClose={onClose}>
-      <form onSubmit={(event) => event.preventDefault()}>
+      <form className="service-editor" onSubmit={(event) => event.preventDefault()}>
         {error ? <p role="alert">{error}</p> : <p role="status">Loading lab service settings…</p>}
         <div className="modal-actions">
           <button type="button" onClick={onClose}>
@@ -152,6 +152,7 @@ function SettingsEditor({
       wide
     >
       <form
+        className="service-editor"
         onSubmit={(event) => {
           event.preventDefault();
           if (busy) return;
@@ -614,7 +615,7 @@ function InputRows<T>({
     <div className="operation-row">
       <strong>{label}</strong>
       {rows.map((item, index) => (
-        <div className="operation-row" key={index}>
+        <div className="operation-row input-mapping" key={index}>
           {render(item, (replacement) =>
             onChange(rows.map((row, position) => (position === index ? replacement : row))),
           )}

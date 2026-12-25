@@ -14,3 +14,13 @@
   outline: 3px solid var(--blue);
   outline-offset: 3px;
 }
+
+.portable-review .portable-source {
+  justify-items: start;
+}
+
+.portable-review :is(.connection-path, label, select) {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}

@@ -154,7 +154,7 @@ async function check() {
       await p.locator(".console").waitFor();
       const logY = async () => Math.round((await p.locator(".console").boundingBox()).y);
       const closed = await logY();
-      await p.getByText(/Runtime activity.*12 activations/).click();
+      await (baseline ? p.getByText(/Runtime activity.*12 activations/) : p.getByLabel(/Runtime activity.*12 activations/)).click();
       if (!baseline) await p.locator(".shell-drawer").waitFor();
       const open = await logY();
       console.log({
@@ -196,7 +196,7 @@ async function check() {
           () => document.querySelector("input[type=search]")?.value === "Payments 3",
         );
         await button("Reset").click();
-        await p.getByText(/shared · 12/i).waitFor();
+        await p.getByText(/shared · 12/i).filter({visible:true}).waitFor();
         await button("Release").click();
         await p.getByRole("dialog", { name: "Release my run?" }).waitFor();
         await p.getByText(/Other active owners keep their services/).waitFor();

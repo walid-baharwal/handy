@@ -316,6 +316,8 @@ async function run(mode) {
         await control.scrollIntoViewIfNeeded();
         const selectBox = await control.boundingBox(),
           buttonBox = await action.boundingBox();
+        assert.deepEqual([selectBox.height, buttonBox.height], [36, 36]);
+        assert.equal(selectBox.y, buttonBox.y);
         assert(selectBox.height >= 36, "the themed select has a legible click target");
         assert(buttonBox.height >= 36, "the adjacent action has a legible click target");
         assert(
@@ -328,6 +330,14 @@ async function run(mode) {
         assert(label >= 13, "resource labels are sized for reading");
       }
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      const host = await page.getByRole("region", {name:"Host availability"}).boundingBox();
+      const launch = await page.getByRole("region", {name:"Estimate a launch"}).boundingBox();
+      const services = await page.getByRole("region", {name:"Service resource settings"}).boundingBox();
+      const storage = await page.getByRole("region", {name:"Storage inventory"}).boundingBox();
+      assert(storage.y + storage.height <= services.y, "Storage precedes long service lists");
+      assert.equal(host.y, launch.y, "Compare host and launch side by side on wide screens");
+      assert.equal(launch.x - host.x - host.width, 16);
       console.log("Both resource control rows have matched controls, readable labels and spacing");
       return;
     }
@@ -363,6 +373,8 @@ async function run(mode) {
       await visible(page.getByText(/Sampled.*Stale/));
       await button("Edit reserve").click();
       const reserve = page.getByRole("dialog",{name:"System reserve"});
+      assert.equal((await reserve.getByLabel("CPU reserve percent").boundingBox()).y,
+        (await reserve.getByLabel("Memory reserve percent").boundingBox()).y);
       await reserve.getByLabel("CPU reserve percent").fill("101");
       await button("Stage reserve").click();
       await visible(reserve.getByRole("alert"));
@@ -390,6 +402,8 @@ async function run(mode) {
       assert.equal(await page.getByText(/stale-generation/).count(),0);
       const edit = button("Edit resources");
       await edit.click();
+      assert.equal((await editor.getByLabel("Apply to").boundingBox()).y,
+        (await editor.getByLabel("Preset").boundingBox()).y);
       await editor.getByLabel("Apply to").selectOption("service");
       await editor.getByLabel("CPU request in millicores").fill("750");
       await editor.getByLabel("Memory request in MiB").fill("768");
@@ -408,6 +422,11 @@ async function run(mode) {
       assert.equal(await editor.getByLabel("Memory request in MiB").inputValue(), "768");
       await editor.getByLabel("CPU request in millicores").fill("800");
       await editor.getByRole("button", { name: "Stage settings" }).click();
+      const filter = page.getByRole("searchbox", {name:"Filter services"});
+      await filter.fill("nonmatching");
+      assert.equal(await edit.count(), 0);
+      await visible(page.getByText("No services match this filter."));
+      await visible(page.getByText(/1 staged change · 1 hidden by filter/));
       await button("Preview batch (1)").click();
       const request = calls.findLast((x) => x.cmd === "preview_resource_policy").args.request;
       assert.equal(request.changes.length, 1);
@@ -415,6 +434,8 @@ async function run(mode) {
       assert.equal(request.changes[0].request.cpuMillis, 800);
       assert.equal(request.changes[0].request.memoryBytes, 805306368);
       await fit(page.getByRole("dialog", { name: "Review resource policy" }));
+      const comparison = page.getByRole("dialog", { name: "Review resource policy" }).getByText(/^Before:/);
+      assert(await comparison.evaluate((el) => parseFloat(getComputedStyle(el).fontSize) >= 13), "Readable policy comparison");
       await button("Back to batch").click();
       await page.evaluate(()=>{window.fixturePolicyRevision=2});
       await button("Refresh").click();

@@ -111,7 +111,7 @@ export function RunningView(
   useEffect(() => () => window.clearTimeout(copyTimer.current), []);
 
   return (
-    <section className="running-page">
+    <section className="workspace-page running-page">
       {confirmClear && (
         <Modal
           title={`Clear all logs in ${props.labName ?? props.labId}?`}
@@ -137,11 +137,7 @@ export function RunningView(
           </form>
         </Modal>
       )}
-      <PageHeader
-        eyebrow="Control room / live output"
-        title="Console"
-        description="Live and retained service logs for this lab."
-      />
+      <PageHeader title="Console" />
       <div className="running-layout">
         <aside className="process-list" aria-label="Services with session output">
           <button
@@ -169,7 +165,8 @@ export function RunningView(
                 <div>
                   <strong title={command.name}>{command.name}</strong>
                   <small>
-                    {status} · {entry?.health ?? "unknown"} health
+                    {status} ·{" "}
+                    {!entry?.health || entry.health === "unknown" ? "health unknown" : entry.health}
                     {status === "running"
                       ? entry?.managed
                         ? " · Handy owned"
@@ -183,70 +180,81 @@ export function RunningView(
         </aside>
         <div className="console-panel">
           <div className="console-toolbar">
-            <input
-              type="search"
-              aria-label="Search session logs"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="Search session logs…"
-            />
-            <span>
+            <div className="console-query">
+              <input
+                type="search"
+                aria-label="Search session logs"
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+                placeholder="Search session logs…"
+              />
               <span>
-                {visibleLogs.length} {visibleLogs.length === 1 ? "line" : "lines"}
-              </span>{" "}
-              loaded{!console.isFollowing && " · Paused"}
-              {props.expired && " · Older logs expired"}
-            </span>
-            {props.hasOlder && (
-              <button
-                aria-busy={props.loadingOlder}
-                disabled={props.loadingOlder}
-                onClick={console.loadOlder}
-              >
-                {props.loadingOlder ? "Loading older…" : "Load older logs"}
-              </button>
-            )}
-            <button
-              className="follow-button"
-              disabled={console.isFollowing}
-              title={console.isFollowing ? "Following live output" : "Live follow paused"}
-              onClick={console.jumpToLatest}
-            >
-              {console.isFollowing ? "Following" : "Jump to latest"}
-            </button>
-            <button
-              disabled={visibleLogs.length === 0}
-              title="Copy all loaded matching lines"
-              onClick={copyVisibleLogs}
-            >
-              {copyLabel}
-            </button>
-            <button disabled={props.logs.length === 0} onClick={() => setConfirmClear(true)}>
-              Clear lab logs
-            </button>
-            {selected && (
-              <button
-                type="button"
-                onClick={() => props.onEstimate({ kind: "command", id: selected })}
-              >
-                Estimate
-              </button>
-            )}
-            {selected &&
-              (pending || selectedEntry?.statusUnknown ? (
-                <button disabled>{pending || "Status unknown"}</button>
-              ) : selectedCanStop ? (
+                <span>
+                  {visibleLogs.length} {visibleLogs.length === 1 ? "line" : "lines"}
+                </span>{" "}
+                loaded{!console.isFollowing && " · Paused"}
+                {props.expired && " · Older logs expired"}
+              </span>
+            </div>
+            <div className="console-actions">
+              {props.hasOlder && (
                 <button
-                  className="stop"
-                  onClick={() => props.onStop({ kind: "command", id: selected })}
+                  aria-busy={props.loadingOlder}
+                  disabled={props.loadingOlder}
+                  onClick={console.loadOlder}
                 >
-                  Stop
+                  {props.loadingOlder ? "Loading older…" : "Load older logs"}
                 </button>
-              ) : isLive(selectedEntry?.status) ? (
-                <button disabled>Running outside Handy</button>
-              ) : (
-                <button onClick={() => props.onRun({ kind: "command", id: selected })}>Run</button>
-              ))}
+              )}
+              <button
+                className="follow-button"
+                disabled={console.isFollowing}
+                title={console.isFollowing ? "Following live output" : "Live follow paused"}
+                onClick={console.jumpToLatest}
+              >
+                {console.isFollowing ? "Following" : "Jump to latest"}
+              </button>
+              <button
+                disabled={visibleLogs.length === 0}
+                title="Copy all loaded matching lines"
+                onClick={copyVisibleLogs}
+              >
+                {copyLabel}
+              </button>
+              {selected && (
+                <div className="console-service-actions">
+                  <button
+                    type="button"
+                    onClick={() => props.onEstimate({ kind: "command", id: selected })}
+                  >
+                    Estimate
+                  </button>
+                  {pending || selectedEntry?.statusUnknown ? (
+                    <button disabled>{pending || "Status unknown"}</button>
+                  ) : selectedCanStop ? (
+                    <button
+                      className="stop"
+                      onClick={() => props.onStop({ kind: "command", id: selected })}
+                    >
+                      Stop
+                    </button>
+                  ) : isLive(selectedEntry?.status) ? (
+                    <button disabled>Running outside Handy</button>
+                  ) : (
+                    <button onClick={() => props.onRun({ kind: "command", id: selected })}>
+                      Run
+                    </button>
+                  )}
+                </div>
+              )}
+              <button
+                className="clear-lab-logs"
+                disabled={props.logs.length === 0}
+                onClick={() => setConfirmClear(true)}
+              >
+                Clear lab logs
+              </button>
+            </div>
             {props.olderError && (
               <p className="older-logs-error" role="status">
                 {props.olderError}

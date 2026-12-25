@@ -82,7 +82,7 @@ export function LabProcessSettings(props: Props) {
   if (loaded) return <LabProcessForm {...props} loaded={loaded} />;
   return (
     <Modal title="Lab process resources" subtitle={props.serviceName} onClose={props.onClose}>
-      <form>
+      <form className="service-editor">
         {error ? <p role="alert">{error}</p> : <p role="status">Loading lab process settings…</p>}
       </form>
     </Modal>
@@ -164,7 +164,7 @@ function LabProcessForm({
       }}
       wide
     >
-      <form onSubmit={submit}>
+      <form className="service-editor" onSubmit={submit}>
         {error && (
           <div className="error-banner" role="alert">
             <span>{error}</span>

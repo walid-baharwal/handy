@@ -144,6 +144,7 @@ export function DefinitionReview({
 
   return (
     <form
+      className="service-editor"
       onSubmit={(event) => {
         event.preventDefault();
         void onApply();

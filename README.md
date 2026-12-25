@@ -91,7 +91,7 @@ A `v<version>` tag builds Linux x64 DEB, RPM, and AppImage files, a Windows x64 
 
 The Windows installer may show a Microsoft SmartScreen warning because it has no code signing certificate. The macOS DMGs use ad hoc signing, so macOS may ask you to approve Handy in Privacy & Security. Follow the [Apple instructions for opening an unverified app](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unidentified-developer-mh40616/mac). A trusted public release needs an Apple Developer certificate and notarization, and a Windows signing certificate.
 
-For a desktop smoke test on each platform, install Handy, create a stack with a long-running command, run it, check stdout and stderr, and stop it. Use **Handy app → Quit Handy**, then reopen Handy to check that the stack remains saved. On Linux, repeat this with the AppImage on Arch or another non-DEB/non-RPM distribution. If an RPM installation fails, capture the package manager output and use `rpm -qpR Handy*.rpm` to list dependencies.
+For a desktop smoke test on each platform, install Handy, create a stack with a long-running command, run it, check stdout and stderr, and stop it. Use **handy ••• → Quit Handy**, then reopen Handy to check that the stack remains saved. On Linux, repeat this with the AppImage on Arch or another non-DEB/non-RPM distribution. If an RPM installation fails, capture the package manager output and use `rpm -qpR Handy*.rpm` to list dependencies.
 
 ## Storage and trust
 
@@ -99,7 +99,7 @@ Handy stores its definitions in `config.v2.json` under Tauri's application data 
 
 ## Local MCP access
 
-Select **Enable local automation** in the desktop application, then connect an agent using `handy mcp`. The command forwards to the running desktop. The **Runtime activity** panel shows active launches, operation progress, and errors for desktop and agent actions in the selected lab. See the [agent guide](docs/agent-guide.md) for setup and retries, and the [agent control reference](docs/agent-control.md) for permissions and command coverage.
+Select **Enable local automation** in the desktop application, then connect an agent using `handy mcp`. The command forwards to the running desktop. Select **Activity** beside the run environment to open **Runtime activity**. It shows active launches, operation progress, and errors for desktop and agent actions in the selected lab. See the [agent guide](docs/agent-guide.md) for setup and retries, and the [agent control reference](docs/agent-control.md) for permissions and command coverage.
 
 Handy keeps the owner's automation grants across restarts. **Rotate access** replaces the credential while keeping the grants, and connected clients must reconnect. **Disable access** revokes automation and clears both **Allow definition edits** and **Full agent control**.
 
@@ -136,7 +136,7 @@ Cleanup removes only resources Handy can identify and verify as its own. Docker 
 
 ## Backups and upgrading
 
-On Fedora, Handy normally stores its profile at `$XDG_DATA_HOME/app.handy.desktop`, or `~/.local/share/app.handy.desktop` when `XDG_DATA_HOME` is unset. Quit from **Handy app → Quit Handy** before backing up. Once Handy has exited, copy the profile as described below so configuration, receipt database, migration marker and backups stay together.
+On Fedora, Handy normally stores its profile at `$XDG_DATA_HOME/app.handy.desktop`, or `~/.local/share/app.handy.desktop` when `XDG_DATA_HOME` is unset. Quit from **handy ••• → Quit Handy** before backing up. Once Handy has exited, copy the profile as described below so configuration, receipt database, migration marker and backups stay together.
 
 Exclude `ipc/connection.json` from backups and restores. It holds the live session credential. The separate `ipc/access.v1.json` stores the owner's automation choices. Restoring it can enable automation and its saved grants the next time Handy starts. To restore with automation off, leave that file out of the restored profile before the first launch. You can also choose **Disable access** before backing up.
 
