@@ -132,6 +132,9 @@ elif args[:2] == ["image", "build"] and mode == "portable_build":
         assert archive.extractfile("README").read() == b"FROM scratch"
     Path(args[args.index("--iidfile") + 1]).write_text(old)
 elif args[:3] == ["image", "inspect", "--format"]:
+    if mode.startswith("stop_timeout"):
+        # Model startup/preflight latency on slower CI hosts.
+        time.sleep(1)
     assert args[3:5] == ["{{json .Config.Volumes}}", "--"] and args[5] in (old, new)
     print(json.dumps({"/image-cache": {}} if args[5] == declared_image_volume else None))
 elif args[:3] == ["image", "inspect", "--"]:
@@ -258,7 +261,8 @@ elif args[:3] == ["container", "inspect", "--format"]:
     print(json.dumps(evidence))
 elif args[:5] == ["container", "stop", "--time", "3", "--"]:
     if mode.startswith("stop_timeout"):
-        time.sleep(3)
+        # Keep the stop pending past the real per-command deadline.
+        time.sleep(30)
     containers[args[5]]["State"]["Running"] = False
     state_path.write_text(json.dumps(containers))
 elif args[:3] == ["container", "wait", "--"]:

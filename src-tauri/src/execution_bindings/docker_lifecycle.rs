@@ -2602,17 +2602,10 @@ mod tests {
             "stop_timeout_exit_confirmed",
             "stop_timeout_exit_unconfirmed",
         ] {
-            let (fixture, _) = Fixture::new(mode).await;
-            let executable = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("src/execution_bindings/docker_lifecycle_fixture.py");
-            let docker = LocalDockerImages::open_with_deadline(
-                executable,
-                fixture.0.clone(),
-                "fixture",
-                Duration::from_millis(750),
-            )
-            .await
-            .unwrap();
+            // Exercise the same deadline as production. Only the fixture's
+            // stop command stalls past it; launch, wait, and inspection must
+            // have the ordinary budget even on a slow CI runner.
+            let (fixture, docker) = Fixture::new(mode).await;
             let lifecycle = DockerLifecycle::new(&docker);
             let claim = launch_first(&lifecycle, &docker).await;
             let stopped = lifecycle.stop(&claim).await;
