@@ -369,3 +369,40 @@ volumes:
     assert_eq!(state(&peer), neighbor);
     fixture.close().await;
 }
+
+#[tokio::test]
+async fn foreground_stop_requires_a_confirmed_stopped_probe() {
+    let fixture = Fixture::new();
+    edit_command(&fixture, "db", |command| {
+        #[cfg(unix)]
+        let probe = "if test -f unavailable; then exit 2; fi; test -f still-running";
+        #[cfg(windows)]
+        let probe = "if (Test-Path unavailable) { exit 2 }; if (Test-Path still-running) { exit 0 }; exit 1";
+        command.status_command = Some(probe.into());
+    });
+    let receipt = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, command_target("db")),
+            Actor::agent(),
+        )
+        .unwrap();
+    assert_eq!(finished(&fixture.app, &receipt).await.state, "succeeded");
+    let activation = receipt.activation_id.as_ref().unwrap();
+    for marker in ["unavailable", "still-running"] {
+        let path = fixture.directory.join(marker);
+        std::fs::write(&path, "1").unwrap();
+        let result = release(&fixture.app, activation, Actor::agent()).await;
+        assert_eq!(result.state, "failed");
+        assert!(fixture.app.runtime.entry("db").cleanup_pending);
+        std::fs::remove_file(path).unwrap();
+    }
+    assert_eq!(
+        release(&fixture.app, activation, Actor::agent())
+            .await
+            .state,
+        "succeeded"
+    );
+    assert!(!fixture.app.runtime.entry("db").cleanup_pending);
+    fixture.close().await;
+}

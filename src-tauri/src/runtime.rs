@@ -1447,6 +1447,31 @@ impl RuntimeManager {
                 }
             }
             let control = state.controls.get(key).cloned();
+            // A foreground bridge can exit without stopping its service. During a
+            // requested release, keep its frozen probe and checkpoint until verified.
+            // Retrying this cleanup only probes, it never signals a surviving peer.
+            if control.is_some() && !state.cleanup.contains_key(key) {
+                if let Some(settings) = state
+                    .launches
+                    .get(key)
+                    .map(|launch| Arc::clone(&launch.settings))
+                    .filter(|settings| {
+                        settings.status_script.is_some()
+                            && settings.stop_script.is_none()
+                            && !settings.one_shot
+                    })
+                {
+                    state.cleanup.insert(
+                        key.clone(),
+                        Cleanup {
+                            settings,
+                            script_completed: true,
+                            owned: true,
+                            failed: false,
+                        },
+                    );
+                }
+            }
             let cleanup = state
                 .cleanup
                 .get(key)
