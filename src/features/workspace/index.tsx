@@ -24,10 +24,12 @@ import { commandSummary } from "../definitions/process";
 import type { GraphPlan } from "../readiness/types";
 import { resources } from "../resources/api";
 
+// Keep large recipes cheap to open while keeping small recipes immediately visible.
+const recipeSummaryThreshold = 24;
 const initial = { search: "", health: "", owner: "", stack: "" };
 export interface WorkspaceMemory {
   filters: typeof initial;
-  collapsed: string[];
+  expansions: Map<string, boolean>;
   y: number;
   focused?: string;
   anchor?: { id: string; offset: number };
@@ -189,10 +191,10 @@ export function Workspace({
   const key = (recipe ? "recipe:" : "stack:") + labId;
   const section = useRef<HTMLDivElement>(null);
   const [saved] = useState<WorkspaceMemory>(
-    () => memory.get(key) ?? { filters: initial, collapsed: [], y: 0 },
+    () => memory.get(key) ?? { filters: initial, expansions: new Map(), y: 0 },
   );
   const [filters, setFilters] = useState(saved.filters);
-  const [collapsed, setCollapsed] = useState(saved.collapsed);
+  const [expansions, setExpansions] = useState(saved.expansions);
   const [detail, setDetail] = useState<TargetRef>();
   useLayoutEffect(() => {
     const root = section.current;
@@ -237,8 +239,8 @@ export function Workspace({
   }, [key, memory, saved]);
   useLayoutEffect(() => {
     saved.filters = filters;
-    saved.collapsed = collapsed;
-  }, [saved, filters, collapsed]);
+    saved.expansions = expansions;
+  }, [saved, filters, expansions]);
   const entryFor = (id: string) => scopedRuntimeEntry(data.runtime, labId, id);
   const ownerCount = (id: string) =>
     data.reuseFacts?.[id]?.ownershipCount ??
@@ -254,6 +256,7 @@ export function Workspace({
       : ownership(entryFor(id), ownerCount(id));
   const prefix = useId();
   const search = filters.search.trim().toLowerCase();
+  const filtering = Object.values(filters).some(Boolean);
   const matches = (name: string, id: string) => (name + " " + id).toLowerCase().includes(search);
   const items = Object.values(recipe ? config.groups : config.projects);
   const groups = items.flatMap(({ id, name }) => {
@@ -346,7 +349,7 @@ export function Workspace({
           ))}
         </select>
         <button
-          disabled={!Object.values(filters).some(Boolean)}
+          disabled={!filtering}
           onClick={() => {
             setFilters(initial);
             section.current?.querySelector("input")?.focus();
@@ -384,7 +387,10 @@ export function Workspace({
                     : labId === DEFAULT_LAB_ID && all.some((c) => data.unresolvedServices.has(c.id))
                       ? "Local requirements missing"
                       : "";
-                const expanded = !collapsed.includes(id);
+                const expansionKey = (filtering ? "filtered:" : "all:") + id;
+                const expanded =
+                  expansions.get(expansionKey) ??
+                  (filtering || !recipe || all.length <= recipeSummaryThreshold);
                 const heading = prefix + "-" + index;
                 const hidden = !expanded || visible.length !== all.length;
                 const primary = owned ? "Stop" : "Run";
@@ -401,9 +407,7 @@ export function Workspace({
                             aria-label={(expanded ? "Collapse " : "Expand ") + name}
                             aria-expanded={expanded}
                             onClick={() =>
-                              setCollapsed(
-                                expanded ? [...collapsed, id] : collapsed.filter((i) => i !== id),
-                              )
+                              setExpansions(new Map(expansions).set(expansionKey, !expanded))
                             }
                           >
                             {expanded ? "▾" : "▸"}

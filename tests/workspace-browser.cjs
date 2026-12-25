@@ -127,8 +127,25 @@ async function check() {
       await p.getByText("Fixture launch recipe", { exact: true }).first().waitFor();
       const navMs = Math.round((await paint()) - before);
       if (!baseline) {
-        await p.getByRole("searchbox", { name: "Search recipes and services" }).fill("payments 3");
-        await p.getByText("Fixture launch recipe", { exact: true }).first().waitFor();
+        assert.equal(
+          await p.locator(".table-child-row").count(),
+          0,
+          "Large recipes initially show the total without mounting every service",
+        );
+        await button("Run all " + count).waitFor();
+        const recipeSearch = p.getByRole("searchbox", { name: "Search recipes and services" });
+        await recipeSearch.fill("payments 3");
+        await p.getByText("Payments 3", { exact: true }).waitFor();
+        await recipeSearch.fill("");
+        await button("Expand Fixture launch recipe").press("Enter");
+        assert.equal(await p.locator(".table-child-row").count(), count);
+        await tab(/Stacks/).click();
+        await tab(/Recipes/).click();
+        assert.equal(
+          await p.locator(".table-child-row").count(),
+          count,
+          "User expansion survives navigation",
+        );
       }
       await tab(/Stacks/).click();
       await paint();

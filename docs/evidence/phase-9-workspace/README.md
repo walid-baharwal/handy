@@ -9,11 +9,24 @@ Measured 25 December 2026 with synthetic desktop IPC, 12 active claims and Chrom
 | 1180 × 760 | 100 | 4 → 7 | 622 → 306 | 382 → 401 | 277 → 260 | 101 | 128 → 159 |
 | 1440 × 900 | 32 | 6 → 10 | 214 → 102 | 286 → 309 | 194 → 193 | 116 | 122 → 97 |
 
-Search measures entry of the final service name until one matching row and two animation frames. It was unavailable before this change. Each timing is a single observation with browser automation overhead and concurrent work on the host. Recipes now renders expanded services. The 100-service tab change took longer in both window sizes. These samples do not establish an overall speedup.
+Search measures entry of the final service name until one matching row and two animation frames. It was unavailable before this change. Each timing is a single observation with browser automation overhead and concurrent work on the host. This first build rendered all recipe services on entry. The 100-service tab change took longer in both window sizes. These samples do not establish an overall speedup.
 
 At 880 × 600, expanding activity previously moved Console from y=377 to y=1385. It now stays at y=350. Returning from Recipes to Stacks restored the 950 px position at every size. Previously the view returned to 0 or 20 px. All four cases showed zero horizontal overflow on the main pane. The checks also cover larger text, reduced motion, ownership filters, a shared run review, full action scope under search, per-lab state and keyboard return from Logs.
 
 [Before](before-stacks-880-100.png) · [After](stacks-880-100.png) · [Service details](detail-880-100.png)
+
+## Follow-up on switching to Recipes
+
+Profiling isolated the cost of mounting 100 service rows and 300 controls immediately. Recipes with more than 24 services now open as a summary with their full count. Search and filters reveal matching rows. Manual expansion persists separately for the filtered and unfiltered views in each lab. Stacks stay expanded by default.
+
+With the same 100-service fixture, we alternated between the original, fully expanded and summary builds in Chromium. We discarded two warm-ups and measured nine switches per build at each size. Timing started at the in-page Recipes button click and ended after two animation frames. This excludes the external automation overhead included in the first table.
+
+| Window | Original median | Expanded median | Summary median |
+| --- | ---: | ---: | ---: |
+| 880 × 600 | 32 ms | 67 ms | 33 ms |
+| 1180 × 760 | 33 ms | 67 ms | 33 ms |
+
+At both window sizes the sum of median renderer layout and style recalculation times fell from 26 ms to 4 ms for the summary view. The browser regression checks default summary size, complete Run scope, service search, keyboard expansion and preservation of all 100 manually expanded rows across navigation. The timing observations are diagnostic and are not CI thresholds.
 
 ## Recovery and image changes
 
