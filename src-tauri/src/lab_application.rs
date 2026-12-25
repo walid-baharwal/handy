@@ -380,10 +380,16 @@ impl HandyApplication {
             if data.lab_in_use(&request.lab_id) || data.closing {
                 return Err(lab_error(LabError::ManifestConflict));
             }
+            let matches_lab = data
+                .lab_cleanup_previews
+                .get(&request.preview_id)
+                .is_some_and(|candidate| candidate.review().lab_id == request.lab_id);
+            if !matches_lab {
+                return Err(lab_error(LabError::ManifestConflict));
+            }
             let preview = data
                 .lab_cleanup_previews
                 .remove(&request.preview_id)
-                .filter(|candidate| candidate.review().lab_id == request.lab_id)
                 .ok_or_else(|| lab_error(LabError::ManifestConflict))?;
             let bindings: BTreeMap<_, _> = preview
                 .review()
@@ -2125,6 +2131,43 @@ mod resource_summary_tests {
     };
     use crate::lab_isolation::port_leases::{PortRequest, Transport};
     use rmcp::{model::CallToolRequestParams, ServiceExt};
+
+    #[tokio::test]
+    async fn cleanup_preview_survives_an_apply_for_the_wrong_lab() {
+        let fixture = crate::core_tests::Fixture::new();
+        let app = &fixture.app;
+        let session = &app.changes.session_id;
+        let lab = app
+            .create_lab(LabCreateRequest {
+                name: "Cleanup scope fixture".into(),
+                expected_session_id: session.clone(),
+                request_id: Uuid::new_v4().to_string(),
+            })
+            .unwrap();
+        let preview = app
+            .preview_lab_cleanup(LabCleanupRequest {
+                lab_id: lab.lab_id.clone(),
+                expected_session_id: session.clone(),
+                include_durable_data: false,
+            })
+            .unwrap();
+        let apply = LabCleanupApply {
+            lab_id: lab.lab_id,
+            expected_session_id: session.clone(),
+            preview_id: preview.preview_id,
+            durable_data_confirmed: false,
+        };
+        let wrong_lab = app
+            .apply_lab_cleanup(LabCleanupApply {
+                lab_id: DEFAULT_LAB_ID.into(),
+                ..apply.clone()
+            })
+            .await;
+        let correct_lab = app.apply_lab_cleanup(apply.clone()).await;
+        fixture.close().await;
+        assert_eq!(wrong_lab.unwrap_err().code, "LAB_REVIEW_CHANGED");
+        assert_eq!(correct_lab.unwrap().lab_id, apply.lab_id);
+    }
 
     #[tokio::test]
     async fn lab_resource_inspection_is_opt_in_scoped_and_recorded_only() {

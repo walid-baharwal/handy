@@ -323,6 +323,7 @@ function BindingEditor({
   const flow = useDefinitionReview(
     { initialRevision, configRevision, sessionId, onApplied: onClose },
     api.previewBindingChange,
+    JSON.stringify([name, slot, root, git, expectedHead, selection, environment]),
   );
 
   function submit(event: React.FormEvent) {

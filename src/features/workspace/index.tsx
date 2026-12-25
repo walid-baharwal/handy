@@ -616,14 +616,16 @@ export function Drawer({ label, children }: { label: ReactNode; children: ReactN
   useLayoutEffect(() => {
     const element = details.current;
     const panel = element?.closest(".shell-activity");
-    if (!open || !element || !panel) return;
-    const place = () =>
-      element.style.setProperty(
-        "--drawer-top",
-        Math.min(panel.getBoundingClientRect().bottom + 4, window.innerHeight * 0.4) + "px",
-      );
+    const main = panel?.closest("main");
+    if (!open || !element || !panel || !main) return;
+    const place = () => {
+      // The list can scroll behind a fixed drawer before a resize.
+      const top = Math.max(main.getBoundingClientRect().top, panel.getBoundingClientRect().bottom);
+      element.style.setProperty("--drawer-top", Math.min(top + 4, window.innerHeight * 0.4) + "px");
+    };
     const observer = new ResizeObserver(place);
     observer.observe(panel);
+    observer.observe(main);
     place();
     return () => observer.disconnect();
   }, [open]);

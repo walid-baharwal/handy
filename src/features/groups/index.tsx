@@ -108,7 +108,7 @@ export function GroupEditor({
     );
   });
   const targetDescriptionPrefix = useId();
-  const editing = useDefinitionReview(editor, api.previewRecipe);
+  const editing = useDefinitionReview(editor, api.previewRecipe, draft);
   const choices: Array<{ target: TargetRef; name: string; detail: string }> = [
     ...Object.values(config.projects).map((project) => ({
       target: { kind: "project" as const, id: project.id },

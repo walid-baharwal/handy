@@ -550,6 +550,9 @@ async function run(mode) {
     await button("Preview switch").click();
     await button("Review required image access").click();
     await page.getByLabel("Data volume").selectOption("recover-prior");
+    await page.keyboard.press("Escape");
+    await button("Keep editing").click();
+    assert.equal(await page.getByLabel("Data volume").inputValue(),"recover-prior");
     assert.equal(await page.getByLabel("Data compatibility format").inputValue(), "v0");
     await button("Preview settings").click();
     await visible(named("Publish container TCP 8080 on 127.0.0.1:18080"));

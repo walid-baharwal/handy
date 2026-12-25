@@ -214,6 +214,41 @@ async function check() {
         await button("Collapse Fixture stack").click();
         assert.equal(await button("Logs").count(), 0);
         await button("Expand Fixture stack").click();
+        if (width === 1180 && count === 100) {
+          await button("Enable local automation").click();
+          const settings = p.getByText("Automation settings", { exact: true });
+          await settings.press("Enter");
+          const full = p.getByRole("switch", { name: "Full agent control", exact: true });
+          await full.press("Space");
+          await p.getByText("Full agent control active", { exact: true }).waitFor();
+          await p.locator("main").evaluate((el) => {
+            el.scrollTop = 2300;
+          });
+          await p.setViewportSize({ width: 880, height: 600 });
+          await paint();
+          const drawer = p.locator(".shell-drawer");
+          assert.ok(
+            await drawer.evaluate((el) => {
+              const bounds = el.getBoundingClientRect();
+              const focused = document.activeElement.getBoundingClientRect();
+              return (
+                bounds.top >= 0 &&
+                bounds.bottom <= innerHeight &&
+                el.contains(document.activeElement) &&
+                focused.top >= bounds.top &&
+                focused.bottom <= bounds.bottom
+              );
+            }),
+            "Automation and keyboard focus remain in view after scrolling and resizing",
+          );
+          await p.keyboard.press("Escape");
+          assert.ok(await settings.evaluate((el) => el === document.activeElement));
+          await settings.press("Enter");
+          await drawer.waitFor();
+          await tab(/Recipes/).click();
+          await drawer.waitFor({ state: "hidden" });
+          await tab(/Stacks/).click();
+        }
         await p.addStyleTag({
           content:
             "body, input, button, select, strong, small, code, th, td {font-size: 18px !important}",

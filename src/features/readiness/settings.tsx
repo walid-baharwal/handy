@@ -103,6 +103,7 @@ function ReadinessForm({
         policy: draft,
         expectedConfigRevision,
       }),
+    JSON.stringify(policy),
   );
 
   function selectProbe(kind: string) {

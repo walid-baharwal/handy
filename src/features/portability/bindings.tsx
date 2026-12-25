@@ -146,6 +146,7 @@ function RequirementsForm({
       invoke<DefinitionPreview>("preview_portable_binding", {
         request: { serviceId: command.id, ...draft, expectedConfigRevision },
       }),
+    JSON.stringify(selection),
   );
 
   return (

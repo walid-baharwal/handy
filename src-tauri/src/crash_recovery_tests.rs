@@ -129,16 +129,23 @@ async fn interrupted_owner_child() {
             )
             .await
             .unwrap();
-        app.admit_image_operation(
-            ImageSwitchRequest {
-                preview_id: preview.preview_id,
-                expected_session_id: app.changes.session_id.clone(),
-                request_id: Uuid::new_v4().to_string(),
-            },
-            Actor::agent(),
-            false,
-        )
-        .unwrap();
+        std::fs::write(docker.root.join("switch-ready"), []).unwrap();
+        let switched = app
+            .admit_image_operation(
+                ImageSwitchRequest {
+                    preview_id: preview.preview_id,
+                    expected_session_id: app.changes.session_id.clone(),
+                    request_id: Uuid::new_v4().to_string(),
+                },
+                Actor::agent(),
+                false,
+            )
+            .unwrap();
+        let receipt = finished(&app, &switched).await;
+        panic!(
+            "switch completed before interruption: {:?}",
+            receipt.results
+        );
     } else if phase == "cleanup" {
         assert_eq!(finished(&app, &started).await.state, "succeeded");
         let _ = release(
@@ -165,14 +172,17 @@ async fn crash(phase: &str) -> (PathBuf, DockerFixture) {
         .env("HANDY_TEST_INTERRUPTED_PHASE", phase)
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !root.join("interrupt").exists() && std::time::Instant::now() < deadline {
-        assert!(child.try_wait().unwrap().is_none());
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    // The switch fixture first starts a container and prepares a preview.
+    // Begin the crash-hook deadline after this separate setup.
+    let ready = phase != "switch" || wait_for_marker(&mut child, &root.join("switch-ready")).await;
+    let interrupted = ready && wait_for_marker(&mut child, &root.join("interrupt")).await;
     child.kill().unwrap();
-    child.wait().unwrap();
-    assert!(root.join("interrupt").exists(), "missed {phase} hook");
+    let status = child.wait().unwrap();
+    assert!(
+        ready,
+        "{phase} setup did not reach an admissible preview ({status})"
+    );
+    assert!(interrupted, "missed {phase} hook ({status})");
     std::fs::remove_file(root.join("interrupt")).unwrap();
     std::fs::write(
         &executable,
@@ -180,6 +190,22 @@ async fn crash(phase: &str) -> (PathBuf, DockerFixture) {
     )
     .unwrap();
     (directory, DockerFixture { root, executable })
+}
+
+async fn wait_for_marker(child: &mut std::process::Child, marker: &Path) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !marker.exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "child exited before {}",
+            marker.file_name().unwrap().to_string_lossy()
+        );
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    true
 }
 
 #[tokio::test]
@@ -421,5 +447,69 @@ async fn agent_recovery_cleanup_rechecks_docker_and_needs_confirmation() {
     );
     client.cancel().await.unwrap();
     drop(endpoint);
+    close_profile(app, &directory).await;
+}
+
+#[tokio::test]
+async fn orphaned_pending_container_holds_its_slot_not_unrelated_services() {
+    use crate::instance::InstanceKey;
+    use crate::lab_isolation::lab_records::LabRecords;
+    use crate::lab_isolation::lab_resources::{
+        begin_creation, container_slot, ResourceKind, ResourceLifetime,
+    };
+
+    let (directory, app) = profile(AUTHOR_REF, AUTHOR_TOKEN);
+    let mut healthy = command("other", "healthy", "Unrelated service");
+    healthy.command = "exit 0".into();
+    app.save_project(
+        project("other", &directory),
+        vec![healthy],
+        app.snapshot().config_revision,
+    )
+    .unwrap();
+    shutdown_owner(app, &directory).await;
+
+    // The image service was deleted while an unresolved launch remained.
+    let records = LabRecords::open(&directory).unwrap();
+    let slot = container_slot(&InstanceKey::default_for(SERVICE));
+    let row = begin_creation(
+        &records,
+        "default",
+        records.manifest("default").unwrap().revision,
+        ResourceKind::DockerContainer,
+        ResourceLifetime::Disposable,
+        &Uuid::new_v4().to_string(),
+        Some(&slot),
+    )
+    .unwrap();
+    drop(records);
+    let app = HandyApplication::open(directory.clone()).unwrap();
+    let result = app
+        .submit(
+            start_request(&app, command_target("healthy")),
+            Actor::desktop(),
+        )
+        .unwrap();
+    assert_eq!(finished(&app, &result).await.state, "succeeded");
+    app.save_project(
+        project("restored", &directory),
+        vec![command("restored", SERVICE, "Restored service")],
+        app.snapshot().config_revision,
+    )
+    .unwrap();
+    assert_eq!(
+        app.submit(
+            start_request(&app, command_target(SERVICE)),
+            Actor::desktop()
+        )
+        .unwrap_err()
+        .code,
+        "RECOVERY_REQUIRED"
+    );
+    assert!(app
+        .lab_resource_manifest("default")
+        .unwrap()
+        .resources
+        .contains_key(&row.id));
     close_profile(app, &directory).await;
 }
