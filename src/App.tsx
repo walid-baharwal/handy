@@ -1,3 +1,4 @@
+import { Drawer, type WorkspaceMemory } from "./features/workspace";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { version as appVersion } from "../package.json";
 import { api } from "./api";
@@ -11,6 +12,7 @@ import { IntegrationSettings } from "./features/integration";
 import { ProjectEditor, ProjectsView } from "./features/projects";
 import { LaunchPlan, ReadinessResults } from "./features/readiness/plan";
 import { ReadinessSettings } from "./features/readiness/settings";
+import { StopDialog, type StopReview } from "./features/running/stop-review";
 import { RunningView } from "./features/running";
 import { ResourcesView } from "./features/resources";
 import { resources } from "./features/resources/api";
@@ -21,7 +23,7 @@ import type { LabRecord } from "./features/labs/types";
 import { ExportPortable, ImportPortable } from "./features/portability";
 import { PortableBindingSettings } from "./features/portability/bindings";
 import type { PortableTarget } from "./features/portability/types";
-import { DEFAULT_LAB_ID, instanceId, formatError } from "./lib/runtime";
+import { DEFAULT_LAB_ID, instanceId, formatError, describeTargets } from "./lib/runtime";
 import { useConsoleLogs } from "./lib/use-console-logs";
 import type {
   Activation,
@@ -29,7 +31,7 @@ import type {
   ConnectionStatus,
   Config,
   Group,
-  ProcessStatus,
+  CompactSnapshot,
   Project,
   RuntimeEntry,
   StructuredExecution,
@@ -44,23 +46,27 @@ const emptyConfig: Config = {
   commands: {},
   groups: {},
 };
-const liveStatuses: ProcessStatus[] = ["starting", "running", "stopping"];
 
 function operationInProgress(operation: Operation) {
   return operation.state === "queued" || operation.state === "running";
 }
 
 export default function App() {
+  const workspaceMemory = useRef(new Map<string, WorkspaceMemory>()).current;
+  const [backView, setBackView] = useState<"groups" | "projects">();
   const [view, setView] = useState<View>("projects");
   const [estimatedTarget, setEstimatedTarget] = useState<TargetRef | null>(null);
-  const [launchWarnings, setLaunchWarnings] = useState<{ target: TargetRef; plan: ResourcePlan }[]>(
-    [],
-  );
+  const [launchWarnings, setLaunchWarnings] = useState<
+    { target: TargetRef; plan: ResourcePlan; opener: Element | null }[]
+  >([]);
   const launchWarning = launchWarnings[0];
   function dismissLaunchWarning() {
     setLaunchWarnings((warnings) => warnings.slice(1));
   }
-  const pendingEstimates = useRef(new Set<string>());
+  const [reuseFacts, setReuseFacts] = useState<CompactSnapshot["reuseFacts"]>();
+  const [stopReview, setStopReview] = useState<StopReview>();
+  const submitting = useRef(new Map<string, string>());
+  const [pending, setPending] = useState(new Map<string, string>());
   const [runtimeRevision, setRuntimeRevision] = useState(0);
   const [labId, setLabId] = useState(DEFAULT_LAB_ID);
   const labRef = useRef(DEFAULT_LAB_ID);
@@ -118,12 +124,15 @@ export default function App() {
     setLoading(true);
     setEstimatedTarget(null);
     setLaunchWarnings([]);
+    setStopReview(undefined);
+    setReuseFacts(undefined);
     setError("");
     setRuntime([]);
     setOperations([]);
     setActivations([]);
     setSelectedLog(null);
     setLogSearch("");
+    setBackView(undefined);
     setLabId(id);
   }
 
@@ -152,6 +161,7 @@ export default function App() {
         const snapshot = await api.compactSnapshot(labId);
         if (disposed || labRef.current !== labId) return;
         setSessionId(snapshot.sessionId);
+        setReuseFacts(snapshot.reuseFacts);
         setConfigRevision(snapshot.configRevision);
         setRuntimeRevision(snapshot.revision);
         if (snapshot.labs) setLabs(snapshot.labs);
@@ -221,7 +231,12 @@ export default function App() {
     [runtime],
   );
   const runningCount = runtime.filter(
-    (entry) => entry.labId === labId && liveStatuses.includes(entry.status),
+    (entry) => entry.labId === labId && entry.status === "running" && !entry.statusUnknown,
+  ).length;
+  const issues = runtime.filter(
+    (r) =>
+      r.labId === labId &&
+      (r.status === "failed" || r.health === "unhealthy" || r.statusUnknown || r.cleanupPending),
   ).length;
   const inProgress = operations.filter(operationInProgress);
   const operationsNeedingAttention = operations.filter((operation) =>
@@ -237,50 +252,95 @@ export default function App() {
     setError(formatError(value));
   }
 
-  async function start(target: TargetRef) {
+  function actionKey(target: TargetRef) {
+    return JSON.stringify([sessionId, labId, target.kind, target.id]);
+  }
+  function pendingAction(target: TargetRef) {
+    const local = pending.get(actionKey(target));
+    if (local) return local;
+    const operation = inProgress.find(
+      (item) =>
+        (item.target?.id === target.id && item.target.kind === target.kind) ||
+        (target.kind === "command" && item.serviceIds.includes(target.id)),
+    );
+    if (operation)
+      return operation.state === "queued"
+        ? "Queued…"
+        : {
+            start: "Starting…",
+            stop: "Stopping…",
+            restart: "Restarting…",
+            switch: "Switching…",
+            build: "Building…",
+          }[operation.action];
+  }
+  async function submitAction(target: TargetRef, label: string, submit: () => Promise<unknown>) {
+    const key = actionKey(target);
+    if (submitting.current.has(key) || pendingAction(target)) return;
+    submitting.current.set(key, label);
+    setPending(new Map(submitting.current));
     setError("");
     try {
-      await api.start(target, sessionId, labId);
+      await submit();
     } catch (cause) {
-      showError(cause);
-    }
-  }
-
-  async function run(target: TargetRef) {
-    const key = JSON.stringify([labId, target.kind, target.id]);
-    if (pendingEstimates.current.has(key)) return;
-    pendingEstimates.current.add(key);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const estimate = await Promise.race([
-        resources.plan(labId, target).catch(() => undefined),
-        new Promise<undefined>((resolve) => {
-          timer = setTimeout(resolve, 1200);
-        }),
-      ]);
-      if (labRef.current !== labId) return;
-      if (estimate?.status === "insufficient") {
-        setLaunchWarnings((warnings) => [...warnings, { target, plan: estimate }]);
-      } else {
-        await start(target);
-      }
+      if (labRef.current === labId)
+        showError(`${label} ${describeTargets([target], config)} · ${formatError(cause)}`);
     } finally {
-      clearTimeout(timer);
-      pendingEstimates.current.delete(key);
+      submitting.current.delete(key);
+      setPending(new Map(submitting.current));
     }
   }
-
-  async function stop(target: TargetRef) {
-    setError("");
-    try {
-      await api.stop(target, sessionId, labId);
-    } catch (cause) {
-      showError(cause);
-    }
+  function start(target: TargetRef) {
+    return submitAction(target, "Starting…", () => api.start(target, sessionId, labId));
+  }
+  function run(target: TargetRef) {
+    const opener = document.activeElement;
+    return submitAction(target, "Starting…", async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const estimate = await Promise.race([
+          resources.plan(labId, target).catch(() => undefined),
+          new Promise<undefined>((resolve) => {
+            timer = setTimeout(resolve, 1200);
+          }),
+        ]);
+        if (labRef.current !== labId) return;
+        if (estimate?.status === "insufficient") {
+          setLaunchWarnings((warnings) => [...warnings, { target, plan: estimate, opener }]);
+        } else {
+          await api.start(target, sessionId, labId);
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    });
   }
 
+  function stop(target: TargetRef, exact?: Activation) {
+    const activation =
+      exact ??
+      currentActivations.find(
+        (item) =>
+          item.actor.kind === "ui" &&
+          item.target.kind === target.kind &&
+          item.target.id === target.id,
+      );
+    const entry =
+      target.kind === "command" ? runtimeByInstance.get(instanceId(labId, target.id)) : undefined;
+    const external =
+      !activation && entry?.status === "running" && !entry.managed && !entry.cleanupPending;
+    setStopReview({ target, activation, revision: configRevision, sessionId, labId, external });
+  }
+  function confirmStop(review: StopReview) {
+    setStopReview(undefined);
+    const { target, activation, external } = review;
+    void submitAction(target, activation ? "Releasing…" : "Stopping…", async () => {
+      if (activation) await api.stopActivation(activation.id, sessionId, labId);
+      else await api.stop(target, sessionId, labId, external ? review.revision : undefined);
+    });
+  }
   async function removeProject(project: Project) {
-    if (!confirm(`Delete ${project.name} and its commands?`)) return;
+    if (!confirm(`Delete ${project.name} and its services?`)) return;
     try {
       setConfig(await api.deleteProject(project.id, configRevision));
     } catch (cause) {
@@ -289,7 +349,7 @@ export default function App() {
   }
 
   async function removeGroup(group: Group) {
-    if (!confirm(`Delete group ${group.name}?`)) return;
+    if (!confirm(`Delete recipe ${group.name}?`)) return;
     try {
       setConfig(await api.deleteGroup(group.id, configRevision));
     } catch (cause) {
@@ -348,7 +408,10 @@ export default function App() {
           />
           <NavButton
             active={view === "running"}
-            onClick={() => setView("running")}
+            onClick={() => {
+              setBackView(undefined);
+              setView("running");
+            }}
             icon="03"
             label="Console"
             badge={runningCount || undefined}
@@ -367,7 +430,7 @@ export default function App() {
 
       <main className={view === "running" ? "console-workspace" : undefined}>
         {error && (
-          <div className="error-banner">
+          <div className="error-banner" role="alert">
             <span>{error}</span>
             <button aria-label="Dismiss error" onClick={() => setError("")}>
               ×
@@ -376,9 +439,24 @@ export default function App() {
         )}
         {!loading && (
           <section className="runtime-panel shell-activity" aria-label="Shared runtime activity">
+            {view === "running" && backView && (
+              <button onClick={() => setView(backView)}>Back to service</button>
+            )}
+            <span className="workspace-totals">
+              {runningCount} running ·{" "}
+              <span className={issues ? "danger-text" : ""}>
+                {issues} {issues === 1 ? "issue" : "issues"}
+              </span>
+            </span>
             <div className="mcp-controls">
               <div className="mcp-copy">
-                <strong>Local automation {mcp.enabled ? "enabled" : "disabled"}</strong>
+                {mcp.enabled && !mcp.fullAgentControlEnabled && (
+                  <strong>
+                    {mcp.definitionEditsEnabled
+                      ? "Definition edits enabled"
+                      : "Local automation enabled"}
+                  </strong>
+                )}
                 {mcp.enabled && mcp.fullAgentControlEnabled && (
                   <small className="full-agent-status" role="status">
                     Full agent control active
@@ -407,6 +485,11 @@ export default function App() {
                 >
                   {mcp.enabled ? "Disable access" : "Enable local automation"}
                 </button>
+              </div>
+            </div>
+            <Drawer label="Automation settings">
+              <div className="mcp-actions">
+                {" "}
                 {mcp.enabled && (
                   <button
                     disabled={mcpBusy}
@@ -425,11 +508,6 @@ export default function App() {
                     Rotate access
                   </button>
                 )}
-              </div>
-            </div>
-            <details className="shell-disclosure">
-              <summary>Automation settings</summary>
-              <div className="mcp-actions">
                 <button type="button" onClick={() => setEndpointSettings(true)}>
                   Remote dependencies
                 </button>
@@ -510,9 +588,8 @@ export default function App() {
                   <code className="connection-path">Connection file: {mcp.connectionFile}</code>
                 </>
               )}
-            </details>
-            <details className="shell-disclosure">
-              <summary>Handy app</summary>
+            </Drawer>
+            <Drawer label="Handy app">
               <div className="mcp-actions">
                 <button type="button" onClick={() => void api.quit().catch(showError)}>
                   Quit Handy
@@ -523,23 +600,27 @@ export default function App() {
                 the app launcher, tray, or taskbar. Quit stops managed services across all labs and
                 exits after cleanup. Saved automation grants apply the next time Handy opens.
               </small>
-            </details>
+            </Drawer>
             {(currentActivations.length > 0 || operations.length > 0) && (
-              <details className="shell-disclosure" key={labId}>
-                <summary>
-                  Runtime activity · {currentActivations.length}{" "}
-                  {currentActivations.length === 1 ? "activation" : "activations"} ·{" "}
-                  {inProgress.length} in progress
-                  <span aria-live="polite">
-                    {operationsNeedingAttention > 0 && (
-                      <strong>
-                        {" · "}
-                        {operationsNeedingAttention}{" "}
-                        {operationsNeedingAttention === 1 ? "needs" : "need"} attention
-                      </strong>
-                    )}
-                  </span>
-                </summary>
+              <Drawer
+                key={labId}
+                label={
+                  <>
+                    Runtime activity · {currentActivations.length}{" "}
+                    {currentActivations.length === 1 ? "activation" : "activations"} ·{" "}
+                    {inProgress.length} in progress
+                    <span aria-live="polite">
+                      {operationsNeedingAttention > 0 && (
+                        <strong>
+                          {" · "}
+                          {operationsNeedingAttention}{" "}
+                          {operationsNeedingAttention === 1 ? "needs" : "need"} attention
+                        </strong>
+                      )}
+                    </span>
+                  </>
+                }
+              >
                 {currentActivations.map((activation) => {
                   const busy = inProgress.some(
                     (operation) => operation.activationId === activation.id,
@@ -572,7 +653,7 @@ export default function App() {
                       <button
                         disabled={busy}
                         onClick={() => {
-                          void api.stopActivation(activation.id, sessionId, labId).catch(showError);
+                          stop(activation.target, activation);
                         }}
                       >
                         {busy
@@ -637,7 +718,19 @@ export default function App() {
                             </small>
                           ))}
                           {operation.readiness && operation.readiness.length > 0 && (
-                            <ReadinessResults results={operation.readiness} config={config} />
+                            <ReadinessResults
+                              results={operation.readiness}
+                              config={config}
+                              onLogs={(id) => {
+                                document
+                                  .querySelector<HTMLDetailsElement>(".shell-disclosure[open]")
+                                  ?.removeAttribute("open");
+                                setBackView(undefined);
+                                setSelectedLog(id);
+                                setLogSearch("");
+                                setView("running");
+                              }}
+                            />
                           )}
                           {operation.error && (
                             <small role="alert">
@@ -648,7 +741,7 @@ export default function App() {
                       ))}
                   </details>
                 )}
-              </details>
+              </Drawer>
             )}
           </section>
         )}
@@ -656,10 +749,15 @@ export default function App() {
           <div className="loading">Loading Handy…</div>
         ) : view === "projects" ? (
           <ProjectsView
+            memory={workspaceMemory}
+            key={labId}
             labId={labId}
             config={config}
             runtime={runtimeByInstance}
             activations={activations}
+            pendingAction={pendingAction}
+            operations={operations}
+            reuseFacts={reuseFacts}
             onAdd={() => {
               setEditorRevision(configRevision);
               setProjectEditor("new");
@@ -681,16 +779,35 @@ export default function App() {
             onVersions={(serviceId) => setVersionEditor({ serviceId })}
             onReadiness={setReadinessServiceId}
             onLogs={(id) => {
+              setLogSearch("");
+              setBackView("projects");
               setSelectedLog(id);
               setView("running");
             }}
           />
         ) : view === "groups" ? (
           <GroupsView
+            memory={workspaceMemory}
+            key={labId}
+            pendingTrust={pendingTrust}
+            onPortableBindings={setPortableBindingService}
+            onReviewTrust={setTrustReview}
+            onBindings={setBindingServiceId}
+            onVersions={(serviceId) => setVersionEditor({ serviceId })}
+            onReadiness={setReadinessServiceId}
+            onLogs={(id) => {
+              setLogSearch("");
+              setBackView("groups");
+              setSelectedLog(id);
+              setView("running");
+            }}
             labId={labId}
             config={config}
             runtime={runtimeByInstance}
             activations={activations}
+            pendingAction={pendingAction}
+            operations={operations}
+            reuseFacts={reuseFacts}
             onAdd={() => {
               setEditorRevision(configRevision);
               setGroupEditor("new");
@@ -730,7 +847,12 @@ export default function App() {
               config={config}
               runtime={runtimeByInstance}
               activations={activations}
+              pendingAction={pendingAction}
+              operations={operations}
+              reuseFacts={reuseFacts}
               logs={consoleLogs.entries}
+              expired={consoleLogs.expired}
+              labName={labs.find((lab) => lab.labId === labId)?.name}
               hasOlder={consoleLogs.hasOlder}
               loadingOlder={consoleLogs.loadingOlder}
               onLoadOlder={consoleLogs.loadOlder}
@@ -748,6 +870,23 @@ export default function App() {
         )}
       </main>
 
+      {stopReview && (
+        <StopDialog
+          review={stopReview}
+          config={config}
+          runtime={runtimeByInstance}
+          activations={currentActivations}
+          changed={
+            sessionId !== stopReview.sessionId ||
+            configRevision !== stopReview.revision ||
+            labId !== stopReview.labId ||
+            Boolean(pendingAction(stopReview.target))
+          }
+          labName={labs.find((lab) => lab.labId === labId)?.name ?? labId}
+          onClose={() => setStopReview(undefined)}
+          onConfirm={() => confirmStop(stopReview)}
+        />
+      )}
       {projectEditor && (
         <ProjectEditor
           value={projectEditor === "new" ? undefined : projectEditor}
@@ -758,7 +897,6 @@ export default function App() {
           configRevision={configRevision}
           sessionId={sessionId}
           onApplied={() => setProjectEditor(null)}
-          onError={showError}
         />
       )}
       {groupEditor && (
@@ -913,6 +1051,8 @@ export default function App() {
       )}
       {launchWarning && (
         <Modal
+          key={actionKey(launchWarning.target)}
+          returnFocus={launchWarning.opener}
           title="Launch may exceed available resources"
           subtitle={`Lab ${labId}`}
           onClose={dismissLaunchWarning}
