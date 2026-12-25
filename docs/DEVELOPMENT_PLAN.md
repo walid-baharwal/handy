@@ -2,7 +2,7 @@
 
 **Start here.** This is the implementation roadmap for the desktop app, CLI and MCP integration. It replaces the delivery order in the [original proposal](mcp-architecture-proposal.md). The [existing MCP guide](mcp-phase-one.md) describes the November build. The [agent guide](agent-guide.md) describes the available local automation commands.
 
-**Next action** · Monitor the current main CI and verify remaining platform and release gaps rather than assuming a merge is a passing check. For current desktop and automation workflows, start at the [documentation index](README.md). Follow the [verification guide](plan/verification.md) for changes and the [Fedora backup instructions](../README.md#backups-and-upgrading) before upgrading.
+**Next action** · Start [Phase 9 · Daily use at scale](plan/09-daily-use.md) with Windows stability, a 32-service workspace and interaction recovery in parallel. For current desktop and automation workflows, start at the [documentation index](README.md). Follow the [verification guide](plan/verification.md) for changes and the [Fedora backup instructions](../README.md#backups-and-upgrading) before upgrading.
 
 ## What we are building
 
@@ -24,6 +24,7 @@ Use the row for the current phase and its linked checklist. The phase numbers be
 | [6 · Isolated labs](plan/06-isolation.md) | Run independent labs with scoped snapshots, restore and explicit cleanup | Initial isolation, resource controls and exact-container cleanup merged; volume/project-wide cleanup remains constrained | `main` |
 | [7 · Portability](plan/07-portability.md) | Export, preview and import recipes. Demonstrate the packaged workflow end to end. | Import/export and a simple packaged transfer to a fresh profile passed; the full mixed-source transfer remains open. | `main` |
 | [8 · Resources and connected labs](plan/08-resources.md) | Budget a connected lab, swap one service, restore it and share the reviewed baseline | Resources and connected workflows merged; local Fedora and synthetic real-engine checks passed. Broader platform and full transfer evidence remain open. | `main` |
+| [9 · Daily use at scale](plan/09-daily-use.md) | Reliable ownership, recovery, fast navigation and consistent interactions across the desktop and agent workflows | Proposed after the 25 December audit. Acceptance checks pending. | `main` |
 
 ## Baseline verified on 19 December 2026
 
