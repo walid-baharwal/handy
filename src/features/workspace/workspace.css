@@ -333,3 +333,10 @@ button:active:not(:disabled) {
   font-size: 12px;
   line-height: 1.4;
 }
+
+/* Native disabling moves keyboard focus off the active automation switch. */
+.shell-activity button[aria-disabled="true"]:not(:disabled) {
+  opacity: 0.6;
+  cursor: progress;
+  pointer-events: none;
+}

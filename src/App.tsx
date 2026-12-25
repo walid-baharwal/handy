@@ -493,9 +493,10 @@ export default function App() {
               </div>
               <div className="mcp-actions">
                 <button
-                  disabled={mcpBusy}
+                  aria-disabled={mcpBusy}
                   aria-describedby="automation-access-help"
                   onClick={async () => {
+                    if (mcpBusy) return;
                     setMcpBusy(true);
                     try {
                       setMcp(await api.setMcpAccess(!mcp.enabled));
@@ -515,9 +516,10 @@ export default function App() {
                 {" "}
                 {mcp.enabled && (
                   <button
-                    disabled={mcpBusy}
+                    aria-disabled={mcpBusy}
                     aria-describedby="automation-rotate-help"
                     onClick={async () => {
+                      if (mcpBusy) return;
                       setMcpBusy(true);
                       try {
                         setMcp(await api.setMcpAccess(true));
@@ -548,8 +550,10 @@ export default function App() {
                     type="button"
                     role="switch"
                     aria-checked={mcp.definitionEditsEnabled === true}
-                    disabled={mcpBusy || mcp.fullAgentControlEnabled}
+                    disabled={mcp.fullAgentControlEnabled}
+                    aria-disabled={mcpBusy || mcp.fullAgentControlEnabled}
                     onClick={async () => {
+                      if (mcpBusy) return;
                       setMcpBusy(true);
                       try {
                         setMcp(await api.setDefinitionEdits(!mcp.definitionEditsEnabled));
@@ -579,8 +583,9 @@ export default function App() {
                       role="switch"
                       aria-checked={mcp.fullAgentControlEnabled === true}
                       aria-describedby="full-agent-control-warning"
-                      disabled={mcpBusy}
+                      aria-disabled={mcpBusy}
                       onClick={async () => {
+                        if (mcpBusy) return;
                         setMcpBusy(true);
                         try {
                           setMcp(await api.setFullAgentControl(!mcp.fullAgentControlEnabled));
