@@ -105,7 +105,7 @@ jobs:
           echo "Starting the native packaged smoke scenario"
           dbus-run-session -- env HOME="$scratch/home" TMPDIR="$scratch" \
             /usr/bin/python3 -u scripts/smoke-packaged-linux.py "$binary" --evidence "$evidence"
-          dbus-run-session -- env HOME="$scratch/home" TMPDIR="$scratch" \
+          env HOME="$scratch/home" TMPDIR="$scratch" \
             /usr/bin/python3 -u scripts/smoke-desktop-close-linux.py --binary "$binary"
       - name: Upload packaged smoke selector diagnostics
         if: failure() && runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
