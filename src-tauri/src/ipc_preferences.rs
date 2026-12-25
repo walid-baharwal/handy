@@ -81,7 +81,7 @@ pub(super) fn read_private_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> 
     let metadata = file.metadata().ok()?;
     if !metadata.is_file()
         || metadata.len() > max_bytes
-        || !owner_only(path, &metadata)
+        || !owner_only(&file, &metadata)
         || !trusted_directory(path.parent()?)
     {
         return None;
@@ -94,71 +94,171 @@ pub(super) fn read_private_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> 
     Some(bytes)
 }
 
+#[cfg(windows)]
 pub(super) fn trusted_directory(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .is_ok_and(|metadata| metadata.is_dir() && owner_only(path, &metadata))
+    use std::os::windows::fs::OpenOptionsExt;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+        .open(path)
+        .is_ok_and(|file| {
+            file.metadata()
+                .is_ok_and(|m| m.is_dir() && owner_only(&file, &m))
+        })
 }
 
 #[cfg(unix)]
-fn owner_only(_: &Path, metadata: &Metadata) -> bool {
+pub(super) fn trusted_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir() && private_mode(&metadata))
+}
+
+#[cfg(unix)]
+fn owner_only(_: &fs::File, metadata: &Metadata) -> bool {
+    private_mode(metadata)
+}
+
+#[cfg(unix)]
+fn private_mode(metadata: &Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0
 }
 
 #[cfg(windows)]
-fn owner_only(path: &Path, metadata: &Metadata) -> bool {
-    use std::os::windows::{fs::MetadataExt, process::CommandExt};
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+fn owner_only(file: &fs::File, metadata: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::AsRawHandle;
+    const REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & REPARSE_POINT == 0 && private_acl(file.as_raw_handle())
+}
 
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return false;
-    }
-    let Some(system_root) = std::env::var_os("SystemRoot") else {
-        return false;
+// Query the same handle used for reads. Windows PowerShell's path provider
+// can reject canonical (verbatim) paths, and starting it per check also races
+// the launcher's short deadline under concurrent startup.
+#[cfg(windows)]
+fn private_acl(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    use std::ptr::{addr_of_mut, null_mut};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS},
+        Security::{
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+            EqualSid, GetAce, GetTokenInformation, IsValidAcl, IsWellKnownSid, TokenUser,
+            WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER,
+            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+        },
+        System::{
+            SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
+            Threading::{GetCurrentProcess, OpenProcessToken},
+        },
     };
-    let powershell = PathBuf::from(system_root)
-        .join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-    let Ok(mut child) = Command::new(powershell)
-        .args(["-NoProfile", "-NonInteractive", "-Command", r#"
-            $ErrorActionPreference = 'Stop'
-            $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-            $acl = Get-Acl -LiteralPath $env:HANDY_IPC_ACL_PATH
-            $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-            if ($owner -ne $sid.Value -and $owner -notin @('S-1-5-18', 'S-1-5-32-544')) { exit 1 }
-            $allowed = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) |
-                Where-Object { $_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow }
-            if (-not $allowed) { exit 1 }
-            foreach ($rule in $allowed) {
-                if ($rule.IdentityReference.Value -ne $sid.Value) { exit 1 }
-            }
-            exit 0
-        "#])
-        .env("HANDY_IPC_ACL_PATH", path)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn() else {
-        return false;
-    };
-    let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+
+    // SAFETY: the live process token is queried into an aligned buffer large
+    // enough for TOKEN_USER and a maximum-sized SID. Owner, ACL, and ACE pointers
+    // belong to the OS-validated descriptor until the single LocalFree below.
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut buffer = [0usize; 64];
+        let mut len = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buffer) as u32,
+            &mut len,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return false;
+        }
+        let sid = (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let mut owner = null_mut();
+        let mut acl = null_mut();
+        let mut descriptor = null_mut();
+        if GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut descriptor,
+        ) != ERROR_SUCCESS
+        {
+            return false;
+        }
+        let private = (|| {
+            if owner.is_null()
+                || acl.is_null()
+                || IsValidAcl(acl) == 0
+                || (EqualSid(owner, sid) == 0
+                    && IsWellKnownSid(owner, WinLocalSystemSid) == 0
+                    && IsWellKnownSid(owner, WinBuiltinAdministratorsSid) == 0)
+            {
                 return false;
             }
-        }
+            let mut granted = false;
+            for i in 0..(*acl).AceCount {
+                let mut ace = null_mut();
+                if GetAce(acl, i.into(), &mut ace) == 0 || ace.is_null() {
+                    return false;
+                }
+                match u32::from((*ace.cast::<ACE_HEADER>()).AceType) {
+                    ACCESS_DENIED_ACE_TYPE => continue,
+                    ACCESS_ALLOWED_ACE_TYPE => {
+                        let allowed = ace.cast::<ACCESS_ALLOWED_ACE>();
+                        if EqualSid(addr_of_mut!((*allowed).SidStart).cast(), sid) == 0 {
+                            return false;
+                        }
+                        granted = true;
+                    }
+                    // Do not accept other forms of grants we cannot verify.
+                    _ => return false,
+                }
+            }
+            granted
+        })();
+        LocalFree(descriptor);
+        private
+    }
+}
+
+#[cfg(all(windows, test))]
+mod windows_regression {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn private_acl_accepts_inherited_owner_only_files_and_rejects_extra_readers() {
+        let profile = std::env::temp_dir().join(format!("Handy test Å [{}]", uuid::Uuid::new_v4()));
+        let directory = profile.join("ipc");
+        fs::create_dir_all(&directory).unwrap();
+        super::super::private_directory(&directory).unwrap();
+        let directory = directory.canonicalize().unwrap();
+        assert!(trusted_directory(&directory));
+        let file = PreferencesFile::new(&directory);
+        let policy = AccessPreferences {
+            enabled: true,
+            ..Default::default()
+        };
+        file.save(&policy).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| assert!(file.load().unwrap() == policy));
+            }
+        });
+        // The only data in this disposable file is a synthetic boolean policy.
+        assert!(Command::new("icacls.exe")
+            .arg(&file.0)
+            .args(["/grant", "*S-1-1-0:R"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(file.load().is_err());
+        fs::remove_dir_all(profile).unwrap();
     }
 }
