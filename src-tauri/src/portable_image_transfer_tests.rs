@@ -188,7 +188,10 @@ async fn default_container_stop_retains_exact_claim_after_mount_observation_chan
         .lab_resource_manifest("default")
         .unwrap()
         .resources
-        .is_empty());
+        .values()
+        .any(
+            |row| matches!(&row.state, ResourceState::Owned {identity} if identity.backend_id == id)
+        ));
 
     let state_file = docker.root.join("state");
     let mut state: serde_json::Value =
@@ -220,7 +223,7 @@ async fn default_container_stop_retains_exact_claim_after_mount_observation_chan
             matches!(&record.state, ResourceState::Retained { identity: Some(identity), .. }
             if identity.backend_id == id)
         }),
-        "retain the exact previously untracked container on disk"
+        "retain the exact container after mount drift on disk"
     );
     let state: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
@@ -1034,3 +1037,6 @@ async fn portable_container_inputs_transfer_as_unresolved_scoped_roles() {
     close_profile(app, &recipient).await;
     close_profile(author, &source).await;
 }
+
+#[path = "crash_recovery_tests.rs"]
+mod crash_recovery_tests;

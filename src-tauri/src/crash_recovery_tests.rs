@@ -1,0 +1,280 @@
+use super::*;
+use crate::application::{LabCleanupApply, LabCleanupRequest};
+use crate::core_tests::shutdown_owner;
+use crate::execution_bindings::image_catalog_app::{
+    ImageCandidateRecord, ImageCatalogScope, ImageEvidence, ImagePreviewRequest, ImageSwitchRequest,
+};
+
+const SERVICE: &str = "recovery-api";
+
+async fn setup(directory: &Path, app: &HandyApplication) -> DockerFixture {
+    let docker = DockerFixture::new(directory, "engine", "portable_cached");
+    app.save_project(
+        project("recovery", directory),
+        vec![command("recovery", SERVICE, "Container")],
+        app.snapshot().config_revision,
+    )
+    .unwrap();
+    docker
+        .bind(
+            app,
+            SERVICE,
+            ImageArtifactRef::Local {
+                image_id: image_id("1"),
+                platform: PLATFORM.into(),
+                exact_build: None,
+            },
+        )
+        .await;
+    docker
+}
+
+// The engine writes its state independently of Handy. Pause at a deterministic
+// Docker boundary so the parent can kill the disposable owner without shutdown.
+#[tokio::test]
+async fn interrupted_owner_child() {
+    let Some(directory) = std::env::var_os("HANDY_TEST_INTERRUPTED_PROFILE").map(PathBuf::from)
+    else {
+        return;
+    };
+    let app = HandyApplication::open(directory.clone()).unwrap();
+    let docker = setup(&directory, &app).await;
+    let phase = std::env::var("HANDY_TEST_INTERRUPTED_PHASE").unwrap();
+    let script = include_str!("execution_bindings/docker_lifecycle_fixture.py");
+    let hook = match phase.as_str() {
+        "launch" => "    print(container_id)",
+        "cleanup" => "    del containers[args[3]]",
+        _ => "    container = containers.get(args[5])",
+    };
+    let condition = if phase == "switch" {
+        "containers.get(args[5], {}).get('Image') == old"
+    } else {
+        "True"
+    };
+    let script = script.replace(hook, &format!("    if {condition}:\n        (root / 'interrupt').touch()\n        for _ in range(500):\n            if not (root / 'interrupt').exists(): break\n            time.sleep(0.01)\n        sys.exit(1)\n{hook}"));
+    std::fs::write(&docker.executable, script).unwrap();
+    if phase == "switch" {
+        docker
+            .bind(
+                &app,
+                SERVICE,
+                ImageArtifactRef::Published {
+                    repository: REPOSITORY.into(),
+                    digest: image_id("3"),
+                    platform: PLATFORM.into(),
+                },
+            )
+            .await;
+        let (binding, revision) = app.desktop_container_binding(SERVICE).unwrap();
+        let mut binding = binding.unwrap();
+        binding.candidates.push(ImageCandidateRecord {
+            candidate_id: "alternate".into(),
+            source_id: "fixture".into(),
+            pull_request: None,
+            commit: None,
+            tag: None,
+            recorded_at: 1,
+            evidence: ImageEvidence::InspectedLocalImage,
+            artifact: Some(ImageArtifactRef::Local {
+                image_id: image_id("1"),
+                platform: PLATFORM.into(),
+                exact_build: None,
+            }),
+        });
+        app.save_container_binding(SERVICE, Some(binding), revision)
+            .await
+            .unwrap();
+    }
+    let started = app
+        .submit(
+            start_request(&app, command_target(SERVICE)),
+            Actor::desktop(),
+        )
+        .unwrap();
+    if phase == "switch" {
+        assert_eq!(finished(&app, &started).await.state, "succeeded");
+        let preview = app
+            .preview_image_switch(
+                ImagePreviewRequest {
+                    scope: ImageCatalogScope {
+                        lab_id: "default".into(),
+                        service_id: SERVICE.into(),
+                    },
+                    candidate_id: Some("alternate".into()),
+                    restore: false,
+                    pull_requested: false,
+                    expected_session_id: app.changes.session_id.clone(),
+                },
+                Actor::agent(),
+            )
+            .await
+            .unwrap();
+        app.admit_image_operation(
+            ImageSwitchRequest {
+                preview_id: preview.preview_id,
+                expected_session_id: app.changes.session_id.clone(),
+                request_id: Uuid::new_v4().to_string(),
+            },
+            Actor::agent(),
+            false,
+        )
+        .unwrap();
+    } else if phase == "cleanup" {
+        assert_eq!(finished(&app, &started).await.state, "succeeded");
+        let _ = release(
+            &app,
+            started.activation_id.as_deref().unwrap(),
+            Actor::desktop(),
+        )
+        .await;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+    panic!("missed interruption");
+}
+
+async fn crash(phase: &str) -> (PathBuf, DockerFixture) {
+    let directory = std::env::temp_dir().join(format!("h-{}", Uuid::new_v4().simple()));
+    let root = directory.join("engine");
+    let executable = root.join("docker-fixture");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "crash_recovery_tests::interrupted_owner_child",
+            "--nocapture",
+        ])
+        .env("HANDY_TEST_INTERRUPTED_PROFILE", &directory)
+        .env("HANDY_TEST_INTERRUPTED_PHASE", phase)
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !root.join("interrupt").exists() && std::time::Instant::now() < deadline {
+        assert!(child.try_wait().unwrap().is_none());
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(root.join("interrupt").exists());
+    std::fs::remove_file(root.join("interrupt")).unwrap();
+    std::fs::write(
+        &executable,
+        include_str!("execution_bindings/docker_lifecycle_fixture.py"),
+    )
+    .unwrap();
+    (directory, DockerFixture { root, executable })
+}
+
+#[tokio::test]
+async fn crash_recovery_reviews_twice_without_adoption_or_replay() {
+    for (phase, expected) in [
+        ("ack", "exactRunning"),
+        ("switch", "exactRunning"),
+        ("cleanup", "exactStopped"),
+        ("launch", "unknownIdentity"),
+        ("missing", "missing"),
+        ("foreign", "changed"),
+    ] {
+        let (directory, docker) = crash(phase).await;
+        let file = docker.root.join("state");
+        if phase == "missing" {
+            std::fs::write(&file, "{}").unwrap();
+        }
+        if phase == "foreign" {
+            let mut state: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            state.as_object_mut().unwrap().values_mut().next().unwrap()["Config"]["Labels"]
+                ["io.handy.generation"] = "foreign".into();
+            std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        }
+        let before = std::fs::read(&file).unwrap();
+        let calls = docker.calls().len();
+        for attempt in 0..2 {
+            let app = HandyApplication::open(directory.clone()).unwrap();
+            assert_eq!(
+                app.submit(
+                    start_request(&app, command_target(SERVICE)),
+                    Actor::desktop()
+                )
+                .unwrap_err()
+                .code,
+                "RECOVERY_REQUIRED"
+            );
+            let review = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let snapshot =
+                        serde_json::to_value(app.inspect_lab_resources("default").unwrap())
+                            .unwrap();
+                    let row = &snapshot["resources"]["recovery"][0];
+                    if row["observation"] != "checking" {
+                        break row.clone();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(review["observation"], expected, "{phase}");
+            assert_eq!(review["serviceId"], SERVICE);
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+            assert!(!docker.calls()[calls..]
+                .iter()
+                .any(|args| args[0] == "container"
+                    && matches!(args[1].as_str(), "run" | "rm" | "stop")));
+            if attempt == 0 {
+                shutdown_owner(app, &directory).await;
+                continue;
+            }
+            let session = app.changes.session_id.clone();
+            let preview = app
+                .preview_lab_cleanup(LabCleanupRequest {
+                    lab_id: "default".into(),
+                    expected_session_id: session.clone(),
+                    include_durable_data: false,
+                })
+                .unwrap();
+            app.apply_lab_cleanup(LabCleanupApply {
+                lab_id: "default".into(),
+                expected_session_id: session,
+                preview_id: preview.preview_id,
+                durable_data_confirmed: false,
+            })
+            .await
+            .unwrap();
+            if matches!(phase, "launch" | "foreign") {
+                assert_eq!(std::fs::read(&file).unwrap(), before);
+                assert!(app
+                    .submit(
+                        start_request(&app, command_target(SERVICE)),
+                        Actor::desktop()
+                    )
+                    .is_err());
+            } else {
+                for _ in 0..2 {
+                    let started = app
+                        .submit(
+                            start_request(&app, command_target(SERVICE)),
+                            Actor::desktop(),
+                        )
+                        .unwrap();
+                    assert_eq!(finished(&app, &started).await.state, "succeeded");
+                    assert_eq!(
+                        release(
+                            &app,
+                            started.activation_id.as_deref().unwrap(),
+                            Actor::desktop()
+                        )
+                        .await
+                        .state,
+                        "succeeded"
+                    );
+                    assert!(
+                        app.lab_resource_manifest("default")
+                            .unwrap()
+                            .resources
+                            .len()
+                            <= 1
+                    );
+                }
+            }
+            close_profile(app, &directory).await;
+        }
+    }
+}
