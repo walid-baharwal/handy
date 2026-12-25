@@ -1130,16 +1130,7 @@ export default function App() {
           subtitle={`Lab ${labId}`}
           onClose={dismissLaunchWarning}
         >
-          <form
-            className="decision-review"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (warningChanged) return;
-              const { target } = launchWarning;
-              dismissLaunchWarning();
-              void start(target);
-            }}
-          >
+          <form className="decision-review" onSubmit={(event) => event.preventDefault()}>
             {warningChanged ? (
               <p role="alert">
                 The launch configuration changed. Cancel and review the target before running it
@@ -1154,6 +1145,7 @@ export default function App() {
               </button>
               <button
                 type="button"
+                className="primary"
                 onClick={() => {
                   dismissLaunchWarning();
                   setView("resources");
@@ -1161,7 +1153,17 @@ export default function App() {
               >
                 Adjust settings
               </button>
-              <button type="submit" className="primary" disabled={warningChanged}>
+              <button
+                type="button"
+                className="danger-text"
+                disabled={warningChanged}
+                onClick={() => {
+                  if (warningChanged) return;
+                  const { target } = launchWarning;
+                  dismissLaunchWarning();
+                  void start(target);
+                }}
+              >
                 Start anyway
               </button>
             </div>

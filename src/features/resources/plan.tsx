@@ -5,6 +5,7 @@ import { formatError } from "../../lib/runtime";
 import type { Config, TargetRef } from "../../types";
 import { resources } from "./api";
 import type { Dimension, ResourcePlan } from "./types";
+import "../workspace/review.css";
 
 export const planLabels = {
   fits: "Estimated to fit",
@@ -41,27 +42,29 @@ export function Estimate({
   stale?: boolean;
 }) {
   return (
-    <div aria-live="polite">
-      <strong>
+    <div className="estimate-summary" aria-live="polite">
+      <strong className="estimate-status" data-status={plan.status}>
         {planLabels[plan.status]}
         {stale ? " · refresh for current data" : ""}
       </strong>
-      {plan.dimensions.map((item) => (
-        <div className="operation-row" key={`${item.dimension}:${item.deviceId ?? ""}`}>
-          <strong>
-            {names[item.dimension]} {item.deviceId}
-          </strong>
-          <small>
-            {formatCapacity(item, item.additional)} additional · {formatCapacity(item, item.usable)}{" "}
-            usable
-          </small>
-          {item.shortfall != null && item.shortfall > 0 ? (
-            <small>Short by {formatCapacity(item, item.shortfall)}</small>
-          ) : (
-            item.remaining != null && <small>{formatCapacity(item, item.remaining)} left</small>
-          )}
-        </div>
-      ))}
+      <div className="estimate-metrics">
+        {plan.dimensions.map((item) => (
+          <div className="operation-row" key={`${item.dimension}:${item.deviceId ?? ""}`}>
+            <strong>
+              {names[item.dimension]} {item.deviceId}
+            </strong>
+            <small>
+              {formatCapacity(item, item.additional)} additional ·{" "}
+              {formatCapacity(item, item.usable)} usable
+            </small>
+            {item.shortfall != null && item.shortfall > 0 ? (
+              <small>Short by {formatCapacity(item, item.shortfall)}</small>
+            ) : (
+              item.remaining != null && <small>{formatCapacity(item, item.remaining)} left</small>
+            )}
+          </div>
+        ))}
+      </div>
       {plan.blocker != null && <p role="status">Launch preflight: {plan.blocker.message}</p>}
       {plan.unresolvedServiceIds?.length > 0 && (
         <p>
@@ -137,6 +140,7 @@ export function LaunchEstimate({
   return (
     <Modal title="Launch estimate" subtitle={`${name} · Lab ${labId}`} onClose={onClose}>
       <form
+        className="decision-review"
         onSubmit={(event) => {
           event.preventDefault();
           setRefresh((count) => count + 1);

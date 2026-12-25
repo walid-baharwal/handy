@@ -48,8 +48,13 @@ export function LaunchPlan({
   const serviceName = (id: string) => config.commands[id]?.name ?? id;
   const acquisitions = new Map(plan?.acquisitions?.map((item) => [item.serviceId, item] as const));
   return (
-    <Modal title="Recipe launch plan" subtitle={recipe.name} onClose={onClose} wide>
-      <form onSubmit={(event) => event.preventDefault()}>
+    <Modal
+      title="Recipe launch plan"
+      subtitle={`${recipe.name} · Lab ${labId}`}
+      onClose={onClose}
+      wide
+    >
+      <form className="service-editor decision-review" onSubmit={(event) => event.preventDefault()}>
         {error && (
           <div className="error-banner" role="alert">
             <span>{error}</span>
@@ -57,9 +62,9 @@ export function LaunchPlan({
         )}
         {!plan && !error && <p role="status">Resolving dependencies…</p>}
         {plan && (
-          <>
-            <div>
-              <strong>Acquisition order · Lab {labId}</strong>
+          <div className="review-columns">
+            <section className="review-section" aria-labelledby="plan-acquisition-order">
+              <h3 id="plan-acquisition-order">Acquisition order</h3>
               <ol>
                 {plan.startOrder.map((id) => {
                   const node = plan.nodes[id];
@@ -87,16 +92,16 @@ export function LaunchPlan({
                   );
                 })}
               </ol>
-            </div>
-            <div>
-              <strong>Release order</strong>
+            </section>
+            <section className="review-section" aria-labelledby="plan-release-order">
+              <h3 id="plan-release-order">Release order</h3>
               <ol>
                 {plan.releaseOrder.map((id) => (
                   <li key={id}>{serviceName(id)}</li>
                 ))}
               </ol>
-            </div>
-          </>
+            </section>
+          </div>
         )}
         <div className="modal-actions">
           <button type="button" onClick={onClose}>

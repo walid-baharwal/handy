@@ -85,7 +85,7 @@ export function ExportPortable({
       }}
       wide
     >
-      <form onSubmit={saveBundle}>
+      <form className="decision-review portable-review" onSubmit={saveBundle}>
         {error && (
           <div className="error-banner" role="alert">
             <span>{error}</span>
@@ -110,7 +110,7 @@ export function ExportPortable({
           <>
             <NoticeList title="Omitted from the bundle" notices={preview.omissions} />
             <BindingList items={preview.missingBindings} />
-            <details className="operation-history">
+            <details className="operation-history review-section">
               <summary>Portable JSON</summary>
               <pre className="portable-json" role="region" tabIndex={0} aria-label="Portable JSON">
                 <code>{JSON.stringify(preview.bundle, null, 2)}</code>
@@ -237,9 +237,12 @@ export function ImportPortable({
         onClose={onClose}
         wide
       >
-        <form onSubmit={(event) => event.preventDefault()}>
-          <div>
-            <strong>Imported definitions</strong>
+        <form
+          className="decision-review portable-review"
+          onSubmit={(event) => event.preventDefault()}
+        >
+          <section className="review-section">
+            <h3>Imported definitions</h3>
             {[...review.preview.additions, ...review.preview.reused].map((definition) => (
               <div className="operation-row" key={definition.bundleId}>
                 <strong>
@@ -248,7 +251,7 @@ export function ImportPortable({
                 <small>Local ID {applied.mapping[definition.bundleId]}</small>
               </div>
             ))}
-          </div>
+          </section>
           <BindingList items={review.preview.missingBindings} />
           <p>
             Use Stacks to choose local folders, set executables, and review execution. Image and
@@ -278,21 +281,23 @@ export function ImportPortable({
       }}
       wide
     >
-      <form onSubmit={apply}>
+      <form className="decision-review portable-review" onSubmit={apply}>
         {error && (
           <div className="error-banner" role="alert">
             <span>{error}</span>
           </div>
         )}
         {stale && <p role="status">Configuration changed. Preview the selected bundle again.</p>}
-        <button type="button" disabled={busy} onClick={() => void chooseFile()}>
-          Choose JSON bundle…
-        </button>
-        {path && <code className="connection-path">{path}</code>}
+        <section className="review-section portable-source">
+          <button type="button" disabled={busy} onClick={() => void chooseFile()}>
+            Choose JSON bundle…
+          </button>
+          {path && <code className="connection-path">{path}</code>}
+        </section>
         {review && (
           <>
-            <div>
-              <strong>Local definitions</strong>
+            <section className="review-section">
+              <h3>Local definitions</h3>
               {[...review.preview.additions, ...review.preview.reused].map((definition) => {
                 if (definition.kind === "binding") {
                   return (
@@ -335,7 +340,7 @@ export function ImportPortable({
                   </label>
                 );
               })}
-            </div>
+            </section>
             <NoticeList title="Conflicts" notices={review.preview.conflicts ?? []} />
             <NoticeList title="Omitted fields" notices={review.preview.omissions ?? []} />
             <BindingList items={review.preview.missingBindings} />
@@ -369,21 +374,21 @@ export function ImportPortable({
 
 function NoticeList({ title, notices }: { title: string; notices: PortableNotice[] }) {
   return notices.length > 0 ? (
-    <div>
-      <strong>{title}</strong>
+    <section className="review-section">
+      <h3>{title}</h3>
       <ul>
         {notices.map((notice) => (
           <li key={`${notice.kind}:${notice.id}:${notice.message}`}>{notice.message}</li>
         ))}
       </ul>
-    </div>
+    </section>
   ) : null;
 }
 
 function BindingList({ items }: { items: MissingPortableBinding[] }) {
   return items.length > 0 ? (
-    <div>
-      <strong>Local bindings required</strong>
+    <section className="review-section">
+      <h3>Local bindings required</h3>
       <ul>
         {items.map((binding) => (
           <li key={binding.id}>
@@ -391,6 +396,6 @@ function BindingList({ items }: { items: MissingPortableBinding[] }) {
           </li>
         ))}
       </ul>
-    </div>
+    </section>
   ) : null;
 }
