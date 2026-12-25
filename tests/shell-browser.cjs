@@ -297,8 +297,18 @@ async function checkShell() {
         assert.equal(sidebar.width,212);
         assert.ok(nav.height>160);
         const brand=await page.getByLabel("Handy app").boundingBox();
-        const context=await page.locator(".shell-activity").boundingBox();
-        assert.ok(Math.abs(brand.height-context.height)<1, "Brand aligns with the context bar");
+        // Exercise native metrics plus the shorter badge line box on Ubuntu.
+        for (const lineHeight of ["normal", "14px", "17px"]) {
+          const style = lineHeight === "normal" ? null : await page.addStyleTag({
+            content: `.runtime-count { line-height: ${lineHeight} }`,
+          });
+          const context = await page.locator(".shell-activity").boundingBox();
+          assert.ok(
+            Math.abs(brand.y + brand.height - context.y - context.height) < 1,
+            `Brand and context bottom edges at width ${width} (${lineHeight}): ${brand.height}px vs ${context.height}px`,
+          );
+          await style?.evaluate((node) => node.remove());
+        }
       } else assert.ok(nav.height<=70);
       await active.waitFor();
       await button("Disable access").waitFor();

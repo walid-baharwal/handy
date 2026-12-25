@@ -235,7 +235,7 @@ main > .runtime-panel.shell-activity {
 }
 .runtime-count {
   font:
-    600 12px ui-monospace,
+    600 12px / 1.25 ui-monospace,
     monospace;
   padding: 2px 5px;
   background: var(--paper-deep);
@@ -334,8 +334,14 @@ main > .resources-page {
 }
 @media (min-width: 1200px) {
   .app-shell {
+    --shell-header-height: 58px;
     grid-template-columns: 212px minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr);
+  }
+  main > .runtime-panel.shell-activity {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-height: var(--shell-header-height);
   }
   .app-shell > .sidebar {
     flex-direction: column;
@@ -350,7 +356,7 @@ main > .resources-page {
     flex-shrink: 0;
   }
   .sidebar > .shell-disclosure > summary {
-    height: 58px;
+    min-height: var(--shell-header-height);
     padding: 0 16px;
     border: 0;
     border-bottom: 1px solid var(--line);
