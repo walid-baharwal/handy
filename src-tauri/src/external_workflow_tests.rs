@@ -95,13 +95,7 @@ async fn ordinary_target_stop_does_not_call_an_external_command() {
     let reviewed = fixture.app.snapshot().config_revision;
     let mut stop = start_request(&fixture.app, command_target("db"));
     stop.action = Action::Stop;
-    let request = || OperationRequest {
-        request_id: stop.request_id.clone(),
-        expected_session_id: stop.expected_session_id.clone(),
-        action: Action::Stop,
-        target: stop.target.clone(),
-        activation_id: None,
-    };
+    let request = || stop.clone();
     let submit = |revision| {
         fixture
             .app
@@ -128,6 +122,37 @@ async fn ordinary_target_stop_does_not_call_an_external_command() {
         "INVALID_ARGUMENTS"
     );
     assert!(marker.exists());
+    let other = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, group_target("first")),
+            Actor::agent(),
+        )
+        .unwrap();
+    assert_eq!(finished(&fixture.app, &other).await.state, "succeeded");
+    let held = fixture
+        .app
+        .submit_external_stop(
+            OperationRequest {
+                request_id: Uuid::new_v4().to_string(),
+                ..request()
+            },
+            Actor::agent(),
+            "default",
+            reviewed,
+        )
+        .unwrap();
+    assert_eq!(
+        finished(&fixture.app, &held).await.results[0].outcome,
+        "retained"
+    );
+    assert!(marker.exists());
+    release(
+        &fixture.app,
+        other.activation_id.as_ref().unwrap(),
+        Actor::agent(),
+    )
+    .await;
     let receipt = submit(reviewed).unwrap();
     assert_eq!(finished(&fixture.app, &receipt).await.state, "succeeded");
     assert!(!marker.exists());
@@ -140,5 +165,207 @@ async fn ordinary_target_stop_does_not_call_an_external_command() {
             .code,
         "IDEMPOTENCY_CONFLICT"
     );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn previously_saved_compose_down_cannot_start() {
+    let fixture = Fixture::new();
+    edit_command(&fixture, "db", |command| {
+        command.stop_command = Some("docker compose -f compose.yaml down".into());
+    });
+    let receipt = fixture
+        .app
+        .submit(
+            start_request(&fixture.app, command_target("db")),
+            Actor::desktop(),
+        )
+        .unwrap();
+    assert_ne!(finished(&fixture.app, &receipt).await.state, "succeeded");
+    assert!(!fixture.directory.join("db.starts").exists());
+    fixture.close().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "Requires local /var/run/docker.sock, Docker Compose and cached busybox:1.37"]
+async fn exact_compose_pilot() {
+    use std::process::Command;
+    fn docker(args: &[&str]) -> String {
+        let out = Command::new("docker")
+            .args(["--host", "unix:///var/run/docker.sock"])
+            .args(args)
+            .env_remove("DOCKER_CONTEXT")
+            .env_remove("DOCKER_HOST")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+    struct Pilot {
+        name: String,
+        ids: Vec<String>,
+    }
+    impl Drop for Pilot {
+        fn drop(&mut self) {
+            for id in &self.ids {
+                if docker(&[
+                    "inspect",
+                    "--format",
+                    r#"{{index .Config.Labels "handy.pilot"}}"#,
+                    id,
+                ]) == self.name
+                {
+                    docker(&["rm", "-f", id]);
+                }
+            }
+            let volume = format!("{}_data", self.name);
+            if docker(&[
+                "volume",
+                "inspect",
+                "--format",
+                r#"{{index .Labels "handy.pilot"}}"#,
+                &volume,
+            ]) == self.name
+            {
+                docker(&["volume", "rm", &volume]);
+            }
+        }
+    }
+    let fixture = Fixture::new();
+    let name = format!("handy-pilot-{}", Uuid::new_v4().simple());
+    let file = fixture.directory.join("compose.yaml");
+    std::fs::write(
+        &file,
+        format!(
+            r#"services:
+  rabbitmq:
+    image: busybox:1.37
+    network_mode: none
+    command: ["sleep","600"]
+    labels: {{handy.pilot: "{name}"}}
+    volumes: ["data:/data"]
+  peer:
+    image: busybox:1.37
+    network_mode: none
+    labels: {{handy.pilot: "{name}"}}
+    command: ["sleep","600"]
+volumes:
+  data:
+    labels: {{handy.pilot: "{name}"}}
+"#
+        ),
+    )
+    .unwrap();
+    let compose = |args: &[&str]| {
+        docker(
+            &[
+                &["compose", "-p", &name, "-f", file.to_str().unwrap()][..],
+                args,
+            ]
+            .concat(),
+        )
+    };
+    compose(&["create", "--pull", "never"]);
+    let db = compose(&["ps", "-aq", "rabbitmq"]);
+    let peer = compose(&["ps", "-aq", "peer"]);
+    let _pilot = Pilot {
+        name: name.clone(),
+        ids: vec![db.clone(), peer.clone()],
+    };
+    docker(&["start", &db, &peer]);
+    docker(&["exec", &db, "sh", "-c", "echo intact > /data/marker"]);
+    let state = |id: &str| {
+        docker(&[
+            "inspect",
+            "--format",
+            "{{.State.Status}} {{.State.StartedAt}}",
+            id,
+        ])
+    };
+    let original = state(&db);
+    let neighbor = state(&peer);
+    std::fs::write(
+        fixture.directory.join("bridge.py"),
+        include_str!("../../scripts/compose-service.py"),
+    )
+    .unwrap();
+    edit_command(&fixture, "db", |command| {
+        command.command = format!("exec python3 bridge.py run {name} rabbitmq");
+        command.status_command = Some(format!("python3 bridge.py status {name} rabbitmq"));
+    });
+    for external in [true, false] {
+        let start = |group| {
+            fixture
+                .app
+                .submit(
+                    start_request(&fixture.app, group_target(group)),
+                    Actor::agent(),
+                )
+                .unwrap()
+        };
+        let first = start("first");
+        let second = start("second");
+        for receipt in [&first, &second] {
+            let operation = finished(&fixture.app, receipt).await;
+            assert_eq!(operation.state, "succeeded", "{:?}", operation.results);
+        }
+        timeout(Duration::from_secs(5), async {
+            while !state(&db).starts_with("running ") {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let active = state(&db);
+        assert_eq!(fixture.app.runtime.entry("db").managed, !external);
+        let snapshot = fixture
+            .app
+            .compact_desktop_snapshot_for_lab("default")
+            .unwrap()
+            .0;
+        assert_eq!(
+            snapshot.reuse_facts["db"].ownership_count,
+            if external { 0 } else { 2 }
+        );
+        assert_eq!(
+            release(
+                &fixture.app,
+                first.activation_id.as_ref().unwrap(),
+                Actor::agent()
+            )
+            .await
+            .state,
+            "succeeded"
+        );
+        assert_eq!(state(&db), active);
+        assert_eq!(
+            release(
+                &fixture.app,
+                second.activation_id.as_ref().unwrap(),
+                Actor::agent()
+            )
+            .await
+            .state,
+            "succeeded"
+        );
+        if external {
+            assert_eq!(state(&db), original);
+            docker(&["stop", "-t", "1", &db]);
+        } else {
+            assert!(
+                state(&db).starts_with("exited "),
+                "{:?}",
+                fixture.app.runtime.entry("db")
+            );
+        }
+    }
+    docker(&["start", &db]);
+    assert_eq!(docker(&["exec", &db, "cat", "/data/marker"]), "intact");
+    assert_eq!(state(&peer), neighbor);
     fixture.close().await;
 }

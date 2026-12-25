@@ -53,6 +53,22 @@ JSON
 
 Reuse the same UUID and inputs only for an uncertain delivery in the same runtime session. Use the receipt to confirm the outcome. Check logs and readiness separately. The desktop history action returns an opaque `olderCursor` for its `before` input. Standard `handy logs` and `handy_logs` use their own forward cursor.
 
+## Manage a pre-existing Compose service
+
+For a service already created by another tool, keep that tool responsible for provisioning, images, ports, networks and volumes. The [Linux example bridge](../scripts/compose-service.py) uses Python 3 and the local Docker socket at `/var/run/docker.sock` with Engine API 1.44. It ignores Docker context settings. Use it only for that local engine and a regular Compose service with exactly one container. Copy the reviewed script into your local project directory and configure a command in Default. Substitute your actual Compose project and service labels for `myproject` and `rabbitmq`.
+
+| Field | Value |
+| --- | --- |
+| Start (POSIX shell) | `exec python3 ./compose-service.py run myproject rabbitmq` |
+| Status | `python3 ./compose-service.py status myproject rabbitmq` |
+| Stop | Leave empty |
+
+Check the status command in that directory before starting. Exit 0 means running, 1 means definitively stopped and 2 means inspect the local Docker daemon, project, service or replica count. The CLI lists uncertain observations as `unknown` with reuse action `checkStatus`. Check readiness separately. A running bridge process alone cannot prove that a broker accepts connections.
+
+Use the same saved service in each recipe. A pre-running instance stays external. For a stopped instance the foreground bridge starts only that container ID and retains the start timestamp in memory. On final release it rechecks both before requesting a stop, with one second of Docker stop grace. Use a project-specific bridge where longer shutdown is needed. An interrupted bridge cannot regain ownership on restart. Inspect a surviving service before deciding what to do. Avoid concurrent external changes during start and stop because Docker has no atomic compare-and-stop by start timestamp.
+
+For a separately configured, authorized external stop, review the exact local command and its identity checks first. Full control requires `handy control stop_target --stdin --confirm --json` with `labId` set to `default`, a single command target, `requestId`, `expectedSessionId` and numeric `externalRevision` equal to the reviewed snapshot's `configRevision`. Omit the revision for ordinary desktop releases. A changed scope, uncertain probe or shared claim prevents the external stop. Never use a project-wide shutdown as a service stop.
+
 ## Create a stack in a fresh profile
 
 Read `get_snapshot` first. Choose unused project and service IDs, use the returned configuration revision, and point `baseDir` to an existing local folder. This example reviews a harmless structured command on Linux.
