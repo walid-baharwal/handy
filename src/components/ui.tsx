@@ -40,17 +40,17 @@ export function PageHeader({
   description,
   action,
 }: {
-  eyebrow: string;
+  eyebrow?: string;
   title: string;
-  description: string;
+  description?: string;
   action?: ReactNode;
 }) {
   return (
     <header className="page-header">
       <div>
-        <small>{eyebrow}</small>
+        {eyebrow && <small>{eyebrow}</small>}
         <h1>{title}</h1>
-        <p>{description}</p>
+        {description && <p>{description}</p>}
       </div>
       {action}
     </header>
@@ -128,6 +128,13 @@ export function Modal({
           aria-labelledby={headingId}
           tabIndex={-1}
           onKeyDown={(event) => {
+            // A customizable native picker sends keys through the dialog.
+            // Let it handle Escape and Tab while its options are open.
+            if (
+              CSS.supports("selector(select:open)") &&
+              event.currentTarget.querySelector("select:open")
+            )
+              return;
             if (event.key === "Escape") {
               event.preventDefault();
               requestClose();
@@ -208,10 +215,12 @@ export function Empty({
   title,
   text,
   action,
+  actionLabel = "Get started",
 }: {
   title: string;
   text: string;
   action: () => void;
+  actionLabel?: string;
 }) {
   return (
     <div className="empty-state">
@@ -221,7 +230,7 @@ export function Empty({
       <h2>{title}</h2>
       <p>{text}</p>
       <button className="primary" onClick={action}>
-        Get started <Glyph name="launch" />
+        {actionLabel} <Glyph name="launch" />
       </button>
     </div>
   );
