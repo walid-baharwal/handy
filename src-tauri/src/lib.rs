@@ -849,7 +849,20 @@ mod desktop {
     ) -> Result<serde_json::Value, AppError> {
         let lab = state.core.inspect_lab(&lab_id)?;
         let manifest = state.core.lab_resource_manifest(&lab_id)?;
-        Ok(serde_json::json!({ "lab": lab, "manifest": manifest }))
+        let recovery = state.core.recovery_reviews(&manifest);
+        Ok(serde_json::json!({ "lab": lab, "manifest": manifest, "recovery": recovery }))
+    }
+
+    #[tauri::command]
+    fn confirm_process_stopped(
+        lab_id: String,
+        resource_id: String,
+        expected_session_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<(), AppError> {
+        state
+            .core
+            .confirm_process_stopped(&lab_id, &resource_id, &expected_session_id)
     }
 
     #[tauri::command]
@@ -1407,6 +1420,7 @@ mod desktop {
                 preview_portable_binding,
                 create_lab,
                 inspect_lab,
+                confirm_process_stopped,
                 preview_lab_cleanup,
                 apply_lab_cleanup,
                 save_lab_snapshot,

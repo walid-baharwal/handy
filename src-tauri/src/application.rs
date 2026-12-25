@@ -2,6 +2,8 @@
 mod desktop_log_history;
 #[path = "lab_application.rs"]
 mod lab_application;
+#[path = "startup_recovery.rs"]
+mod startup_recovery;
 pub use desktop_log_history::{DesktopLogHistoryPage, DesktopLogHistoryRequest};
 #[path = "reuse_catalog.rs"]
 mod reuse_catalog;
@@ -340,6 +342,7 @@ struct Data {
     unconfirmed_resource_policy: Option<crate::resource_policy::ResourcePolicy>,
     resource_previews: BTreeMap<String, resource_application::PendingResourcePolicy>,
     lab_records: Arc<LabRecords>,
+    recovery: startup_recovery::Recovery,
     integration_previews: BTreeMap<String, integration_application::PendingIntegration>,
     lab_cleanup_previews: BTreeMap<String, CleanupPreview>,
     lab_restore_previews: BTreeMap<String, PendingLabRestore>,
@@ -581,6 +584,7 @@ impl HandyApplication {
                 unconfirmed_resource_policy: None,
                 resource_previews: BTreeMap::new(),
                 lab_records,
+                recovery: Default::default(),
                 integration_previews: BTreeMap::new(),
                 lab_cleanup_previews: BTreeMap::new(),
                 lab_restore_previews: BTreeMap::new(),
@@ -634,6 +638,7 @@ impl HandyApplication {
             uncertain_receipt_after_commit: false.into(),
             _owner: owner,
         });
+        app.startup_recovery()?;
         let weak = Arc::downgrade(&app);
         tokio::spawn(async move {
             while let Some(operation) = receiver.recv().await {
@@ -1316,6 +1321,7 @@ impl HandyApplication {
                         "The target contains no services",
                     ));
                 }
+                data.recovery.check_start(&data.lab_records, lab_id, &ids)?;
                 let desired = data.lab_start_selections(lab_id)?;
                 for id in &ids {
                     resource_application::validate_launch_limits(&data, lab_id, id)?;

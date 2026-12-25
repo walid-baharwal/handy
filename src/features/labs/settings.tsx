@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { useEffect, useRef, useState } from "react";
 import { Modal } from "../../components/ui";
 import { formatError } from "../../lib/runtime";
 import type {
@@ -10,6 +10,7 @@ import type {
   LabRecord,
   LabResource,
   LabRestorePreview,
+  RecoveryReview,
 } from "./types";
 
 const json = [{ name: "Handy lab snapshot", extensions: ["json"] }];
@@ -353,6 +354,24 @@ export function LabSettings({
           >
             Include durable data in cleanup preview · {includeDurableData ? "On" : "Off"}
           </button>
+          {detail?.recovery?.length ? (
+            <Recovery
+              key={labId}
+              findings={detail.recovery}
+              busy={busy}
+              onConfirm={(resourceId) => {
+                void perform(async () => {
+                  await invoke("confirm_process_stopped", {
+                    labId,
+                    resourceId,
+                    expectedSessionId: sessionId,
+                  });
+                  setDetail(await invoke<LabDetail>("inspect_lab", { labId }));
+                  setStatus("Process review cleared. No command was run.");
+                });
+              }}
+            />
+          ) : null}
           {detail && (
             <Resources
               title={`Manifest revision ${detail.manifest.revision}`}
@@ -413,5 +432,70 @@ function Messages({ title, items }: { title: string; items: string[] }) {
         ))}
       </ul>
     </div>
+  );
+}
+
+const recoveryLabels: Record<RecoveryReview["observation"], string> = {
+  checking: "Checking Docker",
+  exactRunning: "Running at startup",
+  exactStopped: "Stopped at startup",
+  missing: "Missing at startup",
+  changed: "Identity mismatch",
+  mountsUnverified: "Unverified mounts",
+  unknownIdentity: "Unknown container",
+  processUnknown: "Check local process",
+  unavailable: "Docker unavailable",
+};
+
+function Recovery({
+  findings,
+  busy,
+  onConfirm,
+}: {
+  findings: RecoveryReview[];
+  busy: boolean;
+  onConfirm: (resourceId: string) => void;
+}) {
+  const [verified, setVerified] = useState<string>();
+  return (
+    <section aria-label="Recovery review">
+      <strong>Review interrupted runs</strong>
+      <p className="lab-scope-help">
+        Handy checked these records at startup. It did not take control of any containers or replay
+        commands. Cleanup checks ownership again before removing anything.
+      </p>
+      {findings.map((finding) => (
+        <div className="operation-row" key={finding.resourceId}>
+          <strong>
+            {finding.serviceId ?? "Unidentified service"} · {recoveryLabels[finding.observation]}
+          </strong>
+          <span>{finding.nextStep}</span>
+          <code>{finding.resourceId}</code>
+          {finding.observation === "processUnknown" && (
+            <div className="manage-actions">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={verified === finding.resourceId}
+                disabled={busy}
+                onClick={() =>
+                  setVerified(verified === finding.resourceId ? undefined : finding.resourceId)
+                }
+              >
+                I verified {finding.serviceId ?? "this process"} has stopped ·{" "}
+                {verified === finding.resourceId ? "On" : "Off"}
+              </button>
+              <button
+                type="button"
+                disabled={busy || verified !== finding.resourceId}
+                onClick={() => onConfirm(finding.resourceId)}
+              >
+                Clear process review
+              </button>
+            </div>
+          )}
+        </div>
+      ))}
+    </section>
   );
 }

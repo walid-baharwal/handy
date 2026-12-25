@@ -57,3 +57,12 @@ When you want to stop the runtime, open **Handy app → Quit Handy** inside Hand
 If cleanup needs attention, Handy brings its window forward and shows an error. Open **Console** and **Runtime activity** in the affected lab, address the remaining activation or cleanup, then try **Quit Handy** again. If you need agents during recovery, choose **Enable local automation** to resume the paused connection with the saved grants.
 
 Wait for Handy to exit before copying its profile or upgrading. See [backups and upgrading](../README.md#backups-and-upgrading).
+
+## Review an interrupted run
+
+After an unexpected exit, select the affected lab and open **Run environments → Inspect resources**. Handy checks saved claims without replaying commands. A review blocks a duplicate launch of the affected service. Agents can read the same findings with `handy labs inspect --lab LAB_ID --resources --json`.
+
+- **Local process** — Check independently that the service and any children have stopped. Only then select **I verified … has stopped** and **Clear process review**. This clears the recorded run without sending any signal.
+- **Running, stopped or missing container** — Choose **Preview cleanup**. Review every target in the lab before confirming. Handy checks the recorded daemon, container identity and mounts again. A missing container's claim clears only after its absence is verified.
+- **Docker unavailable or identity changed** — Check the local Docker binding and reopen Handy. Leave unrelated containers and unverified mounts alone.
+- **No confirmed container ID** — Inspect the local engine with `docker ps -a --no-trunc --filter label=io.handy.instance`. Check the service, lab and `io.handy.generation` label. A label alone cannot prove ownership. Handy retains this record. Use a separate lab with isolated resources if you need to continue.

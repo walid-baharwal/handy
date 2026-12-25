@@ -53,6 +53,8 @@ struct LabResourceSummary {
     service_ids: Vec<String>,
     service_ids_truncated: bool,
     counts: Vec<RecordedResourceCount>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    recovery: Vec<startup_recovery::RecoveryReview>,
     retained_review_count: usize,
     retained_by_reason: Vec<RecordedRetentionCount>,
     images: RecordedImageCounts,
@@ -248,6 +250,7 @@ impl HandyApplication {
             crate::security::safe_routing_id(service)
                 && self.runtime.environment.redact(service) == *service
         });
+        let recovery = self.reviews(&data, &recorded.manifest);
         let retained_review_count = reasons.values().sum();
         let active_leases = leases.tcp + leases.udp;
         let status = if active_leases > 0
@@ -261,7 +264,7 @@ impl HandyApplication {
                     )
             }) {
             RecordedLabStatus::InUse
-        } else if retained_review_count > 0 || creation_pending {
+        } else if retained_review_count > 0 || creation_pending || !recovery.is_empty() {
             RecordedLabStatus::NeedsReview
         } else {
             RecordedLabStatus::NoCurrentClaims
@@ -285,6 +288,7 @@ impl HandyApplication {
                         count,
                     })
                     .collect(),
+                recovery,
                 retained_review_count,
                 retained_by_reason: reasons
                     .into_iter()
@@ -602,7 +606,7 @@ impl HandyApplication {
         &self,
         lab_id: &str,
     ) -> Result<(Snapshot, BTreeMap<String, ProcessExecution>), AppError> {
-        let data = self.data.lock().unwrap();
+        let mut data = self.data.lock().unwrap();
         data.require_known_lab(lab_id)?;
         let execution = data
             .definitions
@@ -615,6 +619,9 @@ impl HandyApplication {
             })
             .collect();
         let mut snapshot = self.compact_snapshot_for_data(&data, lab_id)?;
+        if snapshot.startup_warning.is_none() {
+            snapshot.startup_warning = data.recovery.startup_notice(lab_id);
+        }
         snapshot.reuse_facts =
             super::reuse_catalog::service_catalog(&data, lab_id, &snapshot.runtime);
         Ok((snapshot, execution))

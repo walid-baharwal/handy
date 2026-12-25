@@ -26,7 +26,24 @@ export interface LabResource {
   };
 }
 
+export interface RecoveryReview {
+  resourceId: string;
+  serviceId: string | null;
+  observation:
+    | "checking"
+    | "exactRunning"
+    | "exactStopped"
+    | "missing"
+    | "changed"
+    | "mountsUnverified"
+    | "processUnknown"
+    | "unknownIdentity"
+    | "unavailable";
+  nextStep: string;
+}
+
 export interface LabDetail {
+  recovery?: RecoveryReview[];
   lab: LabRecord;
   manifest: { labId: string; revision: number; resources: Record<string, LabResource> };
 }

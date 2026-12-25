@@ -38,8 +38,28 @@ async fn interrupted_owner_child() {
         return;
     };
     let app = HandyApplication::open(directory.clone()).unwrap();
-    let docker = setup(&directory, &app).await;
     let phase = std::env::var("HANDY_TEST_INTERRUPTED_PHASE").unwrap();
+    if phase == "process" {
+        std::fs::create_dir(directory.join("engine")).unwrap();
+        let mut service = command("recovery", SERVICE, "Local process");
+        service.command = "touch engine/interrupt; sleep 1".into();
+        let mut unrelated = command("recovery", "healthy", "Independent process");
+        unrelated.command = "exit 0".into();
+        app.save_project(
+            project("recovery", &directory),
+            vec![service, unrelated],
+            app.snapshot().config_revision,
+        )
+        .unwrap();
+        app.submit(
+            start_request(&app, command_target(SERVICE)),
+            Actor::desktop(),
+        )
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        panic!("missed process interruption");
+    }
+    let docker = setup(&directory, &app).await;
     let script = include_str!("execution_bindings/docker_lifecycle_fixture.py");
     let hook = match phase.as_str() {
         "launch" => "    print(container_id)",
@@ -51,7 +71,7 @@ async fn interrupted_owner_child() {
     } else {
         "True"
     };
-    let script = script.replace(hook, &format!("    if {condition}:\n        (root / 'interrupt').touch()\n        for _ in range(500):\n            if not (root / 'interrupt').exists(): break\n            time.sleep(0.01)\n        sys.exit(1)\n{hook}"));
+    let script = script.replace(&format!("\n{hook}"), &format!("\n    if {condition}:\n        (root / 'interrupt').touch()\n        for _ in range(500):\n            if not (root / 'interrupt').exists(): break\n            time.sleep(0.01)\n        sys.exit(1)\n{hook}"));
     std::fs::write(&docker.executable, script).unwrap();
     if phase == "switch" {
         docker
@@ -152,7 +172,7 @@ async fn crash(phase: &str) -> (PathBuf, DockerFixture) {
     }
     child.kill().unwrap();
     child.wait().unwrap();
-    assert!(root.join("interrupt").exists());
+    assert!(root.join("interrupt").exists(), "missed {phase} hook");
     std::fs::remove_file(root.join("interrupt")).unwrap();
     std::fs::write(
         &executable,
@@ -276,5 +296,46 @@ async fn crash_recovery_reviews_twice_without_adoption_or_replay() {
             }
             close_profile(app, &directory).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn interrupted_host_process_requires_scoped_review_and_never_reuses_pid() {
+    let (directory, _) = crash("process").await;
+    for attempt in 0..2 {
+        let app = HandyApplication::open(directory.clone()).unwrap();
+        let snapshot = serde_json::to_value(app.inspect_lab_resources("default").unwrap()).unwrap();
+        let review = &snapshot["resources"]["recovery"][0];
+        assert_eq!(review["observation"], "processUnknown");
+        assert_eq!(review["serviceId"], SERVICE);
+        assert_eq!(
+            app.submit(start_request(&app, command_target(SERVICE)), Actor::agent())
+                .unwrap_err()
+                .code,
+            "RECOVERY_REQUIRED"
+        );
+        let healthy = app
+            .submit(
+                start_request(&app, command_target("healthy")),
+                Actor::agent(),
+            )
+            .unwrap();
+        finished(&app, &healthy).await;
+        if attempt == 0 {
+            shutdown_owner(app, &directory).await;
+            continue;
+        }
+        let claim = review["resourceId"].as_str().unwrap();
+        assert!(app
+            .confirm_process_stopped("default", claim, "expired-session")
+            .is_err());
+        app.confirm_process_stopped("default", claim, &app.changes.session_id)
+            .unwrap();
+        assert!(app
+            .confirm_process_stopped("default", claim, &app.changes.session_id)
+            .is_err());
+        let snapshot = serde_json::to_value(app.inspect_lab_resources("default").unwrap()).unwrap();
+        assert!(snapshot["resources"].get("recovery").is_none());
+        close_profile(app, &directory).await;
     }
 }

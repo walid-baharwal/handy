@@ -1129,9 +1129,17 @@ impl RuntimeManager {
             &settings.command,
             settings.cwd.clone(),
         );
+        let generation = Uuid::new_v4();
+        if let Some(records) = self.lab_records.get() {
+            records.begin_process(key, generation).map_err(|_| {
+                "PROCESS_CHECKPOINT_FAILED: check pending process reviews and profile storage"
+                    .to_owned()
+            })?;
+        }
         let mut child = match process.spawn() {
             Ok(child) => child,
             Err(error) => {
+                self.finish_process_intent(key, generation);
                 self.set_status(&mut state, key, None, ProcessStatus::Failed, None);
                 self.push_log(
                     key,
@@ -1145,7 +1153,6 @@ impl RuntimeManager {
         let pid = child
             .id()
             .ok_or_else(|| "The process started without a process id".to_string())?;
-        let generation = Uuid::new_v4();
         let launch = Arc::new(LaunchRecord {
             generation,
             isolated_root,
@@ -1261,6 +1268,21 @@ impl RuntimeManager {
         Ok(StartDisposition::Managed)
     }
 
+    fn finish_process_intent(&self, key: &InstanceKey, generation: Uuid) {
+        if self
+            .lab_records
+            .get()
+            .is_some_and(|records| records.end_process(key, &generation.to_string()).is_err())
+        {
+            self.push_log(
+                key,
+                Some(generation),
+                LogStream::System,
+                "Could not clear the process checkpoint. Review the service on reopen.".into(),
+            );
+        }
+    }
+
     fn child_exited(
         &self,
         key: &InstanceKey,
@@ -1297,6 +1319,7 @@ impl RuntimeManager {
             }
         }
         if !state.cleanup.contains_key(key) && !stopping {
+            self.finish_process_intent(key, generation);
             state.launches.remove(key);
         }
         let status = if stopping && state.cleanup.contains_key(key) {
@@ -1550,7 +1573,9 @@ impl RuntimeManager {
             return Err(format!("STOP_FAILED: {error}"));
         }
         state.cleanup.remove(key);
-        state.launches.remove(key);
+        if let Some(launch) = state.launches.remove(key) {
+            self.finish_process_intent(key, launch.generation);
+        }
         self.set_status(&mut state, key, generation, ProcessStatus::Stopped, None);
         if cleanup.is_some() {
             self.push_log(

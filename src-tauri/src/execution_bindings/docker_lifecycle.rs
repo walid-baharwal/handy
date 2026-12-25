@@ -400,7 +400,7 @@ impl<'a> DockerLifecycle<'a> {
         generation: &str,
         image: PreparedImage,
     ) -> Result<ContainerClaim, LaunchFailure> {
-        self.launch_with_inputs(instance, generation, image, None, false)
+        self.launch_with_inputs(instance, generation, image, None, false, |_| true)
             .await
             .map(|(claim, _)| claim)
     }
@@ -411,7 +411,7 @@ impl<'a> DockerLifecycle<'a> {
         generation: &str,
         image: PreparedImage,
     ) -> Result<(ContainerClaim, DockerObservation), LaunchFailure> {
-        self.launch_with_inputs(instance, generation, image, None, true)
+        self.launch_with_inputs(instance, generation, image, None, true, |_| true)
             .await
     }
 
@@ -422,6 +422,7 @@ impl<'a> DockerLifecycle<'a> {
         image: PreparedImage,
         inputs: Option<&ResolvedLocalInputs>,
         allow_exit: bool,
+        checkpoint: impl FnOnce(&ContainerClaim) -> bool,
     ) -> Result<(ContainerClaim, DockerObservation), LaunchFailure> {
         if !valid_launch_key(instance, generation) {
             return Err(LaunchFailure::Safe(LifecycleError::InvalidIdentity));
@@ -605,6 +606,15 @@ impl<'a> DockerLifecycle<'a> {
             used_transient_inputs: inputs.is_some(),
             mount_digest: mount_digest(&mounts.expected),
         };
+        // Do not yield between parsing the acknowledgement and saving its
+        // immutable identity. An interrupted inspection is reviewable on reopen.
+        if !checkpoint(&claim) {
+            return Err(unconfirmed(
+                LifecycleError::IdentityMismatch,
+                generation,
+                Some(claim),
+            ));
+        }
         let inspected = match self.inspect_claim(&claim).await {
             Ok(inspected) => inspected,
             Err(error) => return Err(unconfirmed(error, generation, Some(claim))),

@@ -9,7 +9,7 @@ use crate::execution_bindings::docker_lifecycle::{
 };
 use crate::execution_bindings::docker_network::NetworkIdentity;
 use crate::execution_bindings::docker_settings::DockerSettingsError;
-use crate::lab_isolation::lab_records::{LabError, LabRecords, DEFAULT_LAB};
+use crate::lab_isolation::lab_records::{LabError, LabRecords};
 use crate::lab_isolation::lab_resources::{
     begin_creation, finish_creation, retain_mounts_unverified, retain_unconfirmed_creation,
     ExactResource, ResourceKind, ResourceLifetime, ResourceRecord, ResourceState,
@@ -61,7 +61,6 @@ pub(super) struct ContainerRuntime {
     authority: Authority,
     verified: bool,
     manifest_resource: Option<String>,
-    untracked_default_daemon: Option<String>,
     relay: Option<Arc<LoopbackRelay>>,
     #[cfg(test)]
     fixture_observation_paused: bool,
@@ -413,9 +412,8 @@ impl RuntimeManager {
                 return Err("LOCAL_GATEWAY_PORT_UNAVAILABLE: the approved loopback port could not be reclaimed".into());
             }
         }
-        let uses_private_inputs = resolved_inputs.is_some();
-        let mut manifest = match self
-            .begin_docker_resource(key, &docker, &prepared, generation, uses_private_inputs)
+        let manifest = match self
+            .begin_docker_resource(key, &docker, &prepared, generation)
             .await
         {
             Ok(record) => record,
@@ -430,29 +428,6 @@ impl RuntimeManager {
                 return Err(error);
             }
         };
-        // Ordinary Default-lab launches did not create a manifest row. Keep
-        // that behavior, but establish the daemon identity needed to checkpoint
-        // any acknowledged instance that cannot be safely removed.
-        let untracked_default_daemon = if manifest.is_none()
-            && key.lab_id() == DEFAULT_LAB
-            && self.lab_records.get().is_some()
-        {
-            match docker.daemon_id().await {
-                Ok(daemon) => Some(daemon),
-                Err(_) => {
-                    self.set_status(
-                        &mut self.state.lock().unwrap(),
-                        key,
-                        None,
-                        ProcessStatus::Failed,
-                        None,
-                    );
-                    return Err("DOCKER_IDENTITY_UNVERIFIED: the local Docker daemon has no verified identity".into());
-                }
-            }
-        } else {
-            None
-        };
         if let Some(lease) = gateway_lease.as_ref().filter(|_| !prepared.is_host_relay()) {
             lease.handoff();
         }
@@ -463,30 +438,33 @@ impl RuntimeManager {
                 prepared.clone(),
                 resolved_inputs.as_deref(),
                 one_shot,
+                |claim| {
+                    let Some((daemon, pending)) = &manifest else {
+                        return true;
+                    };
+                    let Some(records) = self.lab_records.get() else {
+                        return false;
+                    };
+                    let exact = exact_docker_resource(
+                        key,
+                        pending,
+                        claim.runtime_id(),
+                        claim.durable_identity(daemon.clone()),
+                    );
+                    retry_manifest(records, key.lab_id(), |revision| {
+                        retain_unconfirmed_creation(
+                            records,
+                            key.lab_id(),
+                            revision,
+                            &pending.id,
+                            Some(exact.clone()),
+                        )
+                    })
+                    .is_ok()
+                },
             )
             .await
             .map(|(claim, observation)| (Arc::new(claim), observation));
-        if let (
-            Some(daemon),
-            Some(records),
-            Err(LaunchFailure::Unconfirmed {
-                pending: Some(_), ..
-            }),
-        ) = (
-            untracked_default_daemon.as_ref(),
-            self.lab_records.get(),
-            &launch,
-        ) {
-            match record_docker_creation(records, key, &prepared, generation) {
-                Ok(resource) => manifest = Some((daemon.clone(), resource)),
-                Err(_) => self.push_log(
-                    key,
-                    Some(generation),
-                    LogStream::System,
-                    "The exact pending Docker container is retained, but its resource checkpoint could not be recorded".into(),
-                ),
-            }
-        }
         let manifest_resource = manifest.as_ref().map(|(_, pending)| pending.id.clone());
         let mut durable = true;
         if let Some((daemon_id, pending)) = manifest {
@@ -536,8 +514,6 @@ impl RuntimeManager {
                 }
             };
         }
-        let untracked_default_daemon =
-            untracked_default_daemon.filter(|_| manifest_resource.is_none());
         let mut relay = None;
         let mut relay_cleanup_pending = false;
         if let Ok((claim, observation)) = &launch {
@@ -611,7 +587,6 @@ impl RuntimeManager {
                         authority: Authority::Verified(claim),
                         verified: !relay_cleanup_pending,
                         manifest_resource: manifest_resource.clone(),
-                        untracked_default_daemon,
                         relay,
                         #[cfg(test)]
                         fixture_observation_paused: false,
@@ -689,7 +664,6 @@ impl RuntimeManager {
                         authority,
                         verified: false,
                         manifest_resource,
-                        untracked_default_daemon,
                         relay: None,
                         #[cfg(test)]
                         fixture_observation_paused: false,
@@ -720,14 +694,8 @@ impl RuntimeManager {
         docker: &LocalDockerImages,
         prepared: &PreparedImage,
         generation: Uuid,
-        uses_private_inputs: bool,
     ) -> Result<Option<(String, ResourceRecord)>, String> {
-        let Some(records) = self.lab_records.get().filter(|_| {
-            key.lab_id() != DEFAULT_LAB
-                || prepared.network_identity().is_some()
-                || uses_private_inputs
-                || !prepared.local_settings().volumes.is_empty()
-        }) else {
+        let Some(records) = self.lab_records.get() else {
             return Ok(None);
         };
         match records.inspect(key.lab_id()) {
@@ -790,25 +758,27 @@ impl RuntimeManager {
                 return Err("DOCKER_CLEANUP_UNCONFIRMED: Docker did not provide a container ID; inspect the local engine".into());
             }
         };
-        let retained_resource = if matches!(
+        if matches!(
             stopped,
             Err(LifecycleError::LocalSettings(
                 DockerSettingsError::UnapprovedMountsRetained
             ))
-        ) && container.manifest_resource.is_none()
-        {
-            self.checkpoint_retained_default_mounts(key, &container)
-                .await
-        } else {
-            None
-        };
+        ) {
+            if let (Some(resource), Some(records)) =
+                (&container.manifest_resource, self.lab_records.get())
+            {
+                if retry_manifest(records, key.lab_id(), |revision| {
+                    retain_mounts_unverified(records, key.lab_id(), revision, resource)
+                })
+                .is_err()
+                {
+                    self.push_log(key,Some(container.generation),LogStream::System,
+                        "The exact Docker container was retained, but the mount warning could not be recorded".into());
+                }
+            }
+        }
         let mut state = self.state.lock().unwrap();
         if let Err(error) = stopped {
-            if let (Some(resource), Some(current)) =
-                (retained_resource, state.containers.get_mut(key))
-            {
-                current.manifest_resource = Some(resource);
-            }
             self.set_status(
                 &mut state,
                 key,
@@ -850,58 +820,6 @@ impl RuntimeManager {
         );
         Ok(true)
     }
-    async fn checkpoint_retained_default_mounts(
-        &self,
-        key: &InstanceKey,
-        container: &ContainerRuntime,
-    ) -> Option<String> {
-        let daemon = container.untracked_default_daemon.as_ref()?;
-        let records = self.lab_records.get()?;
-        let (id, identity) = match &container.authority {
-            Authority::Verified(claim) => {
-                (claim.runtime_id(), claim.durable_identity(daemon.clone()))
-            }
-            Authority::Pending(claim) => {
-                (claim.runtime_id(), claim.durable_identity(daemon.clone()))
-            }
-            Authority::Unconfirmed => return None,
-        };
-        let retained = async {
-            if container.settings.docker.daemon_id().await.as_deref() != Ok(daemon.as_str()) {
-                return None;
-            }
-            let resource = record_docker_creation(
-                records,
-                key,
-                &container.settings.prepared,
-                container.generation,
-            )
-            .ok()?;
-            let exact = exact_docker_resource(key, &resource, id, identity);
-            retry_manifest(records, key.lab_id(), |revision| {
-                retain_mounts_unverified(
-                    records,
-                    key.lab_id(),
-                    revision,
-                    &resource.id,
-                    exact.clone(),
-                )
-            })
-            .ok()?;
-            Some(resource.id)
-        }
-        .await;
-        if retained.is_none() {
-            self.push_log(
-                key,
-                Some(container.generation),
-                LogStream::System,
-                "The exact Docker container and its unapproved mounts were retained, but its resource checkpoint could not be confirmed".into(),
-            );
-        }
-        retained
-    }
-
     fn publish_container_logs(
         &self,
         key: &InstanceKey,
@@ -969,7 +887,7 @@ fn record_docker_creation(
             kind,
             ResourceLifetime::Disposable,
             &generation.to_string(),
-            None,
+            Some(&crate::lab_isolation::lab_resources::container_slot(key)),
         )
     })
 }
