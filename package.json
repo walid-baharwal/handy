@@ -11,6 +11,7 @@
     "bundle:deb": "pnpm tauri build --bundles deb",
     "bundle:rpm": "pnpm tauri build --bundles rpm",
     "test": "node scripts/test-native.mjs",
+    "test:browser": "node scripts/test-browser.mjs",
     "test:frontend": "node --experimental-strip-types --test tests/runtime.test.ts",
     "test:core": "cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --features core --locked",
     "format": "biome format --write . && cargo fmt --manifest-path src-tauri/Cargo.toml",
@@ -28,6 +29,7 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.0",
+    "playwright": "1.58.2",
     "typescript": "^5.7.0",
     "vite": "^6.0.0"
   },
