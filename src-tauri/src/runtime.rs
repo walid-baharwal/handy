@@ -168,18 +168,19 @@ impl Invocation {
             }
             None
         }
-        let script = match self {
-            Self::Shell(script) => script.clone(),
-            Self::Program(program) => format!("{} {}", program.executable, program.args.join(" ")),
+        let parts: Vec<_> = match self {
+            Self::Shell(script) => script
+                .split(|c: char| c.is_whitespace() || ";&|".contains(c))
+                .filter(|part| !part.is_empty())
+                .map(|part| part.trim_matches(['\'', '"']).to_ascii_lowercase())
+                .collect(),
+            Self::Program(program) => std::iter::once(&program.executable)
+                .chain(&program.args)
+                .map(|part| part.to_ascii_lowercase())
+                .collect(),
         };
-        let lower = script.to_ascii_lowercase();
-        let parts: Vec<_> = lower
-            .split(|c: char| c.is_whitespace() || ";&|".contains(c))
-            .filter(|part| !part.is_empty())
-            .map(|part| part.trim_matches(['\'', '"']))
-            .collect();
         parts.iter().enumerate().any(|(index, word)| {
-            let mut args = parts[index + 1..].iter().copied();
+            let mut args = parts[index + 1..].iter().map(String::as_str);
             let name = word
                 .rsplit(['/', '\\'])
                 .next()
@@ -1346,6 +1347,13 @@ impl RuntimeManager {
                 .cloned();
             let settings =
                 LaunchSettings::from_definition(command, project, &self.environment, definition)?;
+            if settings
+                .stop_script
+                .as_ref()
+                .is_some_and(Invocation::compose_down)
+            {
+                return Err("COMPOSE_SCOPE_REQUIRED: use a scoped stop".into());
+            }
             let Some(probe) = settings.status_script.as_ref() else {
                 return Err("STATUS_UNAVAILABLE: external stop requires a status command".into());
             };
@@ -1369,13 +1377,6 @@ impl RuntimeManager {
     }
 
     async fn release_key(
-            if settings
-                .stop_script
-                .as_ref()
-                .is_some_and(Invocation::compose_down)
-            {
-                return Err("COMPOSE_SCOPE_REQUIRED: use a scoped stop".into());
-            }
         &self,
         key: &InstanceKey,
         desktop: Option<LaunchSettings>,
@@ -2100,6 +2101,32 @@ fn now() -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn compose_down_is_a_subcommand_not_a_service_or_path() {
+        assert!(Invocation::Program(Program {
+            executable: "docker".into(),
+            args: ["compose", "-f", "/tmp/with space/compose.yaml", "down"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        })
+        .compose_down());
+        for script in [
+            "docker compose -f /tmp/down/compose.yaml stop api",
+            "docker compose stop down",
+            "docker compose -p down stop api",
+        ] {
+            assert!(!Invocation::Shell(script.into()).compose_down(), "{script}");
+        }
+        for script in [
+            "docker --context local compose down",
+            "docker compose -p test -f compose.yml down -v",
+            "/usr/bin/docker-compose down",
+        ] {
+            assert!(Invocation::Shell(script.into()).compose_down(), "{script}");
+        }
+    }
+
     #[cfg(unix)]
     fn long_running() -> &'static str {
         "sleep 30"
@@ -2123,24 +2150,6 @@ mod tests {
     #[cfg(unix)]
     fn create_marker(path: &std::path::Path) -> String {
         format!("touch '{}'", path.display())
-    }
-
-    #[test]
-    fn compose_down_is_a_subcommand_not_a_service_or_path() {
-        for script in [
-            "docker compose -f /tmp/down/compose.yaml stop api",
-            "docker compose stop down",
-            "docker compose -p down stop api",
-        ] {
-            assert!(!Invocation::Shell(script.into()).compose_down(), "{script}");
-        }
-        for script in [
-            "docker --context local compose down",
-            "docker compose -p test -f compose.yml down -v",
-            "/usr/bin/docker-compose down",
-        ] {
-            assert!(Invocation::Shell(script.into()).compose_down(), "{script}");
-        }
     }
 
     #[cfg(windows)]
