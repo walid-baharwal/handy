@@ -301,6 +301,7 @@ async function check() {
       {
         action: "confirm_process_stopped",
         resourceId: "resource-8-" + "a".repeat(90),
+        expectedManifestRevision: 2,
         labId: "default",
         expectedSessionId: "fixture-shell",
       },

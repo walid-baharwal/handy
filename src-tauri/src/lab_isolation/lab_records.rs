@@ -377,9 +377,34 @@ impl LabRecords {
         key: &crate::instance::InstanceKey,
         generation: &str,
     ) -> Result<(), LabError> {
+        self.end_process_reviewed(key, generation, None)
+    }
+
+    pub(crate) fn end_process_reviewed(
+        &self,
+        key: &crate::instance::InstanceKey,
+        generation: &str,
+        revision: Option<u64>,
+    ) -> Result<(), LabError> {
         let mut state = self.state.lock().unwrap();
         self.reconcile(&mut state)?;
         let mut next = state.document.clone();
+        if let Some(expected) = revision {
+            if next
+                .manifests
+                .get(key.lab_id())
+                .map(|manifest| manifest.revision)
+                != Some(expected)
+                || next
+                    .process_intents
+                    .get(key.lab_id())
+                    .and_then(|rows| rows.get(key.command_id()))
+                    .map(String::as_str)
+                    != Some(generation)
+            {
+                return Err(LabError::ManifestConflict);
+            }
+        }
         let Some(rows) = next.process_intents.get_mut(key.lab_id()) else {
             return Ok(());
         };

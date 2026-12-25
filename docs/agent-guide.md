@@ -115,7 +115,7 @@ The optional lab resource summary reports recorded local state, not live-verifie
 
 The optional `resources.recovery[]` entries describe startup checks for interrupted Docker runs with `serviceId` when known, `observation` and `nextStep`. For `RECOVERY_REQUIRED`, open **Run environments → Inspect resources** and preview cleanup. Handy does not automatically adopt or remove interrupted resources.
 
-Interrupted local processes appear as `processUnknown`. CLI inspection is read-only. Independently verify that the named process has stopped before selecting **I verified … has stopped** and **Clear process review** in the desktop app.
+Interrupted local processes appear as `processUnknown`. Independently verify that the named process has stopped before selecting **I verified … has stopped** and **Clear process review** in the desktop app. With Full agent control, use the [confirmed recovery actions](agent-control.md#review-interrupted-runs). Ordinary automation can inspect these records only.
 
 For an external service reporting `unknown` with `checkStatus`, follow [Existing Compose service](agent-control.md#manage-a-pre-existing-compose-service) to verify the exact service before starting it.
 

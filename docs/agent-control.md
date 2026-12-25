@@ -137,3 +137,17 @@ When the owner provides the exact new executable and arguments for a legacy serv
 The action list is authoritative for the running build. Native file pickers, window and tray presentation, enabling automation, rotating credentials, and changing permission settings remain desktop operations. A control request cannot select an arbitrary Tauri command or turn off cleanup checks.
 
 Use `preview_portable_export` or `snapshot_lab` to obtain data for a client-side file. Send portable bundle content to `preview_portable_import` and a snapshot object to `preview_lab_restore`. The native open and save dialogs are separate from those operations. Use the typed `handy resources` commands or `handy_resources_*` tools for status, usage, planning, storage, or policy work.
+
+## Review interrupted runs
+
+Read `handy labs inspect --lab LAB_ID --resources --json` or call `handy_lab_inspect` with `resources: true`. Look for `resources.recovery[]`. Ordinary automation can inspect these records. Clearing a review requires Full agent control, the user's authorization and explicit confirmation.
+
+For a `processUnknown` record, independently verify that the named local service and its children have stopped. Never rely on a PID alone. Use the exact lab, generation (`resourceId`), current session and `resources.manifestRevision` from the reviewed inspection. The following action clears the review without stopping or relaunching anything.
+
+```sh
+handy control confirm_process_stopped --stdin --confirm --json <<'JSON'
+{"labId":"LAB_ID","resourceId":"GENERATION_UUID","expectedSessionId":"SESSION_UUID","expectedManifestRevision":1}
+JSON
+```
+
+For Docker, call `preview_lab_cleanup` with `includeDurableData: false` inside the request. Review **all** returned targets in that lab before using `apply_lab_cleanup` with the matching preview ID, session and explicit confirmation. Inspect again after applying. Unknown identities and changed ownership remain protected. Never infer ownership from the container name or an image tag.

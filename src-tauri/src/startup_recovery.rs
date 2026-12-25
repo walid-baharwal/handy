@@ -247,12 +247,12 @@ impl HandyApplication {
 impl HandyApplication {
     // Acknowledges an operator's independent verification. Never send a signal
     // or execute a stop command based on stale process data.
-    #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn confirm_process_stopped(
         &self,
         lab_id: &str,
         resource_id: &str,
         session: &str,
+        revision: u64,
     ) -> Result<(), AppError> {
         if self.changes.session_id != session {
             return Err(AppError::new(
@@ -272,7 +272,11 @@ impl HandyApplication {
                 AppError::new("STALE_REVIEW", "This process review is no longer current.")
             })?;
         data.lab_records
-            .end_process(&InstanceKey::new(lab_id, &service), resource_id)
+            .end_process_reviewed(
+                &InstanceKey::new(lab_id, &service),
+                resource_id,
+                Some(revision),
+            )
             .map_err(lab_error)?;
         if let Some(rows) = data.recovery.labs.get_mut(lab_id) {
             rows.remove(resource_id);

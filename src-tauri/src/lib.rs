@@ -858,11 +858,15 @@ mod desktop {
         lab_id: String,
         resource_id: String,
         expected_session_id: String,
+        expected_manifest_revision: u64,
         state: State<'_, AppState>,
     ) -> Result<(), AppError> {
-        state
-            .core
-            .confirm_process_stopped(&lab_id, &resource_id, &expected_session_id)
+        state.core.confirm_process_stopped(
+            &lab_id,
+            &resource_id,
+            &expected_session_id,
+            expected_manifest_revision,
+        )
     }
 
     #[tauri::command]

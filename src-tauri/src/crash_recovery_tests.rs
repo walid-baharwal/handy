@@ -326,16 +326,100 @@ async fn interrupted_host_process_requires_scoped_review_and_never_reuses_pid() 
             continue;
         }
         let claim = review["resourceId"].as_str().unwrap();
+        let revision = snapshot["resources"]["manifestRevision"].as_u64().unwrap();
         assert!(app
-            .confirm_process_stopped("default", claim, "expired-session")
+            .confirm_process_stopped("default", claim, "expired-session", revision)
             .is_err());
-        app.confirm_process_stopped("default", claim, &app.changes.session_id)
+        app.confirm_process_stopped("default", claim, &app.changes.session_id, revision)
             .unwrap();
         assert!(app
-            .confirm_process_stopped("default", claim, &app.changes.session_id)
+            .confirm_process_stopped("default", claim, &app.changes.session_id, revision)
             .is_err());
         let snapshot = serde_json::to_value(app.inspect_lab_resources("default").unwrap()).unwrap();
         assert!(snapshot["resources"].get("recovery").is_none());
         close_profile(app, &directory).await;
     }
+}
+
+#[tokio::test]
+async fn recovery_control_requires_full_access_and_reviewed_scope() {
+    use serde_json::json;
+    let (directory, _) = crash("process").await;
+    let app = HandyApplication::open(directory.clone()).unwrap();
+    let (endpoint, client) = super::super::automation(app.clone(), &directory).await;
+    let invoke = |action: &str, input: serde_json::Value, confirm: bool| {
+        super::super::tool(
+            &client,
+            "handy_control",
+            json!({"action":action,"input":input,"confirm":confirm}),
+        )
+    };
+    let inspect = serde_json::to_value(app.inspect_lab_resources("default").unwrap()).unwrap();
+    let input = json!({"labId":"default","expectedSessionId":app.changes.session_id,
+        "resourceId":inspect["resources"]["recovery"][0]["resourceId"],
+        "expectedManifestRevision":inspect["resources"]["manifestRevision"]});
+    let action = "confirm_process_stopped";
+    let (_, denied) = invoke(action, input.clone(), true).await;
+    assert_eq!(denied["error"]["code"], "FULL_AGENT_CONTROL_DISABLED");
+    endpoint.set_full_agent_control(true).unwrap();
+    let (_, unconfirmed) = invoke(action, input.clone(), false).await;
+    assert_eq!(
+        unconfirmed["error"]["code"],
+        "CONTROL_CONFIRMATION_REQUIRED"
+    );
+    let mut stale = input.clone();
+    stale["expectedManifestRevision"] = json!(0);
+    assert!(invoke(action, stale, true).await.0);
+    let mut wrong = input.clone();
+    wrong["resourceId"] = json!("1234");
+    assert!(invoke(action, wrong, true).await.0);
+    let (failed, result) = invoke(action, input.clone(), true).await;
+    assert!(!failed, "{result}");
+    assert!(invoke(action, input, true).await.0);
+    client.cancel().await.unwrap();
+    drop(endpoint);
+    close_profile(app, &directory).await;
+}
+
+#[tokio::test]
+async fn agent_recovery_cleanup_rechecks_docker_and_needs_confirmation() {
+    use serde_json::json;
+    let (directory, docker) = crash("ack").await;
+    let app = HandyApplication::open(directory.clone()).unwrap();
+    let (endpoint, client) = super::super::automation(app.clone(), &directory).await;
+    let invoke = |action: &str, request: serde_json::Value, confirm: bool| {
+        super::super::tool(
+            &client,
+            "handy_control",
+            json!({"action":action,"input":{"request":request},"confirm":confirm}),
+        )
+    };
+    let request = json!({"labId":"default","expectedSessionId":app.changes.session_id,"includeDurableData":false});
+    let (_, denied) = invoke("preview_lab_cleanup", request.clone(), false).await;
+    assert_eq!(denied["error"]["code"], "FULL_AGENT_CONTROL_DISABLED");
+    endpoint.set_full_agent_control(true).unwrap();
+    let (failed, result) = invoke("preview_lab_cleanup", request, false).await;
+    assert!(!failed, "{result}");
+    assert_eq!(result["data"]["targets"].as_array().unwrap().len(), 1);
+    let apply = json!({"labId":"default","expectedSessionId":app.changes.session_id,"previewId":result["data"]["previewId"],"durableDataConfirmed":false});
+    let (_, denied) = invoke("apply_lab_cleanup", apply.clone(), false).await;
+    assert_eq!(denied["error"]["code"], "CONTROL_CONFIRMATION_REQUIRED");
+    assert!(!docker
+        .calls()
+        .iter()
+        .any(|args| args[0] == "container" && args[1] == "rm"));
+    let (failed, result) = invoke("apply_lab_cleanup", apply, true).await;
+    assert!(!failed, "{result}");
+    assert_eq!(result["data"]["outcomes"][0][1]["state"], "removed");
+    assert_eq!(
+        docker
+            .calls()
+            .iter()
+            .filter(|args| args[0] == "container" && args[1] == "rm")
+            .count(),
+        1
+    );
+    client.cancel().await.unwrap();
+    drop(endpoint);
+    close_profile(app, &directory).await;
 }

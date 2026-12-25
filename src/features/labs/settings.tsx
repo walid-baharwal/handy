@@ -365,6 +365,7 @@ export function LabSettings({
                     labId,
                     resourceId,
                     expectedSessionId: sessionId,
+                    expectedManifestRevision: detail.manifest.revision,
                   });
                   setDetail(await invoke<LabDetail>("inspect_lab", { labId }));
                   setStatus("Process review cleared. No command was run.");
