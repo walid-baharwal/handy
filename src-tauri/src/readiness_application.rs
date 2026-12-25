@@ -43,6 +43,7 @@ pub struct PlannedAcquisition {
 pub enum AcquisitionAction {
     Launch,
     CheckExisting,
+    CheckStatus,
     WaitForAdmission,
     ObserveRemote,
     CleanupRequired,
@@ -162,6 +163,8 @@ impl HandyApplication {
                 let node = &graph.nodes[&entry.command_id];
                 let action = if node.kind == NodeKind::Remote {
                     AcquisitionAction::ObserveRemote
+                } else if entry.status_unknown {
+                    AcquisitionAction::CheckStatus
                 } else if entry.cleanup_pending
                     && entry.status == ProcessStatus::Failed
                     && !node.policy.one_shot

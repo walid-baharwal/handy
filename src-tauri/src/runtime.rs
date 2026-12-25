@@ -140,18 +140,55 @@ enum Invocation {
 
 impl Invocation {
     fn compose_down(&self) -> bool {
+        // Recognize direct Compose commands, including common global options.
+        // Shell scripts and aliases still require review by the owner.
+        fn subcommand<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<&'a str> {
+            while let Some(word) = words.next() {
+                match word {
+                    "-f"
+                    | "--file"
+                    | "-p"
+                    | "--project-name"
+                    | "--project-directory"
+                    | "--context"
+                    | "-c"
+                    | "-h"
+                    | "--host"
+                    | "--config"
+                    | "--profile"
+                    | "--env-file"
+                    | "--ansi"
+                    | "--progress"
+                    | "--parallel" => {
+                        words.next();
+                    }
+                    option if option.starts_with('-') => {}
+                    command => return Some(command),
+                }
+            }
+            None
+        }
         let script = match self {
             Self::Shell(script) => script.clone(),
             Self::Program(program) => format!("{} {}", program.executable, program.args.join(" ")),
         };
         let lower = script.to_ascii_lowercase();
         let parts: Vec<_> = lower
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .split(|c: char| c.is_whitespace() || ";&|".contains(c))
             .filter(|part| !part.is_empty())
+            .map(|part| part.trim_matches(['\'', '"']))
             .collect();
-        parts.contains(&"down")
-            && (parts.contains(&"docker-compose")
-                || parts.windows(2).any(|pair| pair == ["docker", "compose"]))
+        parts.iter().enumerate().any(|(index, word)| {
+            let mut args = parts[index + 1..].iter().copied();
+            let name = word
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches(".exe");
+            let compose = name == "docker-compose"
+                || (name == "docker" && subcommand(&mut args) == Some("compose"));
+            compose && subcommand(&mut args) == Some("down")
+        })
     }
 }
 
@@ -189,7 +226,7 @@ impl LaunchSettings {
         environment: &Arc<Environment>,
         definition: Option<RuntimeDefinition>,
     ) -> Result<Self, String> {
-        let settings = match definition {
+        match definition {
             None | Some(RuntimeDefinition::Legacy) => {
                 Ok(Self::resolve(command, project, environment))
             }
@@ -221,20 +258,7 @@ impl LaunchSettings {
                 worktree: None,
                 one_shot: false,
             }),
-        }?;
-        // Block known project-wide cleanup forms. Trusted user scripts remain responsible
-        // for verifying their own exact external target.
-        if settings
-            .stop_script
-            .as_ref()
-            .is_some_and(Invocation::compose_down)
-        {
-            return Err(
-                "COMPOSE_SCOPE_REQUIRED: replace project-wide down with a scoped service command"
-                    .into(),
-            );
         }
-        Ok(settings)
     }
 
     pub(crate) fn with_lab_resources(
@@ -1017,6 +1041,18 @@ impl RuntimeManager {
         revision: u64,
         observe_existing: bool,
     ) -> Result<StartDisposition, String> {
+        // Block known project-wide cleanup forms. Trusted user scripts remain responsible
+        // for verifying their own exact external target.
+        if settings
+            .stop_script
+            .as_ref()
+            .is_some_and(Invocation::compose_down)
+        {
+            return Err(
+                "COMPOSE_SCOPE_REQUIRED: replace project-wide down with a scoped service command"
+                    .into(),
+            );
+        }
         let mut state = self.state.lock().unwrap();
         if observe_existing && state.status_warnings.contains(key) {
             return Err("STATUS_UNAVAILABLE: check service status before starting".into());
@@ -1333,6 +1369,13 @@ impl RuntimeManager {
     }
 
     async fn release_key(
+            if settings
+                .stop_script
+                .as_ref()
+                .is_some_and(Invocation::compose_down)
+            {
+                return Err("COMPOSE_SCOPE_REQUIRED: use a scoped stop".into());
+            }
         &self,
         key: &InstanceKey,
         desktop: Option<LaunchSettings>,
@@ -2080,6 +2123,24 @@ mod tests {
     #[cfg(unix)]
     fn create_marker(path: &std::path::Path) -> String {
         format!("touch '{}'", path.display())
+    }
+
+    #[test]
+    fn compose_down_is_a_subcommand_not_a_service_or_path() {
+        for script in [
+            "docker compose -f /tmp/down/compose.yaml stop api",
+            "docker compose stop down",
+            "docker compose -p down stop api",
+        ] {
+            assert!(!Invocation::Shell(script.into()).compose_down(), "{script}");
+        }
+        for script in [
+            "docker --context local compose down",
+            "docker compose -p test -f compose.yml down -v",
+            "/usr/bin/docker-compose down",
+        ] {
+            assert!(Invocation::Shell(script.into()).compose_down(), "{script}");
+        }
     }
 
     #[cfg(windows)]
