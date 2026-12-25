@@ -85,6 +85,19 @@ async function check() {
       assert.ok(filterBounds.x >= searchBounds.x + searchBounds.width, "Filters stay beside search at supported widths");
       const main = page.locator("main");
       assert.ok(await main.evaluate((el) => el.scrollWidth === el.clientWidth));
+      for (const [name, caption] of [["Stack", "All stacks"], ["Health", "Any health"], ["Ownership", "All owners"]]) {
+        const label = await page.getByRole("combobox", { name }).evaluate((select) => {
+          const css = getComputedStyle(select);
+          const measure = document.createElement("canvas").getContext("2d");
+          measure.font = `${css.fontWeight} ${css.fontSize} ${css.fontFamily}`;
+          const text = select.selectedOptions[0].text;
+          const available = select.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight);
+          return { text, available, required: Math.ceil(measure.measureText(text).width) };
+        });
+        assert.equal(label.text, caption);
+        assert.ok(label.available >= label.required + 4,
+          `${width}px ${caption}: ${label.available}px for ${label.required}px of text beside the chevron`);
+      }
       }
       if (screenshots) await page.screenshot({ path: join(screenshots, `workspace-layout-${width}.png`) });
       await search.fill("xyz has no matching service");
