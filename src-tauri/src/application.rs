@@ -1927,6 +1927,22 @@ impl HandyApplication {
         let current_generation = self.runtime.entry_instance(instance).generation_id;
         {
             let data = self.data.lock().unwrap();
+            // A target with no activation still requires execution approval, even
+            // when an ordinary release will not invoke external cleanup.
+            if operation.activation_id.is_none()
+                && current_generation.is_none()
+                && data
+                    .definitions
+                    .local
+                    .execution
+                    .get(&command.id)
+                    .is_some_and(|record| {
+                        !record.approved()
+                            && !matches!(record.execution, LocalExecution::Unresolved)
+                    })
+            {
+                return Err("EXECUTION_UNAPPROVED: review the service in Handy".into());
+            }
             if operation
                 .original_intent
                 .as_ref()
