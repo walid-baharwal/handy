@@ -43,10 +43,30 @@ impl Recovery {
             return Ok(());
         }
         let manifest = records.manifest(lab_id).map_err(lab_error)?;
-        if self
-            .pending(&manifest)
-            .any(|row| row.service_id.as_ref().is_none_or(|id| ids.contains(id)))
-        {
+        if self.pending(&manifest).any(|row| {
+            if let Some(id) = &row.service_id {
+                return ids.contains(id);
+            }
+            // A deleted service can no longer be resolved against the startup
+            // catalog. Its slot still identifies the same service if restored.
+            // Legacy or malformed records without a scoped slot stay protected.
+            let slot = manifest
+                .resources
+                .get(&row.resource_id)
+                .and_then(|resource| resource.logical_slot.as_deref())
+                .filter(|slot| {
+                    slot.strip_prefix("container-").is_some_and(|digest| {
+                        digest.len() == 64
+                            && digest
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    })
+                });
+            slot.is_none_or(|slot| {
+                ids.iter()
+                    .any(|id| container_slot(&InstanceKey::new(lab_id, id)) == slot)
+            })
+        }) {
             return Err(AppError::new(
                 "RECOVERY_REQUIRED",
                 "An earlier run needs review. Open Run environments → Inspect resources or use handy labs inspect --lab LAB_ID --resources --json.",

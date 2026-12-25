@@ -423,3 +423,67 @@ async fn agent_recovery_cleanup_rechecks_docker_and_needs_confirmation() {
     drop(endpoint);
     close_profile(app, &directory).await;
 }
+
+#[tokio::test]
+async fn orphaned_pending_container_holds_its_slot_not_unrelated_services() {
+    use crate::instance::InstanceKey;
+    use crate::lab_isolation::lab_records::LabRecords;
+    use crate::lab_isolation::lab_resources::{
+        begin_creation, container_slot, ResourceKind, ResourceLifetime,
+    };
+
+    let (directory, app) = profile(AUTHOR_REF, AUTHOR_TOKEN);
+    let mut healthy = command("other", "healthy", "Unrelated service");
+    healthy.command = "exit 0".into();
+    app.save_project(
+        project("other", &directory),
+        vec![healthy],
+        app.snapshot().config_revision,
+    )
+    .unwrap();
+    shutdown_owner(app, &directory).await;
+
+    // The image service was deleted while an unresolved launch remained.
+    let records = LabRecords::open(&directory).unwrap();
+    let slot = container_slot(&InstanceKey::default_for(SERVICE));
+    let row = begin_creation(
+        &records,
+        "default",
+        records.manifest("default").unwrap().revision,
+        ResourceKind::DockerContainer,
+        ResourceLifetime::Disposable,
+        &Uuid::new_v4().to_string(),
+        Some(&slot),
+    )
+    .unwrap();
+    drop(records);
+    let app = HandyApplication::open(directory.clone()).unwrap();
+    let result = app
+        .submit(
+            start_request(&app, command_target("healthy")),
+            Actor::desktop(),
+        )
+        .unwrap();
+    assert_eq!(finished(&app, &result).await.state, "succeeded");
+    app.save_project(
+        project("restored", &directory),
+        vec![command("restored", SERVICE, "Restored service")],
+        app.snapshot().config_revision,
+    )
+    .unwrap();
+    assert_eq!(
+        app.submit(
+            start_request(&app, command_target(SERVICE)),
+            Actor::desktop()
+        )
+        .unwrap_err()
+        .code,
+        "RECOVERY_REQUIRED"
+    );
+    assert!(app
+        .lab_resource_manifest("default")
+        .unwrap()
+        .resources
+        .contains_key(&row.id));
+    close_profile(app, &directory).await;
+}
