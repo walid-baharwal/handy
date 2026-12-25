@@ -129,16 +129,20 @@ async fn interrupted_owner_child() {
             )
             .await
             .unwrap();
-        app.admit_image_operation(
-            ImageSwitchRequest {
-                preview_id: preview.preview_id,
-                expected_session_id: app.changes.session_id.clone(),
-                request_id: Uuid::new_v4().to_string(),
-            },
-            Actor::agent(),
-            false,
-        )
-        .unwrap();
+        std::fs::write(docker.root.join("switch-ready"), []).unwrap();
+        let switched = app
+            .admit_image_operation(
+                ImageSwitchRequest {
+                    preview_id: preview.preview_id,
+                    expected_session_id: app.changes.session_id.clone(),
+                    request_id: Uuid::new_v4().to_string(),
+                },
+                Actor::agent(),
+                false,
+            )
+            .unwrap();
+        let receipt = finished(&app, &switched).await;
+        panic!("switch completed before interruption: {:?}", receipt.results);
     } else if phase == "cleanup" {
         assert_eq!(finished(&app, &started).await.state, "succeeded");
         let _ = release(
@@ -165,14 +169,17 @@ async fn crash(phase: &str) -> (PathBuf, DockerFixture) {
         .env("HANDY_TEST_INTERRUPTED_PHASE", phase)
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !root.join("interrupt").exists() && std::time::Instant::now() < deadline {
-        assert!(child.try_wait().unwrap().is_none());
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    // The switch fixture first starts a container and prepares a preview.
+    // Begin the crash-hook deadline after this separate setup.
+    let ready = phase != "switch" || wait_for_marker(&mut child, &root.join("switch-ready")).await;
+    let interrupted = ready && wait_for_marker(&mut child, &root.join("interrupt")).await;
     child.kill().unwrap();
-    child.wait().unwrap();
-    assert!(root.join("interrupt").exists(), "missed {phase} hook");
+    let status = child.wait().unwrap();
+    assert!(
+        ready,
+        "{phase} setup did not reach an admissible preview ({status})"
+    );
+    assert!(interrupted, "missed {phase} hook ({status})");
     std::fs::remove_file(root.join("interrupt")).unwrap();
     std::fs::write(
         &executable,
@@ -180,6 +187,22 @@ async fn crash(phase: &str) -> (PathBuf, DockerFixture) {
     )
     .unwrap();
     (directory, DockerFixture { root, executable })
+}
+
+async fn wait_for_marker(child: &mut std::process::Child, marker: &Path) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !marker.exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "child exited before {}",
+            marker.file_name().unwrap().to_string_lossy()
+        );
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    true
 }
 
 #[tokio::test]
