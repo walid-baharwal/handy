@@ -22,6 +22,12 @@ import type {
 } from "./types";
 import "./resources.css";
 
+function sampleAge(timestamp?: number | null) {
+  if (!timestamp || timestamp > Date.now()) return "Sample age unknown";
+  const seconds = Math.floor((Date.now() - timestamp) / 1000);
+  return `${new Date(timestamp).toLocaleTimeString()} · ${seconds}s ago${seconds > 15 ? " · Stale" : ""}`;
+}
+
 const dimensions = {
   cpu: "CPU",
   memory: "Memory",
@@ -260,7 +266,7 @@ export function ResourcesView({
             <h2>Host availability</h2>
             {status && (
               <small>
-                Sampled {new Date(status.host.sampledAt).toLocaleTimeString()}
+                Sampled {sampleAge(status.host.sampledAt)}
                 {status.host.cpuEstimate ? " · CPU estimated" : ""}
               </small>
             )}
@@ -367,7 +373,10 @@ export function ResourcesView({
         {policy?.services.map((service) => {
           const observed = usage.find((item) => item.serviceId === service.serviceId);
           const current = observed && runtime.get(observed.instanceId);
-          const measured = current?.generationId === observed?.generationId ? observed : undefined;
+          const measured =
+            current?.generationId && current.generationId === observed?.generationId
+              ? observed
+              : undefined;
           return (
             <div className="resource-detail resource-service" key={service.serviceId}>
               <div>
@@ -400,9 +409,7 @@ export function ResourcesView({
                     {formatCpu(measured.peakCpuMillicores)}) · Memory{" "}
                     {formatBytes(measured.memoryBytes)} (peak{" "}
                     {formatBytes(measured.peakMemoryBytes)}){" "}
-                    {measured.sampledAt
-                      ? `· ${new Date(measured.sampledAt).toLocaleTimeString()}`
-                      : ""}
+                    {measured.sampledAt ? `· ${sampleAge(measured.sampledAt)}` : ""}
                     {measured.unavailableReason && ` · ${measured.unavailableReason}`}
                   </small>
                 )}

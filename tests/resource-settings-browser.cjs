@@ -400,6 +400,7 @@ async function run(mode) {
       return;
     }
     if (mode === "versions-focus") {
+      await button("More for Fixture API").click();
       await button("Versions").click();
       const dialog = page.getByRole("dialog", { name: "Service versions" });
       const preview = button("Preview switch");
@@ -514,6 +515,7 @@ async function run(mode) {
     console.log(
       "Shortage warning required consent, preserved theme and passed keyboard focus checks",
     );
+    await button("More for Fixture API").click();
     await button("Versions").click();
     await visible(page.getByText("Verified host listener · 127.0.0.1:18080"));
     await button("Preview switch").click();

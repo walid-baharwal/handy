@@ -1,5 +1,6 @@
 import type {
   Activation,
+  CompactSnapshot,
   Config,
   LogEntry,
   ProcessStatus,
@@ -12,6 +13,9 @@ export const DEFAULT_LAB_ID = "default";
 const textEncoder = new TextEncoder();
 
 export interface CommonViewProps {
+  reuseFacts?: CompactSnapshot["reuseFacts"];
+  operations?: CompactSnapshot["operations"];
+  pendingAction?: (target: TargetRef) => string | undefined;
   labId: string;
   config: Config;
   activations: Activation[];
@@ -83,11 +87,16 @@ export function canStop(
   );
 }
 
-export function aggregateStatus(statuses: Array<ProcessStatus | undefined>) {
+export function aggregateStatus(statuses: Array<ProcessStatus | "unknown" | undefined>) {
   if (statuses.length === 0 || statuses.every((status) => !status || status === "stopped")) {
     return "Stopped";
   }
-  const live = statuses.filter(isLive).length;
+  if (statuses.includes("unknown")) return "Unknown";
+  const live = statuses.filter((status) => status !== "unknown" && isLive(status)).length;
+  if (live && statuses.includes("failed")) return "Partial";
+  if (statuses.includes("starting") && statuses.includes("stopping")) return "Partial";
+  if (statuses.includes("stopping")) return "Stopping";
+  if (statuses.includes("starting")) return "Starting";
   if (live === statuses.length) return "Running";
   if (live > 0) return "Partial";
   if (statuses.some((status) => status === "failed")) return "Failed";

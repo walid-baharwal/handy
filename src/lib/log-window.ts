@@ -2,6 +2,7 @@ import type { DesktopLogHistoryPage, LogCursor, LogEntry, LogPage } from "../typ
 
 export interface LogWindowView {
   entries: LogEntry[];
+  expired: boolean;
   hasOlder: boolean;
   loadingOlder: boolean;
   olderError: string;
@@ -10,6 +11,7 @@ export interface LogWindowView {
 
 export const emptyLogWindow: LogWindowView = {
   entries: [],
+  expired: false,
   hasOlder: false,
   loadingOlder: false,
   olderError: "",
@@ -59,7 +61,8 @@ export function createLogWindow(source: Source) {
     // keeps this a subset of retained entries without imposing a second limit
     // that would prevent readers from reaching older retained rows.
     let prior = kind === "latest" ? [] : state.entries;
-    if (prior.length > 0 && prior[0].sequence < earliest) {
+    const evicted = prior.length > 0 && prior[0].sequence < earliest;
+    if (evicted) {
       const firstRetained = prior.findIndex((entry) => entry.sequence >= earliest);
       prior = firstRetained < 0 ? [] : prior.slice(firstRetained);
       if (kind === "tail") before = undefined;
@@ -79,7 +82,7 @@ export function createLogWindow(source: Source) {
         ? [...fresh, ...prior]
         : [...prior, ...fresh];
     if (entries !== state.entries || Boolean(before) !== state.hasOlder) {
-      commit({ entries, hasOlder: Boolean(before) });
+      commit({ entries, expired: evicted || state.expired, hasOlder: Boolean(before) });
     }
   }
 
@@ -114,7 +117,7 @@ export function createLogWindow(source: Source) {
           currentFence = fence;
           cursor = undefined;
           before = undefined;
-          commit({ ...emptyLogWindow });
+          commit({ ...emptyLogWindow, expired: true });
           const replacement = await source.history();
           if (!disposed && fence === currentFence) setLatest(replacement);
           return;
@@ -144,6 +147,7 @@ export function createLogWindow(source: Source) {
       if (!validCursor(page.watermark)) return;
       if (page.reset || page.epoch !== epoch) {
         fence += 1;
+        commit({ expired: true });
         setLatest(page);
         return;
       }

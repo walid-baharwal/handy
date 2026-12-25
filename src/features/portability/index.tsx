@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { Modal } from "../../components/ui";
+import { Modal, CancelButton } from "../../components/ui";
 import { formatError } from "../../lib/runtime";
 import "./portable.css";
 import type { Config } from "../../types";
@@ -29,6 +29,7 @@ export function ExportPortable({
   configRevision: number;
   onClose: () => void;
 }) {
+  const [attempt, retry] = useState(0);
   const [preview, setPreview] = useState<ExportPreview>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -51,7 +52,7 @@ export function ExportPortable({
     return () => {
       disposed = true;
     };
-  }, [kind, id]);
+  }, [kind, id, attempt]);
 
   async function saveBundle(event: React.FormEvent) {
     event.preventDefault();
@@ -90,10 +91,19 @@ export function ExportPortable({
             <span>{error}</span>
           </div>
         )}
-        {stale && (
-          <p role="status">
-            Configuration changed. Reopen export to review the latest definitions.
-          </p>
+        {stale && <p role="status">Configuration changed. Review the latest definitions.</p>}
+        {(stale || error) && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setError("");
+              setPreview(undefined);
+              retry(attempt + 1);
+            }}
+          >
+            Refresh preview
+          </button>
         )}
         {!preview && !error && <p role="status">Preparing the portable bundle…</p>}
         {preview && (
@@ -109,9 +119,7 @@ export function ExportPortable({
           </>
         )}
         <div className="modal-actions">
-          <button type="button" disabled={busy} onClick={onClose}>
-            Cancel
-          </button>
+          <CancelButton label="Cancel" disabled={busy} />
           <button type="submit" className="primary" disabled={!preview || busy || stale}>
             {busy ? "Saving…" : "Save portable bundle"}
           </button>
@@ -261,6 +269,8 @@ export function ImportPortable({
 
   return (
     <Modal
+      dirty={mappingChanged || Object.values(mapping).some(Boolean)}
+      busy={busy}
       title="Import portable recipe"
       subtitle="Review local mappings before applying."
       onClose={() => {
@@ -332,9 +342,7 @@ export function ImportPortable({
           </>
         )}
         <div className="modal-actions">
-          <button type="button" disabled={busy} onClick={onClose}>
-            Cancel
-          </button>
+          <CancelButton label="Cancel" disabled={busy} />
           {review && (mappingChanged || stale) && (
             <button type="button" disabled={busy} onClick={() => void revise()}>
               Preview mappings again

@@ -4,6 +4,7 @@ import test from "node:test";
 import { bytesFromMiB, formatBytes, formatCpu, MIB, wholeNumber } from "../src/lib/resources.ts";
 import {
   appendBoundedLogs,
+  aggregateStatus,
   canStop,
   DEFAULT_LAB_ID,
   defaultRuntimeEntry,
@@ -356,6 +357,7 @@ test("console discards expired retention and leaves idle polls unchanged", async
   assert.equal(publications, 1);
   floor = 5;
   await window.refresh();
+  assert.equal(window.view().expired, true);
   assert.deepEqual(
     window.view().entries.map((entry) => entry.sequence),
     [5],
@@ -403,4 +405,13 @@ test("console preserves native matches whose displayed row was truncated", async
     window.view().entries.map((entry) => entry.sequence),
     [5, 7],
   );
+});
+
+test("transitions, partial failures and unknown status stay distinct from Running", () => {
+  assert.equal(aggregateStatus(["starting", "starting"]), "Starting");
+  assert.equal(aggregateStatus(["running", "starting"]), "Starting");
+  assert.equal(aggregateStatus(["stopping", "stopping"]), "Stopping");
+  assert.equal(aggregateStatus(["running", "failed"]), "Partial");
+  assert.equal(aggregateStatus(["running", "running"]), "Running");
+  assert.equal(aggregateStatus(["unknown"]), "Unknown");
 });

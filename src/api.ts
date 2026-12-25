@@ -64,10 +64,10 @@ export const api = {
     invoke<Config>("delete_group", { id, expectedRevision }),
   start: (target: TargetRef, expectedSessionId: string, labId: string) =>
     submit("start_target", scoped({ target }, labId), expectedSessionId),
-  stop: (target: TargetRef, expectedSessionId: string, labId: string) =>
-    submit("stop_target", scoped({ target }, labId), expectedSessionId).then((operation) => [
-      operation,
-    ]),
+  stop: (target: TargetRef, expectedSessionId: string, labId: string, externalRevision?: number) =>
+    submit("stop_target", scoped({ target, externalRevision }, labId), expectedSessionId).then(
+      (operation) => [operation],
+    ),
   stopActivation: (activationId: string, expectedSessionId: string, labId: string) =>
     submit("stop_activation", scoped({ activationId }, labId), expectedSessionId),
   operation: (id: string) => invoke<Operation>("get_operation", { id }),
@@ -159,7 +159,9 @@ function clearPending(fingerprint: string, request: PendingRequest) {
 
 function submit(
   command: "start_target" | "stop_target" | "stop_activation",
-  target: ({ target: TargetRef } | { activationId: string }) & { labId?: string },
+  target: ({ target: TargetRef; externalRevision?: number } | { activationId: string }) & {
+    labId?: string;
+  },
   sessionId: string,
 ): Promise<Operation> {
   const fingerprint = JSON.stringify([command, target]);
@@ -174,7 +176,9 @@ function submit(
 
 async function submitOnce(
   command: "start_target" | "stop_target" | "stop_activation",
-  target: ({ target: TargetRef } | { activationId: string }) & { labId?: string },
+  target: ({ target: TargetRef; externalRevision?: number } | { activationId: string }) & {
+    labId?: string;
+  },
   sessionId: string,
 ): Promise<Operation> {
   const fingerprint = JSON.stringify([command, target]);

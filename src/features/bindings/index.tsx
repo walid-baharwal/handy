@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../../api";
-import { Modal } from "../../components/ui";
+import { Modal, CancelButton } from "../../components/ui";
 import { DEFAULT_LAB_ID, formatError } from "../../lib/runtime";
 import type {
   BindingDraft,
@@ -174,6 +174,15 @@ export function BindingPicker({
             {stale && (
               <p role="status">
                 The running generation or configuration changed. Review a fresh preview.
+                {canSwitch && !switchRequest.attempted && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => preview(switchRequest.bindingId)}
+                  >
+                    Refresh preview
+                  </button>
+                )}
               </p>
             )}
             <div className="operation-row">
@@ -260,9 +269,7 @@ export function BindingPicker({
               </div>
             ))}
             <div className="modal-actions">
-              <button type="button" onClick={onClose} disabled={busy}>
-                Close
-              </button>
+              <CancelButton label="Close" disabled={busy} />
               <button type="button" onClick={() => void preview()} disabled={!canSwitch || busy}>
                 Preview restart
               </button>
@@ -354,6 +361,18 @@ function BindingEditor({
     <Modal
       title="Add worktree binding"
       subtitle={command.name}
+      dirty={
+        !!(
+          name ||
+          slot !== command.projectId ||
+          root ||
+          git ||
+          expectedHead ||
+          selection ||
+          environment
+        )
+      }
+      busy={flow.applying}
       onClose={() => {
         if (!flow.applying) onClose();
       }}
@@ -418,9 +437,7 @@ function BindingEditor({
             />
           </label>
           <div className="modal-actions">
-            <button type="button" onClick={onClose}>
-              Back to bindings
-            </button>
+            <CancelButton label="Back to bindings" />
             <button type="submit" className="primary" disabled={flow.previewing || flow.stale}>
               {flow.previewing ? "Loading preview…" : "Preview binding"}
             </button>

@@ -1,4 +1,12 @@
-import { type ReactNode, useId, useLayoutEffect, useRef } from "react";
+import {
+  createContext,
+  useContext,
+  type ReactNode,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 export function NavButton({
   active,
@@ -14,7 +22,11 @@ export function NavButton({
   badge?: number;
 }) {
   return (
-    <button className={active ? "nav-active" : ""} onClick={onClick}>
+    <button
+      aria-current={active ? "page" : undefined}
+      className={active ? "nav-active" : ""}
+      onClick={onClick}
+    >
       <span>{icon}</span>
       {label}
       {badge && <b>{badge}</b>}
@@ -50,25 +62,44 @@ export function Modal({
   subtitle,
   onClose,
   wide,
+  returnFocus,
+  dirty,
+  busy,
   children,
 }: {
   title: string;
   subtitle: string;
   onClose: () => void;
   wide?: boolean;
+  returnFocus?: Element | null;
+  dirty?: boolean;
+  busy?: boolean;
   children: ReactNode;
 }) {
+  const [discard, setDiscard] = useState(false);
+  function requestClose() {
+    if (busy) return;
+    if (dirty) setDiscard(true);
+    else onClose();
+  }
   const headingId = useId();
   const dialog = useRef<HTMLDivElement>(null);
+  const [previouslyFocused] = useState(() => returnFocus ?? document.activeElement);
   useLayoutEffect(() => {
-    const previouslyFocused = document.activeElement;
     if (!dialog.current?.contains(previouslyFocused)) dialog.current?.focus();
     return () => {
-      if (previouslyFocused instanceof HTMLElement && previouslyFocused.isConnected) {
-        previouslyFocused.focus();
+      if (
+        previouslyFocused instanceof HTMLElement &&
+        previouslyFocused.isConnected &&
+        !previouslyFocused.closest("[inert]")
+      ) {
+        queueMicrotask(() => {
+          if (previouslyFocused.isConnected && document.activeElement === document.body)
+            previouslyFocused.focus();
+        });
       }
     };
-  }, []);
+  }, [previouslyFocused]);
   useLayoutEffect(() => {
     // Replacing an editor step can remove its focused control. Keep keyboard
     // navigation in the active dialog when the browser falls back to the body.
@@ -82,55 +113,94 @@ export function Modal({
   });
 
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(event) => event.target === event.currentTarget && onClose()}
-    >
+    <>
       <div
-        ref={dialog}
-        className={`modal ${wide ? "modal-wide" : ""}`}
-        role="dialog"
-        data-handy-modal
-        aria-modal="true"
-        aria-labelledby={headingId}
-        tabIndex={-1}
-        onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            event.preventDefault();
-            onClose();
-          }
-          if (event.key !== "Tab") return;
-          const controls = Array.from(
-            event.currentTarget.querySelectorAll<HTMLElement>(
-              "button, input, select, textarea, a[href], [tabindex]",
-            ),
-          ).filter(
-            (element) =>
-              element.tabIndex >= 0 &&
-              !element.matches(":disabled") &&
-              element.getClientRects().length,
-          );
-          const first = controls[0];
-          const last = controls.at(-1);
-          const focused = document.activeElement;
-          if (event.shiftKey ? focused === first || focused === dialog.current : focused === last) {
-            event.preventDefault();
-            (event.shiftKey ? last : first)?.focus();
-          }
-        }}
+        inert={discard}
+        className="modal-backdrop"
+        onMouseDown={(event) => event.target === event.currentTarget && requestClose()}
       >
-        <header>
-          <div>
-            <h2 id={headingId}>{title}</h2>
-            <p>{subtitle}</p>
-          </div>
-          <button aria-label="Close dialog" onClick={onClose}>
-            ×
-          </button>
-        </header>
-        {children}
+        <div
+          ref={dialog}
+          className={`modal ${wide ? "modal-wide" : ""}`}
+          role="dialog"
+          data-handy-modal
+          aria-modal="true"
+          aria-labelledby={headingId}
+          tabIndex={-1}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              requestClose();
+            }
+            if (event.key !== "Tab") return;
+            const controls = Array.from(
+              event.currentTarget.querySelectorAll<HTMLElement>(
+                "button, input, select, textarea, a[href], summary, [tabindex]",
+              ),
+            ).filter(
+              (element) =>
+                element.tabIndex >= 0 &&
+                !element.matches(":disabled") &&
+                element.getClientRects().length,
+            );
+            const first = controls[0];
+            const last = controls.at(-1);
+            const focused = document.activeElement;
+            if (
+              event.shiftKey ? focused === first || focused === dialog.current : focused === last
+            ) {
+              event.preventDefault();
+              (event.shiftKey ? last : first)?.focus();
+            }
+          }}
+        >
+          <header>
+            <div>
+              <h2 id={headingId}>{title}</h2>
+              <p>{subtitle}</p>
+            </div>
+            <button aria-label="Close dialog" disabled={busy} onClick={requestClose}>
+              ×
+            </button>
+          </header>
+          <DismissContext.Provider value={requestClose}>{children}</DismissContext.Provider>
+        </div>
       </div>
-    </div>
+      {discard && (
+        <Modal
+          title="Discard changes?"
+          subtitle={`Your unsaved changes in ${title} will be lost.`}
+          onClose={() => setDiscard(false)}
+        >
+          <form onSubmit={(event) => event.preventDefault()}>
+            <div className="modal-actions">
+              <button type="button" onClick={() => setDiscard(false)}>
+                Keep editing
+              </button>
+              <button type="button" className="danger-text" onClick={onClose}>
+                Discard changes
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+    </>
+  );
+}
+
+const DismissContext = createContext<() => void>(() => {});
+export function CancelButton({
+  label = "Cancel",
+  disabled = false,
+}: {
+  label?: string;
+  disabled?: boolean;
+}) {
+  const dismiss = useContext(DismissContext);
+  return (
+    <button type="button" disabled={disabled} onClick={dismiss}>
+      {label}
+    </button>
   );
 }
 
