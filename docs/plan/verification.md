@@ -33,6 +33,7 @@ pnpm build
 pnpm test:frontend
 pnpm exec playwright install --only-shell chromium
 pnpm test:browser
+python3 tests/compose-service.py
 cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --locked
 pnpm test:core
 pnpm test

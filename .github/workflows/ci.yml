@@ -64,6 +64,9 @@ jobs:
       - run: cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --locked
       - run: cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --features core --locked
       - run: pnpm test
+      - name: Compose service ownership tests
+        if: runner.os == 'Linux'
+        run: python3 tests/compose-service.py
       - name: Compose replacement control
         if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 scripts/compose-control.py
