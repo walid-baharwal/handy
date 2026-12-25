@@ -7,6 +7,7 @@ import type { GraphPlan, PlannedAcquisition, ReadinessNodeResult } from "./types
 
 const acquisitionLabels: Record<PlannedAcquisition["action"], string> = {
   launch: "Launch a new generation",
+  checkStatus: "Status unknown · check the service before running",
   checkExisting: "Check the existing instance for reuse",
   waitForAdmission: "Wait for an earlier admission",
   observeRemote: "Observe the approved remote endpoint",

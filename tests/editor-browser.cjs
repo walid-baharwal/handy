@@ -36,7 +36,9 @@ async function checkEditors() {
           commands: {
             api: { id: "api", projectId: "stack", name: "Fixture API", cwd: ".", command: longCommand },
           },
-          groups: {},
+          groups: {
+            existing: {id:"existing",name:"Saved routine",targets:[{kind:"project",id:"stack"}]},
+          },
         },
         runtime: [],
         activations: [],
@@ -45,13 +47,23 @@ async function checkEditors() {
         labs: [{ labId: "default", name: "Default", namespace: "fixture-default", createdAt: 1 }],
       };
       const fixtureMode = new URL(location.href).searchParams.get("mode");
-      if (fixtureMode) {
+      if (fixtureMode === "onboarding") {
+        snapshot.config.projects = {};
+        snapshot.config.commands = {};
+        snapshot.config.groups = {};
+      } else if (fixtureMode) {
         const managed = fixtureMode === "shared";
         const target = {kind:"command",id:"api"};
         Object.assign(snapshot.config.commands.api, {
           statusCommand: "fixture status",
           stopCommand: fixtureMode==="compose" ? "docker compose -f compose.yaml down" : "fixture stop api",
         });
+        if (fixtureMode==="scoped") {
+          snapshot.config.commands.api.stopCommand = "docker compose -f /tmp/down/compose.yaml stop down";
+        }
+        if (fixtureMode==="context") {
+          snapshot.config.commands.api.stopCommand = "docker --context local compose down";
+        }
         if (fixtureMode==="structured") {
           delete snapshot.config.commands.api.stopCommand;
           delete snapshot.config.commands.api.statusCommand;
@@ -134,7 +146,10 @@ async function checkEditors() {
     await page.evaluate(()=>{window.delayDetect=true});
     await button(project,"Browse…").click();
     await page.waitForFunction(()=>!!window.finishDetection);
+    await folder.fill("/tmp/handy-fixture/");
+    await project.getByText(/Existing stack “Fixture stack”/).waitFor();
     await folder.fill("/tmp/other-root");
+    assert.equal(await project.getByText(/Existing stack/).count(), 0);
     assert.equal(await project.getByText("Long command fixture").count(), 0);
     await button(project, "Browse…").click();
     await project.getByText("Long command fixture").waitFor();
@@ -147,6 +162,8 @@ async function checkEditors() {
     assert.equal(await folder.inputValue(), "/tmp/handy-fixture-project");
     const projectName = project.getByLabel("Stack name", { exact: true });
     const nativeLabels = { project: await projectName.getAttribute("aria-label") };
+    await projectName.fill(" fixture STACK ");
+    await project.getByText(/Existing stack “Fixture stack”/).waitFor();
     await projectName.fill("Fixture draft");
 
     const add = button(project, "＋ Add manually");
@@ -235,6 +252,8 @@ async function checkEditors() {
     const recipe = page.getByRole("dialog", { name: "New recipe", exact: true });
     const recipeName = recipe.getByLabel("Recipe name", { exact: true });
     nativeLabels.recipe = await recipeName.getAttribute("aria-label");
+    await recipeName.fill(" Saved Routine ");
+    await recipe.getByText(/Existing recipe “Saved routine”/).waitFor();
     await recipeName.fill("Fixture recipe");
     const service = recipe.getByRole("checkbox", { name: /Fixture API/ });
     nativeLabels.target = await service.getAttribute("aria-label");
@@ -243,6 +262,8 @@ async function checkEditors() {
       return descriptionId && document.getElementById(descriptionId)?.textContent?.slice(0, 10);
     });
     await service.check();
+    // The saved recipe names the entire stack. The new recipe selects its only service.
+    await recipe.getByText(/Existing recipe “Saved routine”/).waitFor();
     const search = recipe.getByLabel("Add targets");
     nativeLabels.search = await search.getAttribute("aria-label");
     await search.fill("query with no match");
@@ -268,7 +289,14 @@ async function checkEditors() {
       targetDescription: "synthetic-",
       search: "Add targets",
     });
-    for(const mode of ["unknown","compose","external","structured","shared"]){
+    const emptyUrl = new URL(process.env.HANDY_UI_URL ?? "http://127.0.0.1:4181/");
+    emptyUrl.searchParams.set("mode","onboarding");
+    await page.goto(emptyUrl.href,{waitUntil:"domcontentloaded"});
+    await page.getByText(/Select a folder.*Run one.*Logs.*Stop/).waitFor();
+    await button(page,"Get started").press("Enter");
+    await project.getByText(/shared across labs/).waitFor();
+    await button(project,"Cancel").click();
+    for(const mode of ["unknown","compose","context","scoped","external","structured","shared"]){
       const url = new URL(process.env.HANDY_UI_URL ?? "http://127.0.0.1:4181/");
       url.searchParams.set("mode",mode);
       await page.goto(url.href,{waitUntil:"domcontentloaded"});
@@ -285,12 +313,13 @@ async function checkEditors() {
       const dialog=page.getByRole("dialog",{name:action+"?"});
       await dialog.waitFor();
       assert.equal(calls.filter(call=>call.cmd.startsWith("stop_")).length,count);
-      if(mode==="compose"){
+      if(mode==="compose" || mode==="context"){
         assert.equal(await button(dialog,action).isDisabled(),true);
         await button(dialog,"Cancel").click();
         continue;
       }
-      await dialog.getByText(mode==="shared"?/Shared with Agent mcp-owne/:mode==="structured"?/"args":\["stop","api"\]/:/fixture stop api/).waitFor();
+      if (mode==="scoped") await dialog.getByText(/stop down/).waitFor();
+      else await dialog.getByText(mode==="shared"?/Shared with Agent mcp-owne/:mode==="structured"?/"args":\["stop","api"\]/:/fixture stop api/).waitFor();
       await button(dialog,action).click();
       await page.waitForFunction(()=>!!window.finishStop);
       const pending=button(row,mode==="shared"?"Releasing…":"Stopping…");

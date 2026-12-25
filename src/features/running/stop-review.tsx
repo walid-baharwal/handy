@@ -8,6 +8,47 @@ import {
 } from "../../lib/runtime";
 import type { Activation, TargetRef } from "../../types";
 
+// Mirror the direct-command check in Invocation::compose_down for immediate feedback.
+// The runtime still verifies scope and ownership when executing the operation.
+function projectShutdown(words: string[]) {
+  const optionsWithValue = new Set([
+    "-f",
+    "--file",
+    "-p",
+    "--project-name",
+    "--project-directory",
+    "--context",
+    "-c",
+    "-h",
+    "--host",
+    "--config",
+    "--profile",
+    "--env-file",
+    "--ansi",
+    "--progress",
+    "--parallel",
+  ]);
+  const tokens = words.map((word) => word.toLowerCase());
+  return tokens.some((token, index) => {
+    const executable = token
+      .split(/[\\/]/)
+      .at(-1)
+      ?.replace(/\.exe$/, "");
+    let cursor = index + 1;
+    function subcommand() {
+      while (tokens[cursor]?.startsWith("-")) {
+        cursor += optionsWithValue.has(tokens[cursor]) ? 2 : 1;
+      }
+      return tokens[cursor++];
+    }
+    return (
+      (executable === "docker-compose" ||
+        (executable === "docker" && subcommand() === "compose")) &&
+      subcommand() === "down"
+    );
+  });
+}
+
 export interface StopReview {
   target: TargetRef;
   activation?: Activation;
@@ -59,7 +100,11 @@ export function StopDialog({
   const probe = command?.execution
     ? command.execution.status?.executable
     : command?.statusCommand?.trim();
-  const compose = cleanup ? [cleanup.executable, ...cleanup.args].join(" ") : stop;
+  const compose = cleanup
+    ? [cleanup.executable, ...cleanup.args]
+    : (stop?.match(/"[^"]*"|'[^']*'|[^\s;&|]+/g) ?? []).map((word) =>
+        word.replace(/^["']|["']$/g, ""),
+      );
   const blocked =
     external &&
     (activations.some((owner) => owner.serviceIds.includes(target.id)) ||
@@ -70,7 +115,7 @@ export function StopDialog({
       entry?.generationId ||
       entry?.statusUnknown ||
       entry?.status !== "running" ||
-      /\b(?:docker\s+compose|docker-compose)\b.*\bdown\b/i.test(compose ?? ""));
+      projectShutdown(compose));
   const inactive =
     activation &&
     !activations.some(

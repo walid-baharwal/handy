@@ -106,10 +106,11 @@ export function ProjectEditor({
 
   const draft = JSON.stringify([name, baseDir, commands]);
   const [initialDraft] = useState(draft);
+  const folderKey = (path: string) => path.trim().replace(/[\\/]+$/, "");
   const match = Object.values(config.projects).find(
     (stack) =>
       stack.id !== projectId &&
-      ((baseDir.trim() && stack.baseDir === baseDir.trim()) ||
+      ((baseDir.trim() && folderKey(stack.baseDir) === folderKey(baseDir)) ||
         (name.trim() && stack.name.toLowerCase() === name.trim().toLowerCase())),
   );
   const detection = useRef(0);

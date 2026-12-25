@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { api } from "../../api";
 import { Empty, Glyph, CancelButton, Modal, PageHeader } from "../../components/ui";
+import { resolveGroup } from "../../lib/runtime";
 import { Workspace, type WorkspaceProps, type ServiceActions } from "../workspace";
 import type { Config, Group, TargetRef } from "../../types";
 import { commandSummary } from "../definitions/process";
@@ -91,14 +92,21 @@ export function GroupEditor({
   const [groupId] = useState(() => value?.id ?? crypto.randomUUID());
   const draft = JSON.stringify([name, targets]);
   const [initialDraft] = useState(draft);
-  const match = Object.values(config.groups).find(
-    (recipe) =>
-      recipe.id !== groupId &&
-      ((name.trim() && recipe.name.toLowerCase() === name.trim().toLowerCase()) ||
-        (targets.length > 0 &&
-          recipe.targets.length === targets.length &&
-          targets.every((target) => recipe.targets.some((item) => sameTarget(item, target))))),
+  const selectedServices = new Set(
+    resolveGroup(groupId, {
+      ...config,
+      groups: { ...config.groups, [groupId]: { id: groupId, name, targets } },
+    }),
   );
+  const match = Object.values(config.groups).find((recipe) => {
+    if (recipe.id === groupId) return false;
+    if (name.trim() && recipe.name.toLowerCase() === name.trim().toLowerCase()) return true;
+    if (!selectedServices.size) return false;
+    const existing = resolveGroup(recipe.id, config);
+    return (
+      existing.length === selectedServices.size && existing.every((id) => selectedServices.has(id))
+    );
+  });
   const targetDescriptionPrefix = useId();
   const editing = useDefinitionReview(editor, api.previewRecipe);
   const choices: Array<{ target: TargetRef; name: string; detail: string }> = [
@@ -176,8 +184,8 @@ export function GroupEditor({
         )}
         {match && (
           <p role="status">
-            Existing recipe “{match.name}” matches this name or selection. Reuse it or continue with
-            a separate recipe.
+            Existing recipe “{match.name}” matches this name or includes the same services. Reuse it
+            or continue with a separate recipe.
           </p>
         )}
         <label>

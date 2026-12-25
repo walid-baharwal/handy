@@ -101,6 +101,17 @@ export function ResourcesView({
     (base.sessionId !== policy.sessionId ||
       base.policyRevision !== policy.policyRevision ||
       base.configRevision !== configRevision);
+  // An unrelated policy change can be reviewed without retyping staged requests.
+  // Never transfer a draft to a different session or a changed service definition.
+  const canRefreshDraft =
+    policy &&
+    base &&
+    policy.sessionId === base.sessionId &&
+    policy.configRevision === configRevision &&
+    base.configRevision === configRevision &&
+    draft.every((change) =>
+      policy.services.some((service) => service.serviceId === change.serviceId),
+    );
   const name = (id: string) => config.commands[id]?.name ?? id;
 
   useEffect(() => {
@@ -284,9 +295,13 @@ export function ResourcesView({
                 {dimensions[item.dimension]} {item.deviceId}
               </strong>
               <small>
-                {formatCapacity(item, item.available)} available ·{" "}
-                {formatCapacity(item, item.reserve)} reserved · {formatCapacity(item, item.usable)}{" "}
-                usable
+                {item.available == null
+                  ? "Available capacity unknown"
+                  : formatCapacity(item, item.available) + " available"}{" "}
+                · {formatCapacity(item, item.reserve)} reserved ·{" "}
+                {item.usable == null
+                  ? "Usable capacity unknown"
+                  : formatCapacity(item, item.usable) + " usable"}
               </small>
               <small>
                 {formatCapacity(item, item.total)} total · {metric?.reason ?? metric?.source}
@@ -425,8 +440,22 @@ export function ResourcesView({
           <div className="modal-actions">
             {stale && (
               <small role="status">
-                Definitions or policy changed. Discard this batch and review the current policy.
+                {canRefreshDraft
+                  ? "Resource policy changed. Keep the draft and review its impact again."
+                  : "Definitions or session changed. Discard this batch and review the current policy."}
               </small>
+            )}
+            {stale && canRefreshDraft && (
+              <button
+                type="button"
+                disabled={busy || !!review}
+                onClick={() => {
+                  setBase(policy);
+                  setError("");
+                }}
+              >
+                Review against latest policy
+              </button>
             )}
             <button type="button" onClick={discard}>
               Discard batch
