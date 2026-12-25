@@ -614,7 +614,10 @@ impl HandyApplication {
                 LocalExecution::Legacy { .. } | LocalExecution::Unresolved => None,
             })
             .collect();
-        Ok((self.compact_snapshot_for_data(&data, lab_id)?, execution))
+        let mut snapshot = self.compact_snapshot_for_data(&data, lab_id)?;
+        snapshot.reuse_facts =
+            super::reuse_catalog::service_catalog(&data, lab_id, &snapshot.runtime);
+        Ok((snapshot, execution))
     }
 
     pub fn stop_desktop_target_in_lab(

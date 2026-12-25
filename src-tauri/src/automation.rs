@@ -168,7 +168,11 @@ fn status(snapshot: &Snapshot) -> Value {
     );
     let mut health = BTreeMap::<&str, usize>::new();
     for entry in &snapshot.runtime {
-        let state = json!(entry.status);
+        let state = if entry.status_unknown {
+            json!("unknown")
+        } else {
+            json!(entry.status)
+        };
         if let Some(state) = state.as_str() {
             *lifecycle.entry(state.to_owned()).or_default() += 1;
         }
@@ -212,7 +216,7 @@ fn services(
     if request.status.as_deref().is_some_and(|status| {
         !matches!(
             status,
-            "stopped" | "starting" | "running" | "stopping" | "completed" | "failed"
+            "stopped" | "starting" | "running" | "stopping" | "completed" | "failed" | "unknown"
         )
     }) {
         return Err(invalid("Unsupported service status"));
@@ -284,7 +288,11 @@ fn services(
         {
             continue;
         }
-        let state = json!(entry.status);
+        let state = if entry.status_unknown {
+            json!("unknown")
+        } else {
+            json!(entry.status)
+        };
         if request
             .status
             .as_ref()
@@ -634,6 +642,7 @@ mod tests {
             value
         };
         let snapshot = Snapshot {
+            reuse_facts: Default::default(),
             session_id: "session".into(),
             lab_id: DEFAULT_LAB_ID.into(),
             revision: 1,

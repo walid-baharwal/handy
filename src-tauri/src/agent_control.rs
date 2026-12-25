@@ -48,6 +48,7 @@ struct Id {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Start {
+    external_revision: Option<u64>,
     target: TargetRef,
     request_id: String,
     expected_session_id: String,
@@ -70,7 +71,7 @@ fn encode<T: serde::Serialize>(value: T) -> Result<Value, AppError> {
         .map_err(|_| AppError::new("INTERNAL_ERROR", "Could not encode control result"))
 }
 fn descriptor(action: &str, description: &str, input: Value, destructive: bool) -> Value {
-    let schema = match action {
+    let mut schema = match action {
         "get_snapshot" | "clear_logs" => {
             json!({"type":"object","properties":{"labId":{"type":"string"}},"additionalProperties":false})
         }
@@ -88,6 +89,9 @@ fn descriptor(action: &str, description: &str, input: Value, destructive: bool) 
         }
         _ => unreachable!(),
     };
+    if action == "stop_target" {
+        schema["properties"]["externalRevision"] = json!({"type":"integer","minimum":0});
+    }
     json!({"action":action,"description":description,"inputExample":input,"inputSchema":schema,"destructive":destructive})
 }
 fn core_actions() -> Vec<Value> {
@@ -124,7 +128,7 @@ fn core_actions() -> Vec<Value> {
         ),
         descriptor(
             "stop_target",
-            "Release the desktop activation for an exact target; other owners remain",
+            "Release the desktop activation for an exact target. For a reviewed external stop in Default only, provide one command and externalRevision matching configRevision",
             json!({"labId":"default","target":{"kind":"command","id":"SERVICE_ID"},"requestId":"REQUEST_UUID","expectedSessionId":"SESSION_ID"}),
             true,
         ),
@@ -240,7 +244,8 @@ pub async fn invoke(
     let mut data = match envelope.action.as_str() {
         "get_snapshot" => {
             let a: Lab = parse(envelope.input)?;
-            let (snapshot, _) = app.compact_desktop_snapshot_for_lab(&lab(a.lab_id))?;
+            let (mut snapshot, _) = app.compact_desktop_snapshot_for_lab(&lab(a.lab_id))?;
+            snapshot.reuse_facts.clear();
             let mut value = encode(snapshot)?;
             app.runtime.environment.project_agent(&mut value);
             value["labs"] = encode(app.list_labs()?)?;
@@ -263,6 +268,12 @@ pub async fn invoke(
         }
         "start_target" => {
             let a: Start = parse(envelope.input)?;
+            if a.external_revision.is_some() {
+                return Err(AppError::new(
+                    "INVALID_ARGUMENTS",
+                    "External review applies only to stop_target",
+                ));
+            }
             access.with_full_agent_control(generation, || {
                 encode(app.submit_in_lab(
                     OperationRequest {
@@ -280,17 +291,21 @@ pub async fn invoke(
         "stop_target" => {
             let a: Start = parse(envelope.input)?;
             access.with_full_agent_control(generation, || {
-                encode(vec![app.submit_desktop_target_for_agent(
-                    OperationRequest {
-                        request_id: a.request_id,
-                        expected_session_id: a.expected_session_id,
-                        action: Action::Stop,
-                        target: Some(a.target),
-                        activation_id: None,
-                    },
-                    actor,
-                    &lab(a.lab_id),
-                )?])
+                let request = OperationRequest {
+                    request_id: a.request_id,
+                    expected_session_id: a.expected_session_id,
+                    action: Action::Stop,
+                    target: Some(a.target),
+                    activation_id: None,
+                };
+                let lab_id = lab(a.lab_id);
+                let operation = match a.external_revision {
+                    Some(revision) => {
+                        app.submit_external_stop(request, actor, &lab_id, revision)?
+                    }
+                    None => app.submit_desktop_target_for_agent(request, actor, &lab_id)?,
+                };
+                encode(vec![operation])
             })?
         }
         "stop_activation" => {

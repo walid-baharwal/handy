@@ -155,6 +155,8 @@ pub enum Action {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OriginalIntent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_revision: Option<u64>,
     version: u8,
     action: Action,
     target: Option<TargetRef>,
@@ -173,6 +175,7 @@ struct OriginalIntent {
 impl OriginalIntent {
     fn new(request: &OperationRequest, lab_id: &str) -> Self {
         Self {
+            external_revision: None,
             version: 1,
             action: request.action,
             target: request.target.clone(),
@@ -240,7 +243,11 @@ impl Operation {
         }
         // The old desktop target path and an explicit desktop release could produce
         // identical receipts containing only the chosen activation.
-        if self.action == Action::Stop && self.actor.kind == "ui" && self.activation_id.is_some() {
+        if intent.external_revision.is_some()
+            || (self.action == Action::Stop
+                && self.actor.kind == "ui"
+                && self.activation_id.is_some())
+        {
             return false;
         }
         self.action == intent.action
@@ -469,6 +476,8 @@ impl Data {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) reuse_facts: BTreeMap<String, ReuseFacts>,
     pub session_id: String,
     pub lab_id: String,
     pub revision: u64,
@@ -943,6 +952,7 @@ impl HandyApplication {
             activation.project_current_instances(&runtime);
         }
         Snapshot {
+            reuse_facts: BTreeMap::new(),
             session_id: change.session_id,
             lab_id: lab_id.into(),
             revision: change.revision,
@@ -1156,7 +1166,7 @@ impl HandyApplication {
         actor: Actor,
         lab_id: &str,
     ) -> Result<Operation, AppError> {
-        self.submit_in_lab_inner(request, actor, lab_id, false)
+        self.submit_in_lab_inner(request, actor, lab_id, false, None)
     }
 
     // Only the full-control router may admit a target stop for a desktop claim.
@@ -1177,7 +1187,30 @@ impl HandyApplication {
                 "Expected an agent target stop",
             ));
         }
-        self.submit_in_lab_inner(request, actor, lab_id, true)
+        self.submit_in_lab_inner(request, actor, lab_id, true, None)
+    }
+
+    pub(crate) fn submit_external_stop(
+        self: &Arc<Self>,
+        request: OperationRequest,
+        actor: Actor,
+        lab_id: &str,
+        revision: u64,
+    ) -> Result<Operation, AppError> {
+        if request.action != Action::Stop
+            || request.activation_id.is_some()
+            || lab_id != DEFAULT_LAB_ID
+            || !request
+                .target
+                .as_ref()
+                .is_some_and(|target| target.kind == TargetKind::Command)
+        {
+            return Err(AppError::new(
+                "INVALID_ARGUMENTS",
+                "External stop requires one exact command in Default",
+            ));
+        }
+        self.submit_in_lab_inner(request, actor, lab_id, true, Some(revision))
     }
 
     fn submit_in_lab_inner(
@@ -1186,6 +1219,7 @@ impl HandyApplication {
         actor: Actor,
         lab_id: &str,
         allow_desktop_target: bool,
+        external_revision: Option<u64>,
     ) -> Result<Operation, AppError> {
         validate_lab(lab_id)?;
         let mut data = self.data.lock().unwrap();
@@ -1207,7 +1241,8 @@ impl HandyApplication {
         {
             return Err(AppError::new("UNSAFE_IDENTIFIER", "This identifier cannot be exposed to automation. Repair it in Handy before using MCP."));
         }
-        let intent = OriginalIntent::new(&request, lab_id);
+        let mut intent = OriginalIntent::new(&request, lab_id);
+        intent.external_revision = external_revision;
         if let Some(receipt) = data.operation_by_request(&request.request_id)? {
             if !receipt.matches_intent(&intent) {
                 return Err(AppError::new(
@@ -1385,6 +1420,22 @@ impl HandyApplication {
                         ))
                     }
                 };
+                if let Some(revision) = external_revision {
+                    let id = &request.target.as_ref().unwrap().id;
+                    let entry = self.runtime.entry_instance(&InstanceKey::new(lab_id, id));
+                    if revision != data.config_revision
+                        || selected.is_some()
+                        || entry.status != ProcessStatus::Running
+                        || entry.managed
+                        || entry.status_unknown
+                        || entry.generation_id.is_some()
+                    {
+                        return Err(AppError::new(
+                            "EXTERNAL_REVIEW_CHANGED",
+                            "Refresh the service and review its external stop command again",
+                        ));
+                    }
+                }
                 if let Some(activation) = selected {
                     if activation.lab_id != lab_id {
                         return Err(AppError::new(
@@ -1862,10 +1913,22 @@ impl HandyApplication {
         command: &HandyCommand,
         project: &Project,
     ) -> Result<&'static str, String> {
-        let explicit_desktop = operation.activation_id.is_none() && operation.actor.kind == "ui";
+        let explicit_desktop = operation.activation_id.is_none()
+            && operation
+                .original_intent
+                .as_ref()
+                .is_some_and(|intent| intent.external_revision.is_some());
         let current_generation = self.runtime.entry_instance(instance).generation_id;
         {
             let data = self.data.lock().unwrap();
+            if operation
+                .original_intent
+                .as_ref()
+                .and_then(|intent| intent.external_revision)
+                .is_some_and(|revision| revision != data.config_revision)
+            {
+                return Err("EXTERNAL_REVIEW_CHANGED: refresh before stopping".into());
+            }
             if let Some(id) = &operation.activation_id {
                 let Some(activation) = data.activations.get(id) else {
                     return Ok("already_released");
@@ -2625,6 +2688,7 @@ impl HandyApplication {
             durable_result_count: None,
             build_artifact: None,
             original_intent: Some(OriginalIntent {
+                external_revision: None,
                 version: 1,
                 action,
                 target,

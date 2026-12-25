@@ -64,6 +64,7 @@ pub struct RuntimeEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub applied_limits: Option<crate::execution_bindings::docker_lifecycle::DockerLimits>,
     pub status: ProcessStatus,
+    pub status_unknown: bool,
     pub managed: bool,
     pub cleanup_pending: bool,
     pub health: String,
@@ -171,6 +172,13 @@ impl LaunchSettings {
         environment: &Arc<Environment>,
         definition: Option<RuntimeDefinition>,
     ) -> Result<Self, String> {
+        // Retire the old detector's project-wide stop suggestion, including saved copies.
+        if let Some(script) = command.stop_command.as_deref() {
+            let parts = script.split_whitespace().collect::<Vec<_>>();
+            if matches!(parts.as_slice(), ["docker", "compose", "-f", _, "down"]) {
+                return Err("COMPOSE_SCOPE_REQUIRED: replace project-wide down with a scoped service command".into());
+            }
+        }
         match definition {
             None | Some(RuntimeDefinition::Legacy) => {
                 Ok(Self::resolve(command, project, environment))
@@ -737,7 +745,11 @@ impl RuntimeManager {
             .map_err(|_| "Status check could not start")?;
         let pid = child.id();
         match timeout(STATUS_TIMEOUT, child.wait()).await {
-            Ok(Ok(status)) => Ok(status.success()),
+            Ok(Ok(status)) => match status.code() {
+                Some(0) => Ok(true),
+                Some(1) => Ok(false),
+                _ => Err("Status unavailable. Expected exit 0 for running or 1 for stopped"),
+            },
             Ok(Err(_)) => Err("Status check failed"),
             Err(_) => {
                 if let Some(pid) = pid {
@@ -818,7 +830,8 @@ impl RuntimeManager {
                     ProcessStatus::Stopped
                 };
                 if state.entries.get(key).is_none_or(|entry| {
-                    entry.status != status
+                    entry.status_unknown
+                        || entry.status != status
                         || entry.generation_id != generation.map(|id| id.to_string())
                 }) {
                     self.set_status(&mut state, key, generation, status, None);
@@ -837,7 +850,14 @@ impl RuntimeManager {
                 Ok(())
             }
             Err(error) => {
+                let entry = state
+                    .entries
+                    .entry(key.clone())
+                    .or_insert_with(|| stopped_entry(key));
+                entry.status_unknown = true;
+                entry.health = "unknown".into();
                 if state.status_warnings.insert(key.clone()) {
+                    self.changes.notify();
                     self.push_log(key, generation, LogStream::System, error.into());
                 }
                 Err(format!("STATUS_UNAVAILABLE: {error}"))
@@ -975,6 +995,9 @@ impl RuntimeManager {
         observe_existing: bool,
     ) -> Result<StartDisposition, String> {
         let mut state = self.state.lock().unwrap();
+        if observe_existing && state.status_warnings.contains(key) {
+            return Err("STATUS_UNAVAILABLE: check service status before starting".into());
+        }
         if state.containers.contains_key(key) {
             return Err("INSTANCE_CONFLICT: the instance already uses the Docker backend".into());
         }
@@ -1228,7 +1251,8 @@ impl RuntimeManager {
 
     #[cfg(test)]
     async fn stop(&self, command: &HandyCommand, project: &Project) -> Result<(), String> {
-        self.release(command, project, true).await.map(|_| ())
+        let external = !self.entry(&command.id).managed;
+        self.release(command, project, external).await.map(|_| ())
     }
 
     pub async fn release(
@@ -1253,10 +1277,6 @@ impl RuntimeManager {
         project: &Project,
         explicit_desktop: bool,
     ) -> Result<bool, String> {
-        let container = self.state.lock().unwrap().containers.contains_key(key);
-        if container {
-            return self.release_container(key).await;
-        }
         let desktop = if explicit_desktop {
             let definition = self
                 .state
@@ -1265,12 +1285,20 @@ impl RuntimeManager {
                 .definitions
                 .get(key.command_id())
                 .cloned();
-            Some(LaunchSettings::from_definition(
-                command,
-                project,
-                &self.environment,
-                definition,
-            )?)
+            let settings =
+                LaunchSettings::from_definition(command, project, &self.environment, definition)?;
+            let Some(probe) = settings.status_script.as_ref() else {
+                return Err("STATUS_UNAVAILABLE: external stop requires a status command".into());
+            };
+            if settings.stop_script.is_none()
+                || Self::check_status(&settings.environment, probe, settings.cwd.clone()).await
+                    != Ok(true)
+            {
+                return Err(
+                    "STATUS_UNAVAILABLE: refresh before stopping an external service".into(),
+                );
+            }
+            Some(settings)
         } else {
             None
         };
@@ -1287,13 +1315,25 @@ impl RuntimeManager {
         desktop: Option<LaunchSettings>,
     ) -> Result<bool, String> {
         let container = self.state.lock().unwrap().containers.contains_key(key);
-        if container {
+        if container && desktop.is_none() {
             return self.release_container(key).await;
         }
         let (control, cleanup, generation) = {
             let mut state = self.state.lock().unwrap();
             if state.releasing.contains(key) {
                 return Err("CLEANUP_PENDING: release is already in progress".into());
+            }
+            if desktop.is_some()
+                && (state.launches.contains_key(key)
+                    || state.containers.contains_key(key)
+                    || !state.entries.get(key).is_some_and(|entry| {
+                        entry.status == ProcessStatus::Running
+                            && !entry.status_unknown
+                            && !entry.managed
+                            && entry.generation_id.is_none()
+                    }))
+            {
+                return Err("STATUS_UNAVAILABLE: external service changed".into());
             }
             if !state.cleanup.contains_key(key)
                 && state
@@ -1566,6 +1606,7 @@ impl RuntimeManager {
         }
         entry.generation_id = generation.map(|id| id.to_string());
         entry.worktree = worktree;
+        entry.status_unknown = false;
         entry.status = status;
         entry.exit_code = exit_code;
         entry.managed =
@@ -1814,6 +1855,7 @@ fn stopped_entry(key: &InstanceKey) -> RuntimeEntry {
         applied_limits: None,
         health: "unknown".into(),
         status: ProcessStatus::Stopped,
+        status_unknown: false,
         managed: false,
         cleanup_pending: false,
         exit_code: None,

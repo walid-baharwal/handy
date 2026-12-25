@@ -802,6 +802,7 @@ impl HandyApplication {
             durable_result_count: None,
             build_artifact: None,
             original_intent: Some(OriginalIntent {
+                external_revision: None,
                 version: 1,
                 action: Action::Switch,
                 target,
@@ -2052,6 +2053,7 @@ impl HandyApplication {
             durable_result_count: None,
             build_artifact: None,
             original_intent: Some(OriginalIntent {
+                external_revision: None,
                 version: 1,
                 action: Action::Build,
                 target,
