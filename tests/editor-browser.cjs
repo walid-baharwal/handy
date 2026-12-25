@@ -178,6 +178,31 @@ async function checkEditors() {
       assert.equal(await card.getByLabel("Status arguments as a JSON array").isDisabled(), true);
     }
     const listener = project.getByRole("group", { name: "Command 4", exact: true });
+    const advanced = listener.getByText("Status and cleanup", {exact:true});
+    await advanced.press("Enter");
+    await listener.getByLabel("Cleanup executable").waitFor();
+    for (const width of [1280, 760, 880]) {
+      await page.setViewportSize({ width, height: 600 });
+      await noHorizontalScroll(project);
+      const geometry = await listener.evaluate((card) => {
+        const fields = [...card.querySelectorAll("input")];
+        const name = fields[0].getBoundingClientRect();
+        const number = card.querySelector(".drag-index").getBoundingClientRect();
+        const remove = card.querySelector(".icon-danger").getBoundingClientRect();
+        return {
+          labels: fields.every((input) => input.labels[0]?.innerText.trim()),
+          gap: parseFloat(getComputedStyle(card.querySelector(".split-fields")).columnGap),
+          row: [name, number, remove].map((rect) => Math.round(rect.top + rect.height / 2)),
+          fits: fields.every((input) => input.offsetWidth <= input.parentElement.clientWidth),
+        };
+      });
+      assert(geometry.labels, "Filled commands retain visible field labels");
+      assert(geometry.gap >= 8 && geometry.fits, "Paired inputs fit with space for focus rings");
+      assert.equal(new Set(geometry.row).size, 1, "Command number, name and remove action line up");
+    }
+    assert(await listener.getByLabel("Cleanup executable").isVisible());
+    await advanced.press("Enter");
+    assert(await listener.getByLabel("Cleanup executable").isHidden());
     const args = listener.getByLabel("Start arguments as a JSON array");
     await args.fill("[true]");
     const preview = button(project, "Preview stack");
@@ -185,6 +210,19 @@ async function checkEditors() {
     assert.match(await args.evaluate((element) => element.validationMessage), /JSON array of strings/);
     assert.equal(calls.some(({ cmd }) => cmd === "preview_desktop_project"), false);
     await args.fill('["ready"]');
+    const firstCard = project.getByRole("group", {name:"Command 1",exact:true});
+    await firstCard.getByText("Status and cleanup",{exact:true}).click();
+    await firstCard.getByLabel("Status executable").fill("curl");
+    const badStatus=firstCard.getByLabel("Status arguments as a JSON array");
+    await badStatus.fill("not-json");
+    await firstCard.getByText("Status and cleanup",{exact:true}).click();
+    await preview.click();
+    await badStatus.waitFor();
+    assert(await focused(badStatus) && await reachable(badStatus), "Invalid command is revealed and focused");
+    await badStatus.fill("[]");
+    await project.getByLabel("Jump to command").selectOption({label:"4 · Listener"});
+    assert(await focused(listener.getByLabel("Command name")));
+
     await preview.hover();
     assert.equal(await preview.evaluate((element) => element.matches(":hover")), true);
     await preview.click();
@@ -261,7 +299,19 @@ async function checkEditors() {
       const descriptionId = element.getAttribute("aria-describedby");
       return descriptionId && document.getElementById(descriptionId)?.textContent?.slice(0, 10);
     });
+    const targetHeight = () => service.evaluate((element) => element.closest("label").offsetHeight);
+    const heightBeforeSelection = await targetHeight();
     await service.check();
+    assert.equal(await targetHeight(), heightBeforeSelection, "Choosing a service keeps nearby rows in place");
+    await noHorizontalScroll(recipe);
+    assert(await service.evaluate((element) => {
+      const row = element.closest("label");
+      return row.scrollWidth <= row.clientWidth && parseFloat(getComputedStyle(row.querySelector("strong")).fontSize) >= 13;
+    }), "Target names stay readable alongside long commands");
+    const targetSummary = recipe.locator(".modal-actions").getByRole("status");
+    assert(await reachable(targetSummary), "Selection count stays visible above the footer");
+    const fullCommand = recipe.getByText("Service", {exact:true}).locator("..").locator("small");
+    assert.equal(await fullCommand.getAttribute("title"), "synthetic-" + "x".repeat(1600));
     // The saved recipe names the entire stack. The new recipe selects its only service.
     await recipe.getByText(/Existing recipe “Saved routine”/).waitFor();
     const search = recipe.getByLabel("Add targets");
@@ -292,8 +342,9 @@ async function checkEditors() {
     const emptyUrl = new URL(process.env.HANDY_UI_URL ?? "http://127.0.0.1:4181/");
     emptyUrl.searchParams.set("mode","onboarding");
     await page.goto(emptyUrl.href,{waitUntil:"domcontentloaded"});
-    await page.getByText(/Select a folder.*Run one.*Logs.*Stop/).waitFor();
-    await button(page,"Get started").press("Enter");
+    await page.getByText(/Choose a folder.*Run a service.*Logs.*release your run/).waitFor();
+    assert.equal(await button(page,"Add a stack").count(),1);
+    await button(page,"Add a stack").press("Enter");
     await project.getByText(/shared across labs/).waitFor();
     await button(project,"Cancel").click();
     for(const mode of ["unknown","compose","context","scoped","external","structured","shared"]){

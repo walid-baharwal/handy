@@ -139,6 +139,7 @@ export function BindingPicker({
       wide
     >
       <form
+        className="service-editor"
         onSubmit={(event) => {
           event.preventDefault();
           void apply();
@@ -388,7 +389,7 @@ function BindingEditor({
           onApply={flow.apply}
         />
       ) : (
-        <form onSubmit={submit}>
+        <form className="service-editor" onSubmit={submit}>
           {flow.stale && (
             <EditConflict revision={configRevision} onReviewLatest={flow.useLatestRevision} />
           )}

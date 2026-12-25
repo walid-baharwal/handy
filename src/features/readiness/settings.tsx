@@ -54,7 +54,7 @@ export function ReadinessSettings(props: {
   if (stored) return <ReadinessForm {...props} stored={stored} endpoints={endpoints} />;
   return (
     <Modal title="Service readiness" subtitle={command.name} onClose={onClose}>
-      <form>
+      <form className="service-editor">
         {error ? (
           <p role="alert">
             {error}{" "}
@@ -140,6 +140,7 @@ function ReadinessForm({
         />
       ) : (
         <form
+          className="service-editor"
           onSubmit={(event) => {
             event.preventDefault();
             void flow.preview(policy);
@@ -159,34 +160,42 @@ function ReadinessForm({
               <small>Prerequisites for this service</small>
             </div>
           </div>
-          {choices.map((service) => {
-            const dependency = policy.dependencies.find((edge) => edge.serviceId === service.id);
-            return (
-              <div className="split-fields" key={service.id}>
-                <label>
-                  {service.name}
-                  <select
-                    value={dependency?.condition ?? ""}
-                    onChange={(event) => {
-                      const condition = conditions.find((choice) => choice === event.target.value);
-                      const dependencies = policy.dependencies.filter(
-                        (edge) => edge.serviceId !== service.id,
-                      );
-                      if (condition) dependencies.push({ serviceId: service.id, condition });
-                      setPolicy({ ...policy, dependencies });
-                    }}
-                  >
-                    <option value="">No dependency</option>
-                    {conditions.map((condition) => (
-                      <option key={condition} value={condition}>
-                        {conditionLabels[condition]}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-            );
-          })}
+          {choices.length ? (
+            <div className="dependency-fields">
+              {choices.map((service) => {
+                const dependency = policy.dependencies.find(
+                  (edge) => edge.serviceId === service.id,
+                );
+                return (
+                  <label key={service.id}>
+                    {service.name}
+                    <select
+                      value={dependency?.condition ?? ""}
+                      onChange={(event) => {
+                        const condition = conditions.find(
+                          (choice) => choice === event.target.value,
+                        );
+                        const dependencies = policy.dependencies.filter(
+                          (edge) => edge.serviceId !== service.id,
+                        );
+                        if (condition) dependencies.push({ serviceId: service.id, condition });
+                        setPolicy({ ...policy, dependencies });
+                      }}
+                    >
+                      <option value="">No dependency</option>
+                      {conditions.map((condition) => (
+                        <option key={condition} value={condition}>
+                          {conditionLabels[condition]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                );
+              })}
+            </div>
+          ) : (
+            <small>No other services are available as prerequisites.</small>
+          )}
           <button
             type="button"
             role="switch"
@@ -321,7 +330,7 @@ function ReadinessForm({
             </button>
           </div>
           {policy.ports.map((port, index) => (
-            <div className="split-fields" key={index}>
+            <div className="split-fields port-fields" key={index}>
               <label>
                 Bind address
                 <input

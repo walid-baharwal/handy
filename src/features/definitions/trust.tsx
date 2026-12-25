@@ -46,6 +46,7 @@ export function TrustReview({
       }}
     >
       <form
+        className="service-editor"
         onSubmit={async (event) => {
           event.preventDefault();
           if (!review || stale || approving || review.approved) return;

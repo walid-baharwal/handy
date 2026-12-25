@@ -1,0 +1,211 @@
+/* Keep the edit, review and approval steps on the same grid. */
+.modal .service-editor :is(.fields, .split-fields, .dependency-fields, .operation-row) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2, 16px);
+  min-width: 0;
+}
+.modal .service-editor :is(.split-fields, .dependency-fields) {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 204px), 1fr));
+  align-items: end;
+}
+.modal .service-editor :is(.split-fields, .dependency-fields) > label:only-child {
+  grid-column: 1 / -1;
+}
+.modal .service-editor :is(label, .fields, .activation-row > div, input, select, textarea) {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.modal .service-editor label:not(.target-picker label) {
+  gap: var(--space-1, 8px);
+  font-size: 13px;
+  line-height: 18px;
+}
+.modal .service-editor :is(h3, p, ul, .operation-history) {
+  margin-block: 0;
+}
+.modal .service-editor :is(small, .selection-count) {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--muted);
+  margin: 0;
+}
+.modal .service-editor .form-section-head {
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.modal .service-editor .form-section-head > div {
+  flex: 1 1 240px;
+}
+.modal .service-editor :is(.form-section-head, .folder-field) button {
+  font-size: 13px;
+}
+.modal .service-editor .activation-row {
+  gap: 16px;
+  margin: 0;
+  padding-top: 16px;
+}
+.modal .service-editor .activation-row > div {
+  flex: 1 1 260px;
+}
+.modal .service-editor .operation-row {
+  padding: 16px;
+  gap: 8px;
+  background: #eeece5;
+  border: 1px solid var(--line);
+}
+.modal .service-editor .operation-row:has(label, .manage-actions) {
+  gap: 16px;
+}
+.modal .service-editor .operation-row > button {
+  justify-self: start;
+}
+.modal .service-editor .input-mapping {
+  background: var(--paper);
+}
+.modal .service-editor .input-mapping > button {
+  justify-self: end;
+  color: var(--red-deep);
+}
+.modal .service-editor .connection-path {
+  display: block;
+  margin: 0;
+  font:
+    13px / 1.5 ui-monospace,
+    monospace;
+  overflow-wrap: anywhere;
+}
+.modal .service-editor .manage-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 196px), 1fr));
+  gap: 8px;
+  border: 0;
+}
+.modal .service-editor .manage-actions > button {
+  border: 1px solid var(--ink);
+  min-width: 0;
+  white-space: normal;
+}
+.modal .service-editor .port-fields {
+  border: 1px solid var(--line);
+  padding: 16px;
+  background: #eeece5;
+}
+.modal .service-editor .command-editor-list {
+  gap: 16px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.modal .service-editor .command-editor {
+  padding: 16px;
+  gap: 16px;
+}
+.modal .service-editor .command-editor :is(.drag-index, .icon-danger) {
+  flex: 0 0 var(--compact-height, 30px);
+  width: var(--compact-height, 30px);
+  height: var(--compact-height, 30px);
+  min-height: var(--compact-height, 30px);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  /* One label line, its field gap and half the control height difference. */
+  margin-top: calc(
+    18px +
+    var(--space-1, 8px) +
+    (var(--control-height, 36px) - var(--compact-height, 30px)) /
+    2
+  );
+}
+.modal .service-editor .drag-index {
+  font-weight: 700;
+  font-size: 13px;
+}
+.modal .service-editor .icon-danger {
+  color: var(--red-deep);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  font-size: 20px;
+}
+.modal .service-editor .icon-danger:hover {
+  background: var(--red-deep);
+  color: white;
+}
+.modal .service-editor .folder-field {
+  gap: 8px;
+}
+.modal .stack-editor .suggestions {
+  gap: 8px;
+  padding: 16px;
+}
+.modal .stack-editor .suggestions :is(strong, code, small) {
+  font-size: 13px;
+}
+.modal .stack-editor .suggestions code {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.modal .stack-editor .command-editor-list:empty {
+  display: none;
+}
+.modal .recipe-editor .target-picker {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 5px;
+  margin: -5px;
+}
+.modal .recipe-editor .target-picker label {
+  grid-template-columns: auto 72px minmax(0, 1fr);
+  gap: 16px;
+  font-size: 14px;
+  padding: 8px 16px;
+}
+.modal .recipe-editor .target-picker label > div {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+}
+.modal .recipe-editor .target-kind {
+  width: 100%;
+  background: transparent;
+  color: var(--muted);
+  border-color: var(--field-border);
+  height: var(--compact-height, 30px);
+  font-size: 13px;
+}
+.modal .recipe-editor .target-picker small {
+  font-weight: 400;
+}
+.modal .service-editor > p[role="status"] {
+  font-size: 14px;
+  line-height: 1.45;
+  border-left: 4px solid var(--yellow);
+  padding-left: 8px;
+}
+.modal .service-editor .image-setup-actions {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.modal .service-editor .command-advanced {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.modal .service-editor .command-advanced summary {
+  font-size: 14px;
+  font-weight: 600;
+  padding-block: 8px;
+}
+.modal .service-editor .command-advanced[open] > div {
+  margin-top: 8px;
+}
+.modal .service-editor .operation-row + .operation-row {
+  margin-top: 8px;
+}
+.modal .recipe-editor .modal-actions .selection-count {
+  margin-right: auto;
+  align-self: center;
+  color: var(--ink);
+}
+.modal .stack-editor .command-jump {
+  width: min(260px, 45%);
+  margin-right: auto;
+}

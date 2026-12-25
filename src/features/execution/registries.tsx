@@ -164,7 +164,7 @@ export function RegistrySettings({
       wide
     >
       {draft ? (
-        <form onSubmit={save}>
+        <form className="service-editor" onSubmit={save}>
           {error && (
             <div className="error-banner" role="alert">
               <span>{error}</span>
@@ -258,7 +258,7 @@ export function RegistrySettings({
           </div>
         </form>
       ) : (
-        <form onSubmit={runDiscovery}>
+        <form className="service-editor" onSubmit={runDiscovery}>
           {error && (
             <div className="error-banner" role="alert">
               <span>{error}</span>

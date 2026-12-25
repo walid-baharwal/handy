@@ -405,7 +405,7 @@ export function VersionPicker({
       wide
     >
       {review ? (
-        <form onSubmit={apply}>
+        <form className="service-editor" onSubmit={apply}>
           <div className="form-section-head">
             <div>
               <strong ref={reviewHeading} tabIndex={-1}>
@@ -520,7 +520,7 @@ export function VersionPicker({
           </div>
         </form>
       ) : (
-        <form onSubmit={filter}>
+        <form className="service-editor" onSubmit={filter}>
           {notice && <p role="status">{notice}</p>}
           {error && (
             <div className="error-banner" role="alert">
@@ -545,7 +545,7 @@ export function VersionPicker({
               Refresh local images
             </button>
           </div>
-          <div className="manage-actions">
+          <div className="manage-actions image-setup-actions">
             <button type="button" disabled={busy} onClick={() => setSetup("container")}>
               Container source
             </button>

@@ -1,3 +1,4 @@
+import "./editor.css";
 import { formatError } from "../../lib/runtime";
 import { useLayoutEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -26,19 +27,20 @@ export function ProjectsView(
   return (
     <section className="page workspace-page">
       <PageHeader
-        eyebrow="Control room / local stacks"
-        title="What are we running?"
-        description="A deliberate home for every command that normally lives across your terminals."
+        title="Stacks"
         action={
-          <button className="primary" onClick={props.onAdd}>
-            Add a stack <Glyph name="launch" />
-          </button>
+          projects.length > 0 && (
+            <button className="primary" onClick={props.onAdd}>
+              Add a stack <Glyph name="launch" />
+            </button>
+          )
         }
       />
       {projects.length === 0 ? (
         <Empty
           title="Make your first stack"
-          text="Select a folder and review its services. Run one, open Logs to check output, then use Stop to release your run."
+          text="Choose a folder and review its services. Run a service, open Logs to inspect output, and release your run when done."
+          actionLabel="Add a stack"
           action={props.onAdd}
         />
       ) : (
@@ -226,7 +228,7 @@ export function ProjectEditor({
 
   return (
     <Modal {...modal}>
-      <form ref={form} onSubmit={submit}>
+      <form className="service-editor stack-editor" ref={form} onSubmit={submit}>
         {editing.stale && (
           <EditConflict
             revision={editor.configRevision}
@@ -291,10 +293,10 @@ export function ProjectEditor({
                 onClick={() => addSuggestion(suggestion)}
                 disabled={commands.some((command) => command.command === suggestion.command)}
               >
-                <span>＋</span>
+                <span aria-hidden="true">＋</span>
                 <div>
                   <strong>{suggestion.name}</strong>
-                  <code>{suggestion.command}</code>
+                  <code title={suggestion.command}>{suggestion.command}</code>
                 </div>
                 <small>{suggestion.source}</small>
               </button>
@@ -322,16 +324,19 @@ export function ProjectEditor({
                 {index + 1}
               </span>
               <div className="fields">
-                <input
-                  aria-label="Command name"
-                  data-command-name={command.id}
-                  required
-                  value={command.name}
-                  onChange={(event) =>
-                    setCommands(updateAt(commands, index, { name: event.target.value }))
-                  }
-                  placeholder="Service name"
-                />
+                <label>
+                  Command name
+                  <input
+                    aria-label="Command name"
+                    data-command-name={command.id}
+                    required
+                    value={command.name}
+                    onChange={(event) =>
+                      setCommands(updateAt(commands, index, { name: event.target.value }))
+                    }
+                    placeholder="Command name"
+                  />
+                </label>
                 {command.execution ? (
                   <StructuredCommandFields
                     command={{ ...command, execution: command.execution }}
@@ -356,21 +361,25 @@ export function ProjectEditor({
                   </div>
                 ) : (
                   <>
-                    <input
-                      aria-label="Shell command"
-                      required
-                      className="mono-input"
-                      value={command.command}
-                      onChange={(event) =>
-                        setCommands(
-                          updateAt(commands, index, {
-                            command: event.target.value,
-                          }),
-                        )
-                      }
-                      placeholder="pnpm dev"
-                    />
-                    <div className="split-fields">
+                    <label>
+                      Shell command
+                      <input
+                        aria-label="Shell command"
+                        required
+                        className="mono-input"
+                        value={command.command}
+                        onChange={(event) =>
+                          setCommands(
+                            updateAt(commands, index, {
+                              command: event.target.value,
+                            }),
+                          )
+                        }
+                        placeholder="pnpm dev"
+                      />
+                    </label>
+                    <label>
+                      Working directory
                       <input
                         aria-label="Working directory"
                         value={command.cwd}
@@ -383,32 +392,46 @@ export function ProjectEditor({
                         }
                         placeholder="Relative directory (.)"
                       />
-                      <input
-                        aria-label="Optional stop command"
-                        value={command.stopCommand ?? ""}
-                        onChange={(event) =>
-                          setCommands(
-                            updateAt(commands, index, {
-                              stopCommand: event.target.value || undefined,
-                            }),
-                          )
-                        }
-                        placeholder="Optional stop command"
-                      />
-                    </div>
-                    <input
-                      aria-label="Optional status command"
-                      className="mono-input"
-                      value={command.statusCommand ?? ""}
-                      onChange={(event) =>
-                        setCommands(
-                          updateAt(commands, index, {
-                            statusCommand: event.target.value || undefined,
-                          }),
-                        )
-                      }
-                      placeholder="Optional status command (exit 0 = running)"
-                    />
+                    </label>
+                    <details
+                      className="command-advanced"
+                      open={Boolean(command.stopCommand || command.statusCommand)}
+                    >
+                      <summary>Status and cleanup</summary>
+                      <div className="split-fields">
+                        <label>
+                          Stop command (optional)
+                          <input
+                            aria-label="Optional stop command"
+                            value={command.stopCommand ?? ""}
+                            onChange={(event) =>
+                              setCommands(
+                                updateAt(commands, index, {
+                                  stopCommand: event.target.value || undefined,
+                                }),
+                              )
+                            }
+                            placeholder="Optional stop command"
+                          />
+                        </label>
+                        <label>
+                          Status command (optional)
+                          <input
+                            aria-label="Optional status command"
+                            className="mono-input"
+                            value={command.statusCommand ?? ""}
+                            onChange={(event) =>
+                              setCommands(
+                                updateAt(commands, index, {
+                                  statusCommand: event.target.value || undefined,
+                                }),
+                              )
+                            }
+                            placeholder="Optional status command (exit 0 = running)"
+                          />
+                        </label>
+                      </div>
+                    </details>
                   </>
                 )}
               </div>
@@ -424,6 +447,30 @@ export function ProjectEditor({
           ))}
         </div>
         <div className="modal-actions">
+          {commands.length > 1 && (
+            <select
+              className="command-jump"
+              aria-label="Jump to command"
+              value=""
+              onChange={(event) => {
+                const id = event.currentTarget.value;
+                const field = form.current?.querySelector<HTMLInputElement>(
+                  `[data-command-name="${CSS.escape(id)}"]`,
+                );
+                field?.focus({ preventScroll: true });
+                field?.closest(".command-editor")?.scrollIntoView({ block: "start" });
+              }}
+            >
+              <option value="" disabled>
+                Jump to command ({commands.length})
+              </option>
+              {commands.map((command, index) => (
+                <option key={command.id} value={command.id}>
+                  {index + 1} · {command.name || "Untitled"}
+                </option>
+              ))}
+            </select>
+          )}
           <CancelButton />
           <button className="primary" disabled={editing.previewing || editing.stale} type="submit">
             {editing.previewing ? "Loading preview…" : "Preview stack"}
