@@ -1,37 +1,38 @@
-import { Drawer, type WorkspaceMemory } from "./features/workspace";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { version as appVersion } from "../package.json";
 import { api } from "./api";
 import { Modal, NavButton } from "./components/ui";
 import { BindingPicker } from "./features/bindings";
+import { Drawer } from "./features/Drawer";
 import { TrustReview } from "./features/definitions/trust";
 import { EndpointSettings } from "./features/execution/endpoints";
 import { GroupEditor, GroupsView } from "./features/groups";
 import { VersionPicker } from "./features/images";
 import { IntegrationSettings } from "./features/integration";
-import { ProjectEditor, ProjectsView } from "./features/projects";
-import { LaunchPlan, ReadinessResults } from "./features/readiness/plan";
-import { ReadinessSettings } from "./features/readiness/settings";
-import { StopDialog, type StopReview } from "./features/running/stop-review";
-import { RunningView } from "./features/running";
-import { ResourcesView } from "./features/resources";
-import { resources } from "./features/resources/api";
-import { Estimate, LaunchEstimate } from "./features/resources/plan";
-import type { ResourcePlan } from "./features/resources/types";
 import { LabSettings } from "./features/labs/settings";
 import type { LabRecord } from "./features/labs/types";
 import { ExportPortable, ImportPortable } from "./features/portability";
 import { PortableBindingSettings } from "./features/portability/bindings";
 import type { PortableTarget } from "./features/portability/types";
-import { DEFAULT_LAB_ID, instanceId, formatError, describeTargets } from "./lib/runtime";
+import { ProjectEditor, ProjectsView } from "./features/projects";
+import { LaunchPlan, ReadinessResults } from "./features/readiness/plan";
+import { ReadinessSettings } from "./features/readiness/settings";
+import { ResourcesView } from "./features/resources";
+import { resources } from "./features/resources/api";
+import { Estimate, LaunchEstimate } from "./features/resources/plan";
+import type { ResourcePlan } from "./features/resources/types";
+import { RunningView } from "./features/running";
+import { StopDialog, type StopReview } from "./features/running/stop-review";
+import type { WorkspaceMemory } from "./features/workspace";
+import { DEFAULT_LAB_ID, describeTargets, formatError, instanceId } from "./lib/runtime";
 import { useConsoleLogs } from "./lib/use-console-logs";
 import type {
   Activation,
-  Operation,
-  ConnectionStatus,
-  Config,
-  Group,
   CompactSnapshot,
+  Config,
+  ConnectionStatus,
+  Group,
+  Operation,
   Project,
   RuntimeEntry,
   StructuredExecution,
@@ -383,39 +384,37 @@ export default function App() {
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <div className="brand">
-          <span className="brand-mark">H</span>
-          <div>
-            <strong>handy</strong>
-            <small>local service switchboard</small>
-          </div>
-        </div>
-        <div className="run-environment" role="group" aria-label="Run environment controls">
-          <label className="lab-picker">
-            Run environment
-            <select
-              title={labs.find((lab) => lab.labId === labId)?.name ?? "Default lab"}
-              value={labId}
-              onChange={(event) => selectLab(event.target.value)}
+        <Drawer
+          name="Handy app"
+          label={
+            <span className="brand">
+              <span className="brand-mark">H</span>
+              <strong>handy</strong>
+              <span className="brand-options" aria-hidden="true">
+                •••
+              </span>
+            </span>
+          }
+        >
+          <h2>Handy · v{appVersion}</h2>
+          <p>
+            Closing the window keeps services and enabled automation running. Reopen Handy from the
+            app launcher, tray, or taskbar.
+          </p>
+          <div className="activation-row">
+            <small>
+              Quit stops managed services across all labs and exits after cleanup. Saved automation
+              grants apply the next time Handy opens.
+            </small>
+            <button
+              type="button"
+              className="danger-text"
+              onClick={() => void api.quit().catch(showError)}
             >
-              {labs.length === 0 && <option value={DEFAULT_LAB_ID}>Default lab</option>}
-              {labs.map((lab) => (
-                <option key={lab.labId} value={lab.labId}>
-                  {lab.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button
-            className="lab-manage"
-            type="button"
-            aria-label="Manage run environments"
-            disabled={!sessionId}
-            onClick={() => setLabSettings(true)}
-          >
-            Manage
-          </button>
-        </div>
+              Quit Handy
+            </button>
+          </div>
+        </Drawer>{" "}
         <nav aria-label="Main navigation">
           <NavButton
             active={view === "projects"}
@@ -446,31 +445,9 @@ export default function App() {
             label="Resources"
           />
         </nav>
-        <div className="sidebar-foot">
-          <span className="status-dot" /> ON DEVICE <b>v{appVersion}</b>
-        </div>
-      </aside>
-
-      <main className={view === "running" ? "console-workspace" : undefined}>
-        {error && (
-          <div className="error-banner" role="alert">
-            <span>{error}</span>
-            <button aria-label="Dismiss error" onClick={() => setError("")}>
-              ×
-            </button>
-          </div>
-        )}
         {!loading && (
-          <section className="runtime-panel shell-activity" aria-label="Shared runtime activity">
-            {view === "running" && backView && (
-              <button onClick={() => setView(backView)}>Back to service</button>
-            )}
-            <span className="workspace-totals">
-              {runningCount} running ·{" "}
-              <span className={issues ? "danger-text" : ""}>
-                {issues} {issues === 1 ? "issue" : "issues"}
-              </span>
-            </span>
+          <div className="shell-utilities">
+            {" "}
             <div className="mcp-controls">
               <div className="mcp-copy">
                 {mcp.enabled && !mcp.fullAgentControlEnabled && (
@@ -493,6 +470,7 @@ export default function App() {
               </div>
               <div className="mcp-actions">
                 <button
+                  type="button"
                   aria-disabled={mcpBusy}
                   aria-describedby="automation-access-help"
                   onClick={async () => {
@@ -512,38 +490,13 @@ export default function App() {
               </div>
             </div>
             <Drawer label="Automation settings">
-              <div className="mcp-actions">
-                {" "}
-                {mcp.enabled && (
-                  <button
-                    aria-disabled={mcpBusy}
-                    aria-describedby="automation-rotate-help"
-                    onClick={async () => {
-                      if (mcpBusy) return;
-                      setMcpBusy(true);
-                      try {
-                        setMcp(await api.setMcpAccess(true));
-                      } catch (cause) {
-                        showError(cause);
-                      } finally {
-                        setMcpBusy(false);
-                      }
-                    }}
-                  >
-                    Rotate access
-                  </button>
-                )}
-                <button type="button" onClick={() => setEndpointSettings(true)}>
-                  Remote dependencies
-                </button>
-                <button
-                  type="button"
-                  disabled={!sessionId}
-                  onClick={() => setIntegrationSettings(true)}
-                >
-                  Integration verification
-                </button>
-              </div>
+              <h2>Agent access</h2>
+              <p>
+                {mcp.enabled
+                  ? "Access stays on across restarts. Disable access to clear all grants."
+                  : "Enable local automation to connect Handy CLI and MCP clients."}
+              </p>
+
               {mcp.enabled && (
                 <div className="activation-row">
                   <button
@@ -609,168 +562,260 @@ export default function App() {
                       choose Disable access.
                     </small>
                   </div>
-                  <small id="automation-rotate-help">
-                    Rotate access keeps your grants and replaces the credential. Agents must
-                    reconnect.
-                  </small>
+                  <div className="activation-row">
+                    <small id="automation-rotate-help">
+                      Rotate access keeps your grants and replaces the credential. Agents must
+                      reconnect.
+                    </small>
+                    <div className="mcp-actions">
+                      {mcp.enabled && (
+                        <button
+                          type="button"
+                          aria-disabled={mcpBusy}
+                          aria-describedby="automation-rotate-help"
+                          onClick={async () => {
+                            if (mcpBusy) return;
+                            setMcpBusy(true);
+                            try {
+                              setMcp(await api.setMcpAccess(true));
+                            } catch (cause) {
+                              showError(cause);
+                            } finally {
+                              setMcpBusy(false);
+                            }
+                          }}
+                        >
+                          Rotate access
+                        </button>
+                      )}
+                    </div>
+                  </div>
                   <code className="connection-path">Connection file: {mcp.connectionFile}</code>
                 </>
               )}
-            </Drawer>
-            <Drawer label="Handy app">
+              <h3>Connections and checks</h3>
               <div className="mcp-actions">
-                <button type="button" onClick={() => void api.quit().catch(showError)}>
-                  Quit Handy
+                {" "}
+                <button type="button" onClick={() => setEndpointSettings(true)}>
+                  Remote dependencies
+                </button>
+                <button
+                  type="button"
+                  disabled={!sessionId}
+                  onClick={() => setIntegrationSettings(true)}
+                >
+                  Integration verification
                 </button>
               </div>
-              <small>
-                Closing the window keeps services and enabled automation running. Reopen Handy from
-                the app launcher, tray, or taskbar. Quit stops managed services across all labs and
-                exits after cleanup. Saved automation grants apply the next time Handy opens.
-              </small>
             </Drawer>
-            {(currentActivations.length > 0 || operations.length > 0) && (
-              <Drawer
-                key={labId}
-                label={
-                  <>
-                    Runtime activity · {currentActivations.length}{" "}
-                    {currentActivations.length === 1 ? "activation" : "activations"} ·{" "}
-                    {inProgress.length} in progress
-                    <span aria-live="polite">
-                      {operationsNeedingAttention > 0 && (
-                        <strong>
-                          {" · "}
-                          {operationsNeedingAttention}{" "}
-                          {operationsNeedingAttention === 1 ? "needs" : "need"} attention
-                        </strong>
-                      )}
-                    </span>
-                  </>
-                }
-              >
-                {currentActivations.map((activation) => {
-                  const busy = inProgress.some(
-                    (operation) => operation.activationId === activation.id,
-                  );
-                  const targetName =
-                    activation.target.kind === "group"
-                      ? config.groups[activation.target.id]?.name
-                      : activation.target.kind === "project"
-                        ? config.projects[activation.target.id]?.name
-                        : config.commands[activation.target.id]?.name;
-                  return (
-                    <div className="activation-row" key={activation.id}>
-                      <div>
-                        <strong>{targetName ?? activation.target.id}</strong> · {activation.state} ·{" "}
-                        {activation.serviceIds.length} services
-                        {activation.serviceIds.length > 0 && (
-                          <small>
-                            {activation.serviceIds
-                              .map((id) => config.commands[id]?.name ?? id)
-                              .join(", ")}
-                          </small>
-                        )}
-                        <small>
-                          {activation.actor.kind === "ui"
-                            ? "Desktop"
-                            : `Agent ${activation.actor.sessionId.slice(0, 8)}`}{" "}
-                          · lab {labId} · activation {activation.id}
-                        </small>
-                      </div>
-                      <button
-                        disabled={busy}
-                        onClick={() => {
-                          stop(activation.target, activation);
-                        }}
-                      >
-                        {busy
-                          ? "In progress…"
-                          : activation.retryCleanup
-                            ? "Retry cleanup"
-                            : "Release activation"}
-                      </button>
-                    </div>
-                  );
-                })}
-                {operations.length > 0 && (
-                  <details
-                    className="operation-history"
-                    open={operations.some((operation) =>
-                      ["queued", "running", "failed", "partial", "interrupted"].includes(
-                        operation.state,
-                      ),
-                    )}
+          </div>
+        )}{" "}
+        <div className="sidebar-foot">
+          <span className="status-dot" /> ON DEVICE <b>v{appVersion}</b>
+        </div>
+      </aside>
+
+      <main className={view === "running" ? "console-workspace" : undefined}>
+        {error && (
+          <div className="error-banner" role="alert">
+            <span>{error}</span>
+            <button type="button" aria-label="Dismiss error" onClick={() => setError("")}>
+              ×
+            </button>
+          </div>
+        )}
+        {!loading && (
+          <section className="runtime-panel shell-activity" aria-label="Shared runtime activity">
+            <div className="context-content">
+              <div className="run-environment" role="group" aria-label="Run environment controls">
+                <label className="lab-picker">
+                  <span>Run environment</span>
+                  <select
+                    title={labs.find((lab) => lab.labId === labId)?.name ?? "Default lab"}
+                    value={labId}
+                    onChange={(event) => selectLab(event.target.value)}
                   >
-                    <summary>Operations · {inProgress.length} in progress</summary>
-                    {[...operations]
-                      .sort((a, b) => b.createdAt - a.createdAt)
-                      .map((operation) => (
-                        <div className="operation-row" key={operation.id}>
-                          <span>
-                            <strong>
-                              {operation.action} · {operation.state}
-                            </strong>{" "}
-                            · {operation.actor.kind === "ui" ? "Desktop" : "Agent"} ·{" "}
-                            {operation.results.length}/{operation.serviceIds.length} services
-                          </span>
-                          <code>
-                            Lab {labId} · {operation.id}
-                          </code>
-                          {operation.durableState && (
+                    {labs.length === 0 && <option value={DEFAULT_LAB_ID}>Default lab</option>}
+                    {labs.map((lab) => (
+                      <option key={lab.labId} value={lab.labId}>
+                        {lab.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  className="lab-manage"
+                  type="button"
+                  aria-label="Manage run environments"
+                  disabled={!sessionId}
+                  onClick={() => setLabSettings(true)}
+                >
+                  Manage
+                </button>
+              </div>
+              {view === "running" && backView && (
+                <button type="button" onClick={() => setView(backView)}>
+                  Back to service
+                </button>
+              )}
+              <div className="runtime-overview">
+                <span className="workspace-totals">
+                  {runningCount} running ·{" "}
+                  <span className={issues ? "danger-text" : ""}>
+                    {issues} {issues === 1 ? "issue" : "issues"}
+                  </span>
+                </span>
+                <Drawer
+                  key={labId}
+                  name={`Runtime activity · ${currentActivations.length} ${currentActivations.length === 1 ? "activation" : "activations"} · ${inProgress.length} in progress`}
+                  label={
+                    <>
+                      Activity <span className="runtime-count">{currentActivations.length}</span>
+                      <span aria-live="polite">
+                        {operationsNeedingAttention > 0 && (
+                          <strong>
+                            {" · "}
+                            {operationsNeedingAttention}{" "}
+                            {operationsNeedingAttention === 1 ? "needs" : "need"} attention
+                          </strong>
+                        )}
+                      </span>
+                    </>
+                  }
+                >
+                  <h2>Runtime activity</h2>
+                  <small>
+                    {labs.find((lab) => lab.labId === labId)?.name ?? labId} · {inProgress.length}{" "}
+                    in progress
+                  </small>
+                  {currentActivations.length === 0 && operations.length === 0 && (
+                    <p>No active runs or recent operations in this environment.</p>
+                  )}
+                  {currentActivations.map((activation) => {
+                    const busy = inProgress.some(
+                      (operation) => operation.activationId === activation.id,
+                    );
+                    const targetName =
+                      activation.target.kind === "group"
+                        ? config.groups[activation.target.id]?.name
+                        : activation.target.kind === "project"
+                          ? config.projects[activation.target.id]?.name
+                          : config.commands[activation.target.id]?.name;
+                    return (
+                      <div className="activation-row" key={activation.id}>
+                        <div>
+                          <strong>{targetName ?? activation.target.id}</strong> · {activation.state}{" "}
+                          · {activation.serviceIds.length}{" "}
+                          {activation.serviceIds.length === 1 ? "service" : "services"}
+                          {activation.serviceIds.length > 0 && (
                             <small>
-                              Last saved checkpoint · {operation.durableState} ·{" "}
-                              {operation.durableResultCount} services
+                              {activation.serviceIds
+                                .map((id) => config.commands[id]?.name ?? id)
+                                .join(", ")}
                             </small>
                           )}
-                          {operation.buildArtifact && (
-                            <>
-                              <small>
-                                Built {operation.buildArtifact.platform} ·{" "}
-                                {operation.buildArtifact.cacheAllowed
-                                  ? "cache allowed"
-                                  : "cache disabled"}
-                              </small>
-                              <code>{operation.buildArtifact.imageId}</code>
-                              <small>Commit {operation.buildArtifact.revision}</small>
-                              <small>Recipe {operation.buildArtifact.recipeDigest}</small>
-                              <small>Archive {operation.buildArtifact.archiveDigest}</small>
-                            </>
-                          )}
-                          {operation.results.map((result) => (
-                            <small key={result.instanceId ?? result.commandId}>
-                              {config.commands[result.commandId]?.name ?? result.commandId}:{" "}
-                              {result.outcome}
-                              {result.networkAlias && ` · DNS alias ${result.networkAlias}`}
-                              {result.message ? ` — ${result.message}` : ""}
-                            </small>
-                          ))}
-                          {operation.readiness && operation.readiness.length > 0 && (
-                            <ReadinessResults
-                              results={operation.readiness}
-                              config={config}
-                              onLogs={(id) => {
-                                document
-                                  .querySelector<HTMLDetailsElement>(".shell-disclosure[open]")
-                                  ?.removeAttribute("open");
-                                setBackView(undefined);
-                                setSelectedLog(id);
-                                setLogSearch("");
-                                setView("running");
-                              }}
-                            />
-                          )}
-                          {operation.error && (
-                            <small role="alert">
-                              {operation.error.code}: {operation.error.message}
-                            </small>
-                          )}
+                          <small>
+                            {activation.actor.kind === "ui"
+                              ? "Desktop"
+                              : `Agent ${activation.actor.sessionId.slice(0, 8)}`}{" "}
+                            · lab {labId} · activation {activation.id}
+                          </small>
                         </div>
-                      ))}
-                  </details>
-                )}
-              </Drawer>
-            )}
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            stop(activation.target, activation);
+                          }}
+                        >
+                          {busy
+                            ? "In progress…"
+                            : activation.retryCleanup
+                              ? "Retry cleanup"
+                              : "Release activation"}
+                        </button>
+                      </div>
+                    );
+                  })}
+                  {operations.length > 0 && (
+                    <details
+                      className="operation-history"
+                      open={operations.some((operation) =>
+                        ["queued", "running", "failed", "partial", "interrupted"].includes(
+                          operation.state,
+                        ),
+                      )}
+                    >
+                      <summary>Operations · {inProgress.length} in progress</summary>
+                      {[...operations]
+                        .sort((a, b) => b.createdAt - a.createdAt)
+                        .map((operation) => (
+                          <div className="operation-row" key={operation.id}>
+                            <span>
+                              <strong>
+                                {operation.action} · {operation.state}
+                              </strong>{" "}
+                              · {operation.actor.kind === "ui" ? "Desktop" : "Agent"} ·{" "}
+                              {operation.results.length}/{operation.serviceIds.length} services
+                            </span>
+                            <code>
+                              Lab {labId} · {operation.id}
+                            </code>
+                            {operation.durableState && (
+                              <small>
+                                Last saved checkpoint · {operation.durableState} ·{" "}
+                                {operation.durableResultCount} services
+                              </small>
+                            )}
+                            {operation.buildArtifact && (
+                              <>
+                                <small>
+                                  Built {operation.buildArtifact.platform} ·{" "}
+                                  {operation.buildArtifact.cacheAllowed
+                                    ? "cache allowed"
+                                    : "cache disabled"}
+                                </small>
+                                <code>{operation.buildArtifact.imageId}</code>
+                                <small>Commit {operation.buildArtifact.revision}</small>
+                                <small>Recipe {operation.buildArtifact.recipeDigest}</small>
+                                <small>Archive {operation.buildArtifact.archiveDigest}</small>
+                              </>
+                            )}
+                            {operation.results.map((result) => (
+                              <small key={result.instanceId ?? result.commandId}>
+                                {config.commands[result.commandId]?.name ?? result.commandId}:{" "}
+                                {result.outcome}
+                                {result.networkAlias && ` · DNS alias ${result.networkAlias}`}
+                                {result.message ? ` — ${result.message}` : ""}
+                              </small>
+                            ))}
+                            {operation.readiness && operation.readiness.length > 0 && (
+                              <ReadinessResults
+                                results={operation.readiness}
+                                config={config}
+                                onLogs={(id) => {
+                                  document
+                                    .querySelector<HTMLDetailsElement>(".shell-disclosure[open]")
+                                    ?.removeAttribute("open");
+                                  setBackView(undefined);
+                                  setSelectedLog(id);
+                                  setLogSearch("");
+                                  setView("running");
+                                }}
+                              />
+                            )}
+                            {operation.error && (
+                              <small role="alert">
+                                {operation.error.code}: {operation.error.message}
+                              </small>
+                            )}
+                          </div>
+                        ))}
+                    </details>
+                  )}
+                </Drawer>
+              </div>
+            </div>
           </section>
         )}
         {loading ? (
@@ -1086,6 +1131,7 @@ export default function App() {
           onClose={dismissLaunchWarning}
         >
           <form
+            className="decision-review"
             onSubmit={(event) => {
               event.preventDefault();
               if (warningChanged) return;

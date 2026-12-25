@@ -59,6 +59,11 @@ function installFixture() {
             ],
           };
         }
+        case "plugin:dialog|open": return "/tmp/synthetic-snapshot.json";
+        case "preview_lab_restore_file":
+          return {previewId:"synthetic",labId:args.labId,blockers:[],preservedResourceSlots:["database-volume"],changes:[
+            {serviceId, current:{image:"preview"}, selected:{image:"baseline"}}
+          ]};
         case "read_log_history":
           return {
             entries: [{ sequence: 1, timestamp: 1, commandId: serviceId, labId: args.labId, instanceId: `${args.labId.length}:${args.labId}${serviceId}`, stream: "stdout", text: "Synthetic service output" }],
@@ -104,10 +109,10 @@ async function checkShell() {
       if (screenshots) await page.screenshot({ path: join(screenshots, `${name}-${width}.png`), animations: "disabled" });
     };
 
-    for (const [width, height] of [[880, 600], [1180, 760]]) {
+    for (const [width, height] of [[880, 600], [1440,900], [1180, 760]]) {
       await page.setViewportSize({ width, height });
       await page.goto(url);
-      if (width >= 1180) {
+      if (width >= 1200) {
         const status = page.locator(".sidebar-foot");
         await status.waitFor({ state: "visible" });
         assert.equal(await status.locator("b").textContent(), `v${version}`);
@@ -118,17 +123,34 @@ async function checkShell() {
       await page.getByRole("table").getByText("Fixture API", { exact: true }).waitFor();
       await page.waitForFunction(() => window.shellFixtureRequests.some(({ command, labId }) => command === "get_snapshot" && labId === "fixture"));
       assert.ok(await page.evaluate(() => window.shellFixtureRequests.every(({ command }) => !["start_target", "stop_target", "stop_activation"].includes(command))));
-      await environment.getByRole("button", { name: "Manage run environments" }).click();
+      const manage = environment.getByRole("button", { name: "Manage run environments" });
+      const [picker, managerButton] = await Promise.all([lab.boundingBox(), manage.boundingBox()]);
+      assert.deepEqual([picker.y,picker.height,managerButton.y,managerButton.height],[picker.y,36,picker.y,36],"Environment actions align");
+      const [strip,heading] = await Promise.all([page.locator(".context-content").boundingBox(),page.locator(".page-header").boundingBox()]);
+      assert.ok(Math.abs(strip.x-heading.x)<1 && Math.abs(strip.width-heading.width)<1,"Runtime and workspace edges align");
+      await manage.click();
       const manager = page.getByRole("dialog", { name: "Run environments", exact: true });
       await manager.getByText("Stacks and recipes are shared across labs. Each lab has its own runs and logs. Switching labs leaves running services alone.").waitFor();
+      const [inspect, backup] = await Promise.all([button("Inspect resources").boundingBox(),button("Export lab snapshot").boundingBox()]);
+      assert.ok(backup.x - inspect.x - inspect.width >= 8 || backup.y - inspect.y - inspect.height >= 8, "Environment actions are spaced apart");
       await capture("environment-manager", width);
+      await manager.getByLabel("New lab name").fill("Isolated test run");
+      await capture("environment-create", width);
+      await manager.getByRole("button", {name:"Close",exact:true}).click();
+      await button("Keep editing").click();
+      assert.equal(await manager.getByLabel("New lab name").inputValue(), "Isolated test run");
+      await manager.getByLabel("New lab name").fill("");
+      await button("Preview snapshot restore").click();
+      await manager.getByText("Restore lab selections").waitFor();
+      await capture("environment-restore", width);
+      await button("Back to labs").click();
       await manager.getByRole("button", { name: "Close", exact: true }).click();
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
       const resources = await tab(/Resources/).boundingBox();
       assert.ok(resources.x + resources.width <= width, "Resources tab fits the viewport");
       assert.ok(await lab.evaluate((element) => {
         const rect = element.getBoundingClientRect();
-        return Math.abs(rect.y + rect.height / 2 - element.closest(".sidebar").getBoundingClientRect().height / 2) <= 10;
+        return Math.abs(rect.y + rect.height / 2 - element.closest(".shell-activity").getBoundingClientRect().top - element.closest(".shell-activity").getBoundingClientRect().height / 2) <= 10;
       }), "lab picker is vertically centered");
 
       await tab(/Stacks/).hover();
@@ -163,6 +185,7 @@ async function checkShell() {
       await button("Integration verification").click();
       const textarea = page.getByRole("dialog", { name: "Integration verification" }).locator("textarea");
       await textarea.waitFor();
+      await capture("integration",width);
       await page.keyboard.press("Tab");
       await textarea.focus();
       assert.equal(await textarea.evaluate((element) => getComputedStyle(element).outlineColor), "rgb(91, 130, 255)");
@@ -189,16 +212,22 @@ async function checkShell() {
       assert.ok((await log.boundingBox()).y < height - 20, "initial console output fits above the fold");
       assert.equal(await page.locator(".console").evaluate((element) => getComputedStyle(element).scrollbarColor), "rgb(136, 168, 151) rgb(22, 32, 29)");
       await capture("console", width);
-      await page.getByText(/Runtime activity.*3 activations/).click();
+      await page.getByLabel(/Runtime activity.*3 activations/).click();
       await button("Release activation").first().waitFor();
       assert.equal(await button("Release activation").count(), 3);
+      await capture("runtime",width);
 
       await tab(/Resources/).waitFor();
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
     }
-    const handyApp = page.getByText("Handy app", { exact: true });
+    const handyApp = page.getByLabel("Handy app", { exact: true });
     await handyApp.click();
     await button("Quit Handy").waitFor();
+    await page.getByRole("heading",{name:`Handy · v${version}`}).waitFor();
+    await capture("app",1180);
+    const quit = await button("Quit Handy").boundingBox();
+    const note = await page.getByText(/Closing the window keeps services/).boundingBox();
+    assert.ok(quit.y>=note.y+note.height, "Read consequences before quitting");
     await page.getByText(/Closing the window keeps services and enabled automation running/).waitFor();
     await page.getByText(/Reopen Handy from the app launcher/).waitFor();
     await page.getByText(/Quit stops managed services across all labs and exits/).waitFor();
@@ -226,6 +255,7 @@ async function checkShell() {
       document.querySelector('[role="switch"][aria-describedby]')?.getAttribute("aria-checked") === "true",
     );
     assert.equal(await edits.getAttribute("aria-checked"), "true");
+    await capture("automation",1180);
     assert.equal(await edits.isDisabled(), true);
     assert.match(await full.textContent(), /\bON\b/);
     await page.getByText("Automation settings", { exact: true }).click();
@@ -258,9 +288,36 @@ async function checkShell() {
 
     await page.reload();
     await active.waitFor({ state: "visible" });
+    for (const [width,height] of [[880,600],[1180,760],[1199,760],[1200,760],[1920,1080]]) {
+      await page.setViewportSize({width,height});
+      await capture("full",width);
+      const sidebar=await page.locator(".sidebar").boundingBox();
+      const nav=await page.getByRole("navigation").boundingBox();
+      if(width>=1200) {
+        assert.equal(sidebar.width,212);
+        assert.ok(nav.height>160);
+        const brand=await page.getByLabel("Handy app").boundingBox();
+        const context=await page.locator(".shell-activity").boundingBox();
+        assert.ok(Math.abs(brand.height-context.height)<1, "Brand aligns with the context bar");
+      } else assert.ok(nav.height<=70);
+      await active.waitFor();
+      await button("Disable access").waitFor();
+      const [strip,header]=await Promise.all([page.locator(".context-content").boundingBox(),page.locator(".page-header").boundingBox()]);
+      assert.ok(Math.abs(strip.x-header.x)<1 && Math.abs(strip.width-header.width)<1);
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);
+    }
+    await page.setViewportSize({width:1180,height:760});
     await page.getByText("Automation settings", { exact: true }).click();
     assert.equal(await full.getAttribute("aria-checked"), "true");
     assert.equal(await edits.isDisabled(), true);
+    for (const [width,height] of [[1200,380],[880,600],[1180,760]]) {
+      await page.setViewportSize({width,height});
+      const drawer=await page.locator(".shell-drawer").boundingBox();
+      assert.ok(drawer.y>=0 && drawer.y+drawer.height<=height);
+      await button("Disable access").scrollIntoViewIfNeeded();
+      const disable=await button("Disable access").boundingBox();
+      assert.ok(disable.y>=0 && disable.y+disable.height<=height);
+    }
     await full.click();
     assert.equal(await edits.getAttribute("aria-checked"), "true");
     assert.equal(await edits.isDisabled(), false);
