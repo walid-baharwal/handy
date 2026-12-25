@@ -216,7 +216,9 @@ async function check() {
     await browser.close();
   }
 }
-check().catch((e) => {
-  console.error(e);
-  process.exitCode = 1;
-});
+module.exports = scale;
+if (require.main === module)
+  check().catch((e) => {
+    console.error(e);
+    process.exitCode = 1;
+  });

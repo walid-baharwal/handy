@@ -319,3 +319,17 @@ button:active:not(:disabled) {
 .shell-activity > button {
   padding: 6px 9px;
 }
+.modal .operation-row > strong + span {
+  display: block;
+  margin-block-start: 4px;
+  font-size: 14px;
+  line-height: 1.4;
+}
+.modal .form-section-head > div {
+  gap: 6px;
+  min-width: 0;
+}
+.modal .form-section-head small {
+  font-size: 12px;
+  line-height: 1.4;
+}
