@@ -138,6 +138,23 @@ enum Invocation {
     Program(Program),
 }
 
+impl Invocation {
+    fn compose_down(&self) -> bool {
+        let script = match self {
+            Self::Shell(script) => script.clone(),
+            Self::Program(program) => format!("{} {}", program.executable, program.args.join(" ")),
+        };
+        let lower = script.to_ascii_lowercase();
+        let parts: Vec<_> = lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .filter(|part| !part.is_empty())
+            .collect();
+        parts.contains(&"down")
+            && (parts.contains(&"docker-compose")
+                || parts.windows(2).any(|pair| pair == ["docker", "compose"]))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct LaunchSettings {
     cwd: PathBuf,
@@ -172,14 +189,7 @@ impl LaunchSettings {
         environment: &Arc<Environment>,
         definition: Option<RuntimeDefinition>,
     ) -> Result<Self, String> {
-        // Retire the old detector's project-wide stop suggestion, including saved copies.
-        if let Some(script) = command.stop_command.as_deref() {
-            let parts = script.split_whitespace().collect::<Vec<_>>();
-            if matches!(parts.as_slice(), ["docker", "compose", "-f", _, "down"]) {
-                return Err("COMPOSE_SCOPE_REQUIRED: replace project-wide down with a scoped service command".into());
-            }
-        }
-        match definition {
+        let settings = match definition {
             None | Some(RuntimeDefinition::Legacy) => {
                 Ok(Self::resolve(command, project, environment))
             }
@@ -211,7 +221,20 @@ impl LaunchSettings {
                 worktree: None,
                 one_shot: false,
             }),
+        }?;
+        // Block known project-wide cleanup forms. Trusted user scripts remain responsible
+        // for verifying their own exact external target.
+        if settings
+            .stop_script
+            .as_ref()
+            .is_some_and(Invocation::compose_down)
+        {
+            return Err(
+                "COMPOSE_SCOPE_REQUIRED: replace project-wide down with a scoped service command"
+                    .into(),
+            );
         }
+        Ok(settings)
     }
 
     pub(crate) fn with_lab_resources(
