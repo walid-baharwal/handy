@@ -17,7 +17,7 @@ At 880 × 600, expanding activity previously moved Console from y=377 to y=1385.
 
 ## Recovery and image changes
 
-[The review fixture](../../../tests/recovery-browser.cjs) uses 100 expanded services at 880 × 600. Tab and Enter opened details on the last row after scrolling more than 3,000 px. Escape restored focus to More. It checked all eight startup observations and the separation between status and next step. Cleanup retained the example database volume by default. Cancelling a durable-data preview sent no mutation. The next non-durable confirmation sent the expected preview ID, lab ID, session ID and durable confirmation flag.
+[The review fixture](../../../tests/recovery-browser.cjs) uses 100 expanded services at 880 × 600. Tab and Enter opened details on the last row after scrolling more than 3,000 px. Escape restored focus to More. It checked all nine startup observations and the separation between status and next step. The local process review required explicit confirmation, disabled clearing when the switch was turned off and submitted only the selected resource, lab and session. Cleanup retained the example database volume by default. Cancelling a durable-data preview sent no mutation. The next non-durable confirmation sent the expected preview ID, lab ID, session ID and durable confirmation flag.
 
 The image review showed the current and replacement identities, lab, service, peers, DNS alias, readiness timeout, limits and the warning about database contents. Keyboard confirmation sent separate switch and restore requests with the expected preview IDs. These assertions cover the UI and IPC request shape. All responses came from the fixture. No Docker services, user settings or real volumes were touched.
 

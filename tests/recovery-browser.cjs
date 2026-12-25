@@ -51,6 +51,7 @@ function installReview() {
     "exactStopped",
     "unknownIdentity",
     "checking",
+    "processUnknown",
   ];
   window.mutations = [];
   window.__TAURI_INTERNALS__.invoke = async (action, args) => {
@@ -65,6 +66,10 @@ function installReview() {
         };
         return result;
       }
+      case "confirm_process_stopped":
+        window.mutations.push({ action, ...args });
+        observations.pop();
+        return;
       case "inspect_lab":
         return {
           lab,
@@ -186,6 +191,7 @@ async function check() {
       "Stopped at startup",
       "Unknown container",
       "Checking Docker",
+      "Check local process",
     ])
       await recovery.getByText(new RegExp(label)).waitFor();
     await fits();
@@ -277,6 +283,28 @@ async function check() {
         ["apply_image_version", "restore", true],
       ],
     );
+    await enter("Manage run environments");
+    await enter("Inspect resources");
+    const clear = button("Clear process review");
+    await clear.waitFor();
+    assert.equal(await clear.isDisabled(), true);
+    const verified = page.getByRole("switch", { name: /I verified worker-8 has stopped/ });
+    await verified.press("Space");
+    assert.equal(await clear.isEnabled(), true);
+    await verified.press("Space");
+    assert.equal(await clear.isDisabled(), true);
+    await verified.press("Space");
+    await enter("Clear process review");
+    await dialog.getByText("Process review cleared. No command was run.").waitFor();
+    assert.equal(await clear.count(), 0);
+    assert.deepEqual(await page.evaluate(() => window.mutations.slice(3)), [
+      {
+        action: "confirm_process_stopped",
+        resourceId: "resource-8-" + "a".repeat(90),
+        labId: "default",
+        expectedSessionId: "fixture-shell",
+      },
+    ]);
     assert.deepEqual(errors, []);
     console.log("100 service rows, keyboard details, recovery, cleanup, switch and restore passed");
   } finally {
